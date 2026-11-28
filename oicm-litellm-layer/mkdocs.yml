@@ -274,6 +274,7 @@ plugins:
         performance/before-after-correct-configuration.md: operations/performance/before-after-correct-configuration.md
         performance/before-optimization.md: operations/performance/before-optimization.md
         performance/executive-summary.md: operations/performance/executive-summary.md
+        performance/granian-worker-recycle-engine-census.md: operations/performance/granian-worker-recycle-engine-census.md
         performance/live-data/README.md: operations/performance/live-data/README.md
         performance/model-performance-30d-read-fix-CODESMELL-AUDIT.md: operations/performance/model-performance-30d-read-fix-CODESMELL-AUDIT.md
         performance/model-performance-30d-read-fix-LOGIC-MAP.md: operations/performance/model-performance-30d-read-fix-LOGIC-MAP.md
@@ -626,6 +627,7 @@ nav:
       - 'Research Index: Performance and Spend Analytics': research-index.md
       - Spend Dashboard View Repair (plan): operations/performance/spend-view-repair-plan.md
       - Prisma Shutdown and PgBouncer Verification (plan): operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md
+      - Granian Worker Recycle Engine Census (runbook): operations/performance/granian-worker-recycle-engine-census.md
       - Executive Summary (measurements): operations/performance/executive-summary.md
       - Before and After Configuration: operations/performance/before-after-correct-configuration.md
       - Analytics Read OOM (logic map): operations/performance/analytics-reads-prisma-engine-oom-LOGIC-MAP.md

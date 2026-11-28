@@ -210,6 +210,45 @@ async def test_stuck_disconnect_kills_known_engine_pid(cancelled):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_close_that_finishes_late_still_retires_its_engine():
+    """
+    Granian stops a recycled worker by cancelling the running shutdown task. The
+    awaited close is then cancelled before it completes, and the abandoned close
+    keeps the engine alive unless disconnect retires that captured engine itself.
+    """
+    release_slow_path = asyncio.Event()
+
+    class SlowClose(RealPrisma):
+        async def disconnect(self, timeout=None):
+            setattr(self, "_Prisma__engine", None)
+            self.entered.set()
+            while not release_slow_path.is_set():
+                await asyncio.sleep(0.01)
+
+    process = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+    prisma = SlowClose(use_dotenv=False)
+    prisma.entered = asyncio.Event()
+    setattr(prisma, "_Prisma__engine", SimpleNamespace(process=SimpleNamespace(pid=process.pid)))
+    wrapper = PrismaWrapper(original_prisma=prisma, iam_token_db_auth=False)
+    wrapper.DISCONNECT_TIMEOUT_SECONDS = 1.0
+    wrapper.SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 0.01
+    try:
+        close_task = asyncio.create_task(wrapper.disconnect())
+        await asyncio.wait_for(prisma.entered.wait(), 1.0)
+        close_task.cancel()
+        release_slow_path.set()
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+        await asyncio.to_thread(process.wait, 2)
+        assert process.returncode is not None
+    finally:
+        release_slow_path.set()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+@pytest.mark.asyncio
 async def test_close_that_finishes_before_the_deadline_is_not_a_failure():
     class SlowClose(RealPrisma):
         async def disconnect(self, timeout=None):
