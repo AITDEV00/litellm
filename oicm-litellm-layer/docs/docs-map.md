@@ -201,6 +201,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Spend logs + RAM logic map | `docs/operations/performance/spend-logs-ram-and-model-performance-LOGIC-MAP.md` |
 | Routing-strategy sync-task leak OOM logic map | `docs/operations/performance/routing-strategy-sync-task-leak-oom-LOGIC-MAP.md` |
 | Spend-view repair plan, dev worker prompt, prod runbook | `docs/operations/performance/spend-view-repair-plan.md` |
+| Prisma shutdown Granian verification and optional PgBouncer A/B plan | `docs/operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md` |
 
 ## Custom routes
 

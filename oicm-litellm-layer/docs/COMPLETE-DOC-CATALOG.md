@@ -219,6 +219,7 @@ Click a path to open the page. Paths are relative to `oicm-litellm-layer/docs/`.
 | operations/performance | [spend-logs-ram-and-model-performance-LOGIC-MAP.md](operations/performance/spend-logs-ram-and-model-performance-LOGIC-MAP.md) | `operations/performance/spend-logs-ram-and-model-performance-LOGIC-MAP.md` |
 | operations/performance | [spend-logs-ui-enrichment-window-fix-LOGIC-MAP.md](operations/performance/spend-logs-ui-enrichment-window-fix-LOGIC-MAP.md) | `operations/performance/spend-logs-ui-enrichment-window-fix-LOGIC-MAP.md` |
 | operations/performance | [spend-view-repair-plan.md](operations/performance/spend-view-repair-plan.md) | `operations/performance/spend-view-repair-plan.md` |
+| operations/performance | [prisma-shutdown-pgbouncer-verification-rollout-plan.md](operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md) | `operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md` |
 | operations/performance/live-data | [README.md](operations/performance/live-data/README.md) | `operations/performance/live-data/README.md` |
 | operations/rate-limiting | [HTB-EXECUTIVE-SUMMARY.md](operations/rate-limiting/HTB-EXECUTIVE-SUMMARY.md) | `operations/rate-limiting/HTB-EXECUTIVE-SUMMARY.md` |
 | operations/rate-limiting | [HTB-README.md](operations/rate-limiting/HTB-README.md) | `operations/rate-limiting/HTB-README.md` |

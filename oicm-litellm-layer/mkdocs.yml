@@ -625,6 +625,7 @@ nav:
   - Performance and Rate Limiting:
       - 'Research Index: Performance and Spend Analytics': research-index.md
       - Spend Dashboard View Repair (plan): operations/performance/spend-view-repair-plan.md
+      - Prisma Shutdown and PgBouncer Verification (plan): operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md
       - Executive Summary (measurements): operations/performance/executive-summary.md
       - Before and After Configuration: operations/performance/before-after-correct-configuration.md
       - Analytics Read OOM (logic map): operations/performance/analytics-reads-prisma-engine-oom-LOGIC-MAP.md
