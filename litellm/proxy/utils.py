@@ -1544,6 +1544,7 @@ def _proxy_only_error_log_fields(
 
 _EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
 
+
 def _exception_chain(exception: BaseException) -> tuple[BaseException, ...]:
     chain: Final[list[BaseException]] = [exception]  # mutable-ok: built once, returned frozen
     for _ in range(_EXCEPTION_CHAIN_MAX_DEPTH):
@@ -6669,14 +6670,6 @@ class PrismaClient:
             )
             raise e
 
-    # Define a retrying strategy with exponential backoff
-    @backoff.on_exception(
-        backoff.expo,
-        Exception,  # base exception to catch for the backoff
-        max_tries=3,  # maximum number of retries
-        max_time=10,  # maximum total time to retry for
-        on_backoff=on_backoff,  # specifying the function to call on backoff
-    )
     async def disconnect(self):
         start_time: Final = time.time()
         try:

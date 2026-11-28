@@ -66,14 +66,15 @@ class _PrismaEngine(Protocol):
 
 
 class _PrismaClient(Protocol):
-    _Prisma__engine: _PrismaEngine
+    _Prisma__engine: _PrismaEngine | None
 
     @property
     def _engine(self) -> _PrismaEngine: ...
 
 
 class _PrismaDrainTracker:
-    def __init__(self) -> None:
+    def __init__(self, engine: _PrismaEngine | None = None) -> None:
+        self.engine = engine
         self._active_operations = 0
         self._transactions: frozenset[str] = frozenset()
         self._drained = asyncio.Event()
@@ -243,6 +244,8 @@ class PrismaWrapper:
     TOKEN_REFRESH_MIN_SLEEP_SECONDS = 30
 
     ENGINE_RETIREMENT_DRAIN_TIMEOUT_SECONDS = 90
+    DISCONNECT_TIMEOUT_SECONDS = 10
+    SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 10
 
     def __init__(
         self,
@@ -341,43 +344,47 @@ class PrismaWrapper:
             return None
         if isinstance(engine, _TrackedPrismaEngine):
             return engine.tracker
-        tracker: Final = _PrismaDrainTracker()
+        tracker: Final = _PrismaDrainTracker(engine)
         self._write_engine(prisma_client, _TrackedPrismaEngine(engine, tracker))
         return tracker
 
     def _get_engine_pid(self, prisma_client: "Prisma | _PrismaClient | None" = None) -> int:
-        """Get the PID of the current Prisma engine subprocess, or 0 if unavailable.
+        """Return a live engine's PID even when public access reports "disconnected".
 
-        Must never raise: it runs inside the reconnect path, where the client
-        may be in any broken state. Prisma's ``_engine`` is a property that
-        raises ``ClientNotConnectedError`` on a disconnected client; if that
-        escaped here, ``recreate_prisma_client`` would fail before it could
-        build a replacement client and the reconnect loop could never recover.
+        Prisma clears its connected flag before all engine-backed operations
+        settle. The private engine still owns the child process and its pool,
+        so treating that status as no engine leaks every one of them.
         """
         from prisma.errors import ClientNotConnectedError
 
+        target_prisma: Final = self._original_prisma if prisma_client is None else prisma_client
+        tracker: Final = self._active_drain_tracker if target_prisma is self._original_prisma else None
         try:
-            target_prisma: Final = self._original_prisma if prisma_client is None else prisma_client
-            pid: Final = self._read_engine(target_prisma).process.pid
-            if isinstance(pid, int):
-                return pid
+            engine: Final = self._read_engine(target_prisma)  # pyright: ignore[reportArgumentType]  # validated Prisma shape
+            return engine.process.pid if isinstance(engine.process.pid, int) else 0
         except (AttributeError, ClientNotConnectedError, TypeError):
-            pass
+            if tracker is not None and tracker.engine is not None:
+                return tracker.engine.process.pid if isinstance(tracker.engine.process.pid, int) else 0
         return 0
 
-    async def _retire_engine_when_drained(self, pid: int, tracker: _PrismaDrainTracker | None) -> None:
+    async def _retire_engine_when_drained(
+        self,
+        pid: int,
+        tracker: _PrismaDrainTracker | None,
+        drain_timeout: float | None = None,
+    ) -> None:
+        effective_timeout: Final = (
+            self.ENGINE_RETIREMENT_DRAIN_TIMEOUT_SECONDS if drain_timeout is None else drain_timeout
+        )
         if tracker is not None:
             try:
-                await asyncio.wait_for(
-                    tracker.wait_until_drained(),
-                    timeout=self.ENGINE_RETIREMENT_DRAIN_TIMEOUT_SECONDS,
-                )
+                await asyncio.wait_for(tracker.wait_until_drained(), timeout=effective_timeout)
             except asyncio.TimeoutError:
                 verbose_proxy_logger.warning(
                     "%sReplaced prisma engine PID %s did not drain within %ss; killing it with work still in flight.",
                     self._log_prefix,
                     pid,
-                    self.ENGINE_RETIREMENT_DRAIN_TIMEOUT_SECONDS,
+                    effective_timeout,
                 )
         await self._kill_engine_process(pid)
 
@@ -390,6 +397,20 @@ class PrismaWrapper:
 
     def _retirement_finished(self, retirement_task: asyncio.Task[None]) -> None:
         self._retirement_tasks = self._retirement_tasks.difference((retirement_task,))
+
+    async def disconnect(self, timeout: float | timedelta | None = None) -> None:
+        await self.stop_token_refresh_task()
+        effective_timeout: Final = timeout.total_seconds() if isinstance(timeout, timedelta) else timeout
+        tracker: Final = self._active_drain_tracker or self._instrument_prisma_client(self._original_prisma)
+        pid: Final = self._get_engine_pid()
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(lambda: asyncio.run(self._original_prisma.disconnect(effective_timeout))),
+                self.DISCONNECT_TIMEOUT_SECONDS,
+            )
+        except BaseException:
+            await self._retire_engine_when_drained(pid, tracker, self.SHUTDOWN_DRAIN_TIMEOUT_SECONDS)
+            raise
 
     async def connect(self, timeout: int | timedelta | None = None) -> None:
         if timeout is None:
@@ -670,7 +691,10 @@ class PrismaWrapper:
             if len(self._expected_engine_deaths) >= 64:
                 self._expected_engine_deaths.clear()
             self._expected_engine_deaths.add(old_engine_pid)
-            await self._kill_engine_process(old_engine_pid)
+            self._schedule_engine_retirement(
+                old_engine_pid,
+                self._active_drain_tracker or self._instrument_prisma_client(self._original_prisma),
+            )
 
         datasource: Final = DatasourceOverride(url=new_db_url) if self._recreate_uses_datasource else None
         if http_client is not None and datasource is not None:

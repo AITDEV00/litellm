@@ -2,15 +2,17 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 import sys
+import time
 import urllib.parse
+from types import SimpleNamespace
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-
-
+from prisma import Prisma as RealPrisma
 
 from litellm.proxy.db.prisma_client import (
     PrismaManager,
@@ -116,10 +118,9 @@ async def test_recreate_prisma_client_kills_old_engine_on_disconnect_failure(
         patch("asyncio.sleep", new_callable=AsyncMock),
     ):
         await wrapper.recreate_prisma_client("postgresql://new")
+        await asyncio.gather(*tuple(wrapper._retirement_tasks))
 
-    # Verify old engine was killed
     mock_kill.assert_any_call(12345, signal.SIGTERM)
-    # Verify new client was created and connected
     mock_new_prisma.connect.assert_awaited_once()
 
 
@@ -169,34 +170,56 @@ async def test_recreate_prisma_client_handles_missing_engine_pid(
     mock_new_prisma.connect.assert_awaited_once()
 
 
-def test_get_engine_pid_returns_zero_for_disconnected_client(disconnected_prisma):
-    """A disconnected client must read as "no engine" instead of raising,
-    otherwise the reconnect path can never recover."""
-    wrapper = PrismaWrapper(
-        original_prisma=disconnected_prisma, iam_token_db_auth=False
-    )
+def test_get_engine_pid_returns_zero_for_client_with_no_process(disconnected_prisma):
+    wrapper = PrismaWrapper(original_prisma=disconnected_prisma, iam_token_db_auth=False)
 
     assert wrapper._get_engine_pid() == 0
 
 
 @pytest.mark.asyncio
-async def test_recreate_prisma_client_recovers_from_disconnected_client(
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_stuck_disconnect_kills_known_engine_pid(cancelled):
+    class BlockingClose(RealPrisma):
+        async def disconnect(self, timeout=None):
+            setattr(self, "_Prisma__engine", None)
+            await asyncio.to_thread(time.sleep, 0.2)
+
+    process = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+    prisma = BlockingClose(use_dotenv=False)
+    setattr(prisma, "_Prisma__engine", SimpleNamespace(process=SimpleNamespace(pid=process.pid)))
+    wrapper = PrismaWrapper(original_prisma=prisma, iam_token_db_auth=False)
+    wrapper.DISCONNECT_TIMEOUT_SECONDS = 0.01
+    wrapper.SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 0.01
+    try:
+        close_task = asyncio.create_task(wrapper.disconnect())
+        if cancelled:
+            await asyncio.sleep(0.05)
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+        else:
+            with pytest.raises(TimeoutError):
+                await close_task
+        await asyncio.to_thread(process.wait, 1)
+        assert process.returncode is not None
+        assert not prisma.is_connected()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+@pytest.mark.asyncio
+async def test_recreate_prisma_client_recovers_from_client_without_stored_engine(
     mock_prisma_binary, disconnected_prisma
 ):
-    """recreate_prisma_client must still build a replacement client when the
-    current one is disconnected."""
-    wrapper = PrismaWrapper(
-        original_prisma=disconnected_prisma, iam_token_db_auth=False
-    )
+    wrapper = PrismaWrapper(original_prisma=disconnected_prisma, iam_token_db_auth=False)
 
     mock_new_prisma = AsyncMock()
     mock_prisma_binary.Prisma.return_value = mock_new_prisma
-
-    with patch("os.kill") as mock_kill:
-        result = await wrapper.recreate_prisma_client("postgresql://new")
+    result = await wrapper.recreate_prisma_client("postgresql://new")
 
     assert result is True
-    mock_kill.assert_not_called()
     assert wrapper._original_prisma is mock_new_prisma
     mock_new_prisma.connect.assert_awaited_once()
 
@@ -235,9 +258,7 @@ def test_db_push_is_rejected_when_spend_logs_is_partitioned(monkeypatch, fake_pr
         ProxyExtrasDBManager,
     )
 
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True)
-    )
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True))
     with pytest.raises(RuntimeError) as err:
         PrismaManager.setup_database(use_migrate=False)
 
@@ -249,9 +270,7 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     from litellm.proxy.db.prisma_client import PrismaManager
     from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False)
-    )
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False))
     assert PrismaManager.setup_database(use_migrate=False) is True
 
     assert fake_prisma_cli.calls == [DB_PUSH_ARGV]

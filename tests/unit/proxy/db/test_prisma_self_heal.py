@@ -384,6 +384,7 @@ async def test_recreate_prisma_client_kills_old_engine_without_disconnect(
         fake_new_prisma.connect = AsyncMock(return_value=None)
         with patch("prisma.Prisma", return_value=fake_new_prisma):
             await client.db.recreate_prisma_client("postgresql://test")
+            await asyncio.gather(*tuple(client.db._retirement_tasks))
 
     mock_kill.assert_any_call(9999, signal.SIGTERM)
     disconnect_mock.assert_not_awaited()
