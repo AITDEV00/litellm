@@ -210,6 +210,63 @@ async def test_stuck_disconnect_kills_known_engine_pid(cancelled):
 
 
 @pytest.mark.asyncio
+async def test_close_that_finishes_before_the_deadline_is_not_a_failure():
+    class SlowClose(RealPrisma):
+        async def disconnect(self, timeout=None):
+            setattr(self, "_Prisma__engine", None)
+            await asyncio.to_thread(time.sleep, 0.05)
+
+    process = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+    prisma = SlowClose(use_dotenv=False)
+    setattr(prisma, "_Prisma__engine", SimpleNamespace(process=SimpleNamespace(pid=process.pid)))
+    wrapper = PrismaWrapper(original_prisma=prisma, iam_token_db_auth=False)
+    wrapper.DISCONNECT_TIMEOUT_SECONDS = 2
+    try:
+        await wrapper.disconnect()
+        assert process.poll() is None
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.asyncio
+async def test_failed_close_propagates_its_own_error_after_retiring_the_engine():
+    class FailingClose(RealPrisma):
+        async def disconnect(self, timeout=None):
+            setattr(self, "_Prisma__engine", None)
+            raise RuntimeError("engine refused to close")
+
+    process = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+    prisma = FailingClose(use_dotenv=False)
+    setattr(prisma, "_Prisma__engine", SimpleNamespace(process=SimpleNamespace(pid=process.pid)))
+    wrapper = PrismaWrapper(original_prisma=prisma, iam_token_db_auth=False)
+    try:
+        with pytest.raises(RuntimeError, match="engine refused to close"):
+            await wrapper.disconnect()
+        await asyncio.to_thread(process.wait, 5)
+        assert process.returncode is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+@pytest.mark.asyncio
+async def test_engine_pid_survives_the_private_engine_being_cleared():
+    process = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+    prisma = RealPrisma(use_dotenv=False)
+    setattr(prisma, "_Prisma__engine", SimpleNamespace(process=SimpleNamespace(pid=process.pid)))
+    wrapper = PrismaWrapper(original_prisma=prisma, iam_token_db_auth=False)
+    try:
+        assert wrapper._get_engine_pid() == process.pid
+        setattr(prisma, "_Prisma__engine", None)
+        assert wrapper._get_engine_pid() == process.pid
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.asyncio
 async def test_recreate_prisma_client_recovers_from_client_without_stored_engine(
     mock_prisma_binary, disconnected_prisma
 ):

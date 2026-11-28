@@ -66,7 +66,7 @@ class _PrismaEngine(Protocol):
 
 
 class _PrismaClient(Protocol):
-    _Prisma__engine: _PrismaEngine | None
+    _Prisma__engine: _PrismaEngine
 
     @property
     def _engine(self) -> _PrismaEngine: ...
@@ -74,7 +74,7 @@ class _PrismaClient(Protocol):
 
 class _PrismaDrainTracker:
     def __init__(self, engine: _PrismaEngine | None = None) -> None:
-        self.engine = engine
+        self.engine: Final = engine
         self._active_operations = 0
         self._transactions: frozenset[str] = frozenset()
         self._drained = asyncio.Event()
@@ -291,6 +291,7 @@ class PrismaWrapper:
         self._last_refresh_time: datetime | None = None
         self._active_drain_tracker = self._instrument_prisma_client(original_prisma)
         self._retirement_tasks: frozenset[asyncio.Task[None]] = frozenset()
+        self._abandoned_closes: frozenset[asyncio.Task[None]] = frozenset()
 
         # Coordination for planned engine restarts (issue #29176). Every
         # `recreate_prisma_client` SIGTERMs the running query-engine on
@@ -352,20 +353,36 @@ class PrismaWrapper:
         """Return a live engine's PID even when public access reports "disconnected".
 
         Prisma clears its connected flag before all engine-backed operations
-        settle. The private engine still owns the child process and its pool,
-        so treating that status as no engine leaks every one of them.
+        settle, and a successful ``disconnect`` nulls the private engine, so
+        neither is proof the child has been reaped. The tracker keeps the last
+        engine it saw for exactly this window.
         """
+        target_prisma: Final = self._original_prisma if prisma_client is None else prisma_client
+        engine: Final = self._live_engine(target_prisma)
+        if engine is not None:
+            pid: Final = engine.process.pid
+            if isinstance(pid, int):
+                return pid
+        return self._tracked_engine_pid(target_prisma)
+
+    @staticmethod
+    def _live_engine(prisma_client: "Prisma | _PrismaClient") -> _PrismaEngine | None:
         from prisma.errors import ClientNotConnectedError
 
-        target_prisma: Final = self._original_prisma if prisma_client is None else prisma_client
-        tracker: Final = self._active_drain_tracker if target_prisma is self._original_prisma else None
         try:
-            engine: Final = self._read_engine(target_prisma)  # pyright: ignore[reportArgumentType]  # validated Prisma shape
-            return engine.process.pid if isinstance(engine.process.pid, int) else 0
+            engine: Final = PrismaWrapper._read_engine(prisma_client)  # pyright: ignore[reportArgumentType, reportPrivateUsage]  # Prisma structurally satisfies the protocol
         except (AttributeError, ClientNotConnectedError, TypeError):
-            if tracker is not None and tracker.engine is not None:
-                return tracker.engine.process.pid if isinstance(tracker.engine.process.pid, int) else 0
-        return 0
+            return None
+        return engine if hasattr(engine, "process") else None
+
+    def _tracked_engine_pid(self, prisma_client: "Prisma | _PrismaClient") -> int:
+        if prisma_client is not self._original_prisma or self._active_drain_tracker is None:
+            return 0
+        engine: Final = self._active_drain_tracker.engine
+        if engine is None:
+            return 0
+        pid: Final = engine.process.pid
+        return pid if isinstance(pid, int) else 0
 
     async def _retire_engine_when_drained(
         self,
@@ -381,7 +398,7 @@ class PrismaWrapper:
                 await asyncio.wait_for(tracker.wait_until_drained(), timeout=effective_timeout)
             except asyncio.TimeoutError:
                 verbose_proxy_logger.warning(
-                    "%sReplaced prisma engine PID %s did not drain within %ss; killing it with work still in flight.",
+                    "%sPrisma engine PID %s did not drain within %ss; killing it with work still in flight.",
                     self._log_prefix,
                     pid,
                     effective_timeout,
@@ -398,19 +415,41 @@ class PrismaWrapper:
     def _retirement_finished(self, retirement_task: asyncio.Task[None]) -> None:
         self._retirement_tasks = self._retirement_tasks.difference((retirement_task,))
 
+    def _abandoned_close_finished(self, close_task: asyncio.Task[None]) -> None:
+        self._abandoned_closes = self._abandoned_closes.difference((close_task,))
+        if not close_task.cancelled():
+            close_task.exception()
+
     async def disconnect(self, timeout: float | timedelta | None = None) -> None:
-        await self.stop_token_refresh_task()
         effective_timeout: Final = timeout.total_seconds() if isinstance(timeout, timedelta) else timeout
         tracker: Final = self._active_drain_tracker or self._instrument_prisma_client(self._original_prisma)
         pid: Final = self._get_engine_pid()
+        deadline: Final = asyncio.get_running_loop().time() + self.DISCONNECT_TIMEOUT_SECONDS
+        close_task: Final = asyncio.create_task(
+            asyncio.to_thread(lambda: asyncio.run(self._original_prisma.disconnect(effective_timeout)))
+        )
         try:
-            await asyncio.wait_for(
-                asyncio.to_thread(lambda: asyncio.run(self._original_prisma.disconnect(effective_timeout))),
-                self.DISCONNECT_TIMEOUT_SECONDS,
-            )
-        except BaseException:
-            await self._retire_engine_when_drained(pid, tracker, self.SHUTDOWN_DRAIN_TIMEOUT_SECONDS)
+            await asyncio.wait((close_task,), timeout=self.DISCONNECT_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            await self._retire_engine_when_drained(pid, tracker, self._remaining_drain_budget(deadline))
             raise
+        if not close_task.done():
+            self._abandoned_closes = self._abandoned_closes.union((close_task,))
+            close_task.add_done_callback(self._abandoned_close_finished)
+            await self._retire_engine_when_drained(pid, tracker, self._remaining_drain_budget(deadline))
+            raise TimeoutError(
+                f"Prisma disconnect did not finish within {self.DISCONNECT_TIMEOUT_SECONDS}s; retired engine PID {pid}"
+            )
+        if close_task.cancelled():
+            await self._retire_engine_when_drained(pid, tracker, self._remaining_drain_budget(deadline))
+            raise asyncio.CancelledError
+        if close_task.exception() is None:
+            return
+        await self._retire_engine_when_drained(pid, tracker, self._remaining_drain_budget(deadline))
+        await close_task
+
+    def _remaining_drain_budget(self, deadline: float) -> float:
+        return max(0.0, min(self.SHUTDOWN_DRAIN_TIMEOUT_SECONDS, deadline - asyncio.get_running_loop().time()))
 
     async def connect(self, timeout: int | timedelta | None = None) -> None:
         if timeout is None:
@@ -423,14 +462,10 @@ class PrismaWrapper:
     async def _kill_engine_process(pid: int) -> None:
         """Force-kill the engine subprocess to prevent DB connection pool leaks.
 
-        Called on every reconnect (in `recreate_prisma_client`) to retire the
-        old query-engine subprocess without invoking prisma-client-py's
-        synchronous `disconnect()` — which blocks the asyncio event loop on
-        `subprocess.Popen.wait()` for 30-120+ seconds when the engine is
-        stuck on TCP close.
-
-        Sends SIGTERM for graceful shutdown, waits briefly, then SIGKILL as
-        a backstop.
+        Retires the query-engine without invoking prisma-client-py's synchronous
+        `disconnect()`, which blocks on `subprocess.Popen.wait()` for 30-120+
+        seconds when the engine is stuck on TCP close. Sends SIGTERM for
+        graceful shutdown, waits briefly, then SIGKILL as a backstop.
         """
         if pid <= 0:
             return
@@ -439,7 +474,7 @@ class PrismaWrapper:
         except (ProcessLookupError, PermissionError, OSError):
             return  # Already dead or inaccessible
         verbose_proxy_logger.warning(
-            "Sent SIGTERM to prisma-query-engine PID %s during reconnect.",
+            "Sent SIGTERM to prisma-query-engine PID %s.",
             pid,
         )
         # Brief wait for graceful shutdown, then force-kill
