@@ -276,6 +276,7 @@ plugins:
         performance/executive-summary.md: operations/performance/executive-summary.md
         performance/granian-worker-recycle-engine-census.md: operations/performance/granian-worker-recycle-engine-census.md
         performance/dev-pgbouncer-ab-result.md: operations/performance/dev-pgbouncer-ab-result.md
+        performance/prod-rollout-option1-lifecycle-result.md: operations/performance/prod-rollout-option1-lifecycle-result.md
         performance/live-data/README.md: operations/performance/live-data/README.md
         performance/model-performance-30d-read-fix-CODESMELL-AUDIT.md: operations/performance/model-performance-30d-read-fix-CODESMELL-AUDIT.md
         performance/model-performance-30d-read-fix-LOGIC-MAP.md: operations/performance/model-performance-30d-read-fix-LOGIC-MAP.md
@@ -631,6 +632,7 @@ nav:
       - Prisma Shutdown and PgBouncer Verification (plan): operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md
       - Granian Worker Recycle Engine Census (runbook): operations/performance/granian-worker-recycle-engine-census.md
       - Dev PgBouncer A/B Result: operations/performance/dev-pgbouncer-ab-result.md
+      - Prod Rollout Option 1 Lifecycle Result (2026-11-29): operations/performance/prod-rollout-option1-lifecycle-result.md
       - Executive Summary (measurements): operations/performance/executive-summary.md
       - Before and After Configuration: operations/performance/before-after-correct-configuration.md
       - Analytics Read OOM (logic map): operations/performance/analytics-reads-prisma-engine-oom-LOGIC-MAP.md

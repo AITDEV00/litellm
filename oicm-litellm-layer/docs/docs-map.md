@@ -204,6 +204,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Prisma shutdown Granian verification and optional PgBouncer A/B plan | `docs/operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md` |
 | Granian worker recycle query-engine census runbook and dev result | `docs/operations/performance/granian-worker-recycle-engine-census.md` |
 | Dev PgBouncer A/B measurement result | `docs/operations/performance/dev-pgbouncer-ab-result.md` |
+| Option 1 prod rollout result (lifecycle image, recycle pending) | `docs/operations/performance/prod-rollout-option1-lifecycle-result.md` |
 
 ## Custom routes
 
