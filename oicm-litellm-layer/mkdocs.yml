@@ -298,6 +298,7 @@ plugins:
         techniques/debug_pod_technique.md: engineering/techniques/debug_pod_technique.md
         techniques/logic_mapping_technique.md: engineering/techniques/logic_mapping_technique.md
         techniques/smell-audit-mcp-source-link.md: engineering/techniques/smell-audit-mcp-source-link.md
+        techniques/smell-audit-prisma-shutdown-pgbouncer.md: engineering/techniques/smell-audit-prisma-shutdown-pgbouncer.md
         techniques/upstream_merge_technique.md: engineering/techniques/upstream_merge_technique.md
         techniques/vertical_slice_technique.md: engineering/techniques/vertical_slice_technique.md
         usage-guides/CLEF_FLASH_SYSTEMONE_GUIDE.md: guides/models-and-voice/CLEF_FLASH_SYSTEMONE_GUIDE.md
@@ -668,4 +669,5 @@ nav:
       - Upstream Merge: engineering/techniques/upstream_merge_technique.md
       - Vertical Slice Design: engineering/techniques/vertical_slice_technique.md
       - MCP Source-Link Audit (2026-11-18): engineering/techniques/smell-audit-mcp-source-link.md
+      - Prisma Shutdown / PgBouncer Audit (2026-11-29): engineering/techniques/smell-audit-prisma-shutdown-pgbouncer.md
   - Docs Map: docs-map.md

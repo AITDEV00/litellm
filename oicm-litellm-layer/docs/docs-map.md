@@ -250,6 +250,8 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Code smell detection technique | `docs/engineering/techniques/code_smell_detection_technique.md` |
 | Upstream pull & branch merge | `docs/engineering/techniques/upstream_merge_technique.md` |
 | Debug pod technique | `docs/engineering/techniques/debug_pod_technique.md` |
+| Smell audit: mcp-source-link | `docs/engineering/techniques/smell-audit-mcp-source-link.md` |
+| Smell audit: prisma shutdown / pgbouncer db slice | `docs/engineering/techniques/smell-audit-prisma-shutdown-pgbouncer.md` |
 
 ## OICM custom code
 
