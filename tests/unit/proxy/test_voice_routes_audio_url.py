@@ -548,6 +548,143 @@ class TestVoiceManagementModelScoping:
         assert resolved.get("model") is None
 
 
+class TestExplicitModelRejectsUnsupportedAction:
+    """An explicitly scoped voice-management action the chosen provider does
+    not support must be refused with a 400 at the route seam.
+
+    The live bug: GET /v1/voices/profiles/{id}?model=fishaudio/drama-3 was
+    accepted because the explicit model skipped the capability filter in
+    _resolve_voice_model, then the Drama 3 transformation fell into its
+    register branch and answered a profile read with a name/ref_audio
+    validation error. A scoped request must never be re-routed to another
+    provider either: the caller named a pod, so the answer comes from that
+    pod or not at all."""
+
+    MODELS: Final = [
+        {"model_name": "omnivoice", "litellm_params": {"model": "omnivoice/omnivoice", "mode": "audio_speech"}},
+        {"model_name": "drama3", "litellm_params": {"model": "drama3/drama-3", "mode": "audio_speech"}},
+    ]
+
+    def _patch(
+        self, monkeypatch: pytest.MonkeyPatch, forwarded: dict[str, Any]
+    ) -> None:
+        """Wire the routing path to record whether the request reached it."""
+
+        async def _route(**kwargs: Any) -> Any:
+            forwarded["data"] = kwargs["data"]
+
+            async def _done() -> dict:
+                return {"should never be returned": True}
+
+            return _done()
+
+        async def _add_data(**kwargs: Any) -> Any:
+            return kwargs["data"]
+
+        monkeypatch.setattr(voice_routes, "route_request", _route)
+        monkeypatch.setattr(voice_routes, "add_litellm_data_to_request", _add_data)
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.llm_router",
+            _FakeRouter(self.MODELS),
+            raising=False,
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None, raising=False)
+
+        logging_obj = MagicMock()
+        logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kw: kw["data"])
+        logging_obj.update_request_status = AsyncMock()
+        logging_obj.post_call_failure_hook = AsyncMock()
+        logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+        monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", logging_obj)
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {}, raising=False)
+        monkeypatch.setattr("litellm.proxy.proxy_server.version", "0.0.0-test", raising=False)
+        monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", None, raising=False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "route_fn", "action"),
+        [
+            ("/v1/voices/profiles/x", "get_voice_profile", "get_profile"),
+            ("/v1/voices/profiles", "list_voice_profiles", "list_profiles"),
+            ("/v1/voices/profiles/x", "update_voice_profile", "update_profile"),
+        ],
+    )
+    async def test_scoped_unsupported_action_is_rejected_before_routing(
+        self, monkeypatch: pytest.MonkeyPatch, path: str, route_fn: str, action: str
+    ) -> None:
+        forwarded: dict[str, Any] = {}
+        self._patch(monkeypatch, forwarded)
+
+        route_kwargs: Final[dict[str, Any]] = (
+            {"profile_id": "x"} if action != "list_profiles" else {}
+        )
+        with pytest.raises(HTTPException) as raised:
+            await getattr(voice_routes, route_fn)(
+                request=_mnemonic_request(path, query_string=b"model=drama3"),
+                fastapi_response=MagicMock(),
+                user_api_key_dict=MagicMock(user_id=None, allowed_model_region="", models=None, team_models=None),
+                **route_kwargs,
+            )
+
+        assert raised.value.status_code == 400
+        assert "does not support" in str(raised.value.detail)
+        assert action in str(raised.value.detail)
+        assert "drama3" in str(raised.value.detail)
+        # the action must never reach the routing path, let alone the
+        # transformation's register branch
+        assert forwarded == {}
+
+    @pytest.mark.asyncio
+    async def test_scoped_supported_action_still_routes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        forwarded: dict[str, Any] = {}
+        self._patch(monkeypatch, forwarded)
+
+        await voice_routes.delete_voice_profile(
+            request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=drama3"),
+            fastapi_response=MagicMock(),
+            profile_id="x",
+            user_api_key_dict=MagicMock(user_id=None, allowed_model_region="", models=None, team_models=None),
+        )
+
+        assert forwarded["data"]["model"] == "drama3"
+        assert forwarded["data"]["voice_data"]["action"] == "delete_profile"
+
+    @pytest.mark.asyncio
+    async def test_scoped_action_on_unrelated_provider_still_routes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        forwarded: dict[str, Any] = {}
+        self._patch(monkeypatch, forwarded)
+
+        await voice_routes.get_voice_profile(
+            request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=omnivoice"),
+            fastapi_response=MagicMock(),
+            profile_id="x",
+            user_api_key_dict=MagicMock(user_id=None, allowed_model_region="", models=None, team_models=None),
+        )
+
+        assert forwarded["data"]["model"] == "omnivoice"
+        assert forwarded["data"]["voice_data"]["action"] == "get_profile"
+
+    @pytest.mark.asyncio
+    async def test_unscoped_unsupported_action_still_resolves_to_a_capable_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        forwarded: dict[str, Any] = {}
+        self._patch(monkeypatch, forwarded)
+
+        await voice_routes.get_voice_profile(
+            request=_mnemonic_request("/v1/voices/profiles/x"),
+            fastapi_response=MagicMock(),
+            profile_id="x",
+            user_api_key_dict=MagicMock(user_id=None, allowed_model_region="", models=None, team_models=None),
+        )
+
+        assert forwarded["data"]["model"] == "omnivoice"
+
+
 class TestVoiceResolutionHeaders:
     """Unscoped voice calls must surface that they fell back and which model
     actually served them, in headers, so callers do not have to read the

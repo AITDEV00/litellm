@@ -21,6 +21,32 @@ def test_drama3_voice_declares_no_load_action():
     assert "load" not in Drama3VoiceConfig.SUPPORTED_VOICE_ACTIONS
 
 
+def test_drama3_voice_declares_no_profile_read_actions():
+    """The pod has no read-by-id API: its OpenAPI exposes only GET/POST
+    /v1/audio/voices and DELETE /v1/audio/voices/{name}. If a profile-read
+    action were ever declared here, an explicitly scoped
+    GET /v1/voices/profiles/{id}?model=... would stop being rejected at the
+    route seam and fall into the register branch of the transformation."""
+    for action in ("get_profile", "list_profiles", "create_profile", "update_profile"):
+        assert action not in Drama3VoiceConfig.SUPPORTED_VOICE_ACTIONS
+
+
+def test_drama3_voice_undeclared_action_still_maps_to_register():
+    """A transformation reached with an action outside its declared set must
+    not pretend to serve it. The pod's only POST /v1/audio/voices shape is
+    registration, so the config keeps treating anything undeclared as a
+    register; the route seam is what must keep such actions from arriving."""
+    data = _config().transform_create_voice_request(
+        model="fishaudio/drama-3",
+        voice_data={"name": "X", "ref_audio": ("a.wav", b"riff", "audio/wav")},
+        optional_params={},
+        litellm_params={"voice_action": "get_profile", "profile_id": "X"},
+        headers={},
+    )
+    assert "method" not in data
+    assert data["form_data"]["name"] == "X"
+
+
 def test_drama3_voice_list_url():
     url = _config().get_complete_url(
         model="fishaudio/drama-3",

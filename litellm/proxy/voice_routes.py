@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import traceback
 from collections.abc import Iterator
-from typing import Any, AsyncGenerator, Dict, Final
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, Final, Protocol
 
 import orjson
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
@@ -59,6 +59,13 @@ DISCOVERY_ROUTES: Final[frozenset[str]] = frozenset(
 )
 
 _API_VERSION_PREFIX = "/v1"
+
+if TYPE_CHECKING:
+
+    class _RouterLike(Protocol):
+        """The slice of the router the voice seam reads: its deployments."""
+
+        model_list: Final[list[dict[str, Any]]]  # mutable-ok: the Router's own model_list is a genuinely mutable list; the Protocol only describes the attribute, it does not own it
 
 _VOICE_DATA_KEYS = frozenset(
     {
@@ -166,6 +173,58 @@ def _resolve_voice_model(router_instance: Any, action: str) -> str | None:
         if model_str.split("/", 1)[0] in capable:
             return deployment.get("model_name")
     return None
+
+
+def _model_provider(router_instance: _RouterLike, model: str) -> str | None:
+    """The provider prefix of the deployment a model name resolves to.
+
+    An explicitly chosen model must be answered by its own provider or not at
+    all: after the caller names a pod, falling through to a different
+    provider's registry would silently register or delete a voice somewhere
+    else. Returns None when no deployment matches, and the caller decides
+    what an unknown model means.
+    """
+    for deployment in _audio_deployments_by_priority(router_instance, provider=None):  # pyright: ignore[reportUnknownVariableType]  # DeploymentTypedDict's optional fields surface as Unknown
+        if deployment.get("model_name") == model:  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # DeploymentTypedDict's optional fields surface as Unknown
+            return str(deployment.get("litellm_params", {}).get("model", "")).split("/", 1)[0]  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # DeploymentTypedDict's optional fields surface as Unknown
+    return None
+
+
+def _reject_unsupported_explicit_action(
+    router_instance: _RouterLike,
+    model: str,
+    action: str,
+) -> None:
+    """Refuse an explicitly scoped action the chosen provider cannot serve.
+
+    Unscoped requests resolve through _resolve_voice_model, which only picks
+    providers whose declared SUPPORTED_VOICE_ACTIONS include the action. An
+    explicit ?model= skipped that filter, so a get_profile scoped to a
+    registry-only provider fell into that provider's register branch and came
+    back as a name/ref_audio validation error. Refuse it here with the reason,
+    the provider, and its supported actions instead of forwarding anything.
+    """
+    provider: Final = _model_provider(router_instance, model)
+    if provider is None:
+        return
+    import litellm  # noqa: PLC0415  # deferred like every other import in this router
+    from litellm.llms.oicm_providers import get_provider_voice_config
+
+    try:
+        member: Final = litellm.LlmProviders(provider)
+    except ValueError:
+        return
+    config: Final = get_provider_voice_config(member)
+    if config is None or action in config.SUPPORTED_VOICE_ACTIONS:
+        return
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            f"Model '{model}' (provider '{provider}') does not support the "
+            f"'{action}' voice action. Supported actions: "
+            f"{', '.join(sorted(config.SUPPORTED_VOICE_ACTIONS))}."
+        ),
+    )
 
 
 # Upstream LiteLLM surfaces routing/fallback decisions as x-litellm-* headers
@@ -440,6 +499,13 @@ async def create_voice(
             )
         )
 
+        if explicit_model is not None and proxy_server_mod.llm_router is not None:
+            _reject_unsupported_explicit_action(
+                proxy_server_mod.llm_router,
+                str(explicit_model),  # pyright: ignore[reportUnknownArgumentType]  # explicit_model is str | Unknown from add_litellm_data_to_request's dict merge
+                "register",
+            )
+
         voice_data = {k: data.pop(k) for k in list(data.keys()) if k in _VOICE_DATA_KEYS}
         # The route owns the action. Without this a client could POST here with
         # action="delete_profile" and drive a different pod operation through
@@ -559,6 +625,16 @@ async def _route_voice_management(
                 else None
             )
         )
+
+        # An explicitly chosen model bypassed the capability filter in
+        # _resolve_voice_model, so the chosen provider is on record here for
+        # supporting the action or the request stops before any pod sees it.
+        if explicit_model is not None and proxy_server_mod.llm_router is not None:
+            _reject_unsupported_explicit_action(
+                proxy_server_mod.llm_router,
+                str(explicit_model),  # pyright: ignore[reportUnknownArgumentType]  # explicit_model is str | Unknown from add_litellm_data_to_request's dict merge
+                action,
+            )
 
         voice_data = {k: data.pop(k) for k in list(data.keys()) if k in _VOICE_DATA_KEYS}
         voice_data["action"] = action

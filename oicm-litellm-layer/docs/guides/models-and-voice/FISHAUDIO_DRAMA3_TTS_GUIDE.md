@@ -19,9 +19,25 @@ master key, so the status codes are what a customer sees.
 | `DELETE` | `/v1/voices/profiles/{name}` | Delete an uploaded voice                            | 200                        |
 | `GET`    | `/v1/voices`                 | List voices (see caveat below)                      | 200                        |
 | `GET`    | `/v1/voices/profiles`        | Alias of the same listing                           | 200                        |
-| `GET`    | `/v1/voices/profiles/{name}` | Fetch one profile                                   | 200                        |
+| `GET`    | `/v1/voices/profiles/{name}` | Fetch one profile                                   | **400** when scoped to Drama 3 (see below) |
 | `GET`    | `/v1/models`                 | Confirm the model is visible to your key            | 200                        |
 | `POST`   | `/v1/audio/speech/batch`     | Batch synthesis                                     | **404**, not proxied |
+
+The Drama 3 pod itself has no read-by-id API: its OpenAPI exposes only
+`GET/POST /v1/audio/voices` and `DELETE /v1/audio/voices/{name}`. A profile
+read scoped to `?model=fishaudio/drama-3` is therefore rejected by the
+gateway with HTTP 400 and a body naming the provider, the action, and the
+actions it does support:
+
+```json
+{"error":{"message":"Model 'fishaudio/drama-3' (provider 'drama3') does not
+support the 'get_profile' voice action. Supported actions: delete_profile,
+list, register.","type":"BadRequestError"}}
+```
+
+An unscoped `GET /v1/voices/profiles/{name}` still resolves to a provider
+that serves profile reads (OmniVoice on this gateway), which is where the
+earlier "200 fetch one profile" verification actually landed.
 
 Base URL for every example: `https://litellm.ecouncil.ae`.
 
@@ -312,8 +328,11 @@ curl -s -X DELETE "$BASE/v1/voices/profiles/Narrator_01" \
   -H "$KEY" -H "Content-Type: application/json" \
   -d '{"model":"fishaudio/drama-3"}'
 
-# fetch one profile
-curl -s "$BASE/v1/voices/profiles/Narrator_01" -H "$KEY"
+# fetch one profile: NOT supported by Drama 3 (no read-by-id API on the pod);
+# a drama3-scoped read is a 400 from the gateway. Unscoped reads resolve to a
+# provider that serves profile reads (OmniVoice on this gateway), which does
+# not hold Drama 3 uploads:
+# curl -s "$BASE/v1/voices/profiles/Narrator_01" -H "$KEY"
 
 # listing: explicit scope (drama3 registry incl. uploads)
 curl -s "$BASE/v1/voices?model=fishaudio/drama-3" -H "$KEY"

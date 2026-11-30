@@ -16,7 +16,7 @@ import uuid
 
 import pytest
 
-from .client import Gateway, Resources, Success, error_detail
+from .client import Gateway, HttpError, Resources, Success, error_detail
 
 pytestmark = pytest.mark.contract
 
@@ -180,8 +180,58 @@ class TestVoiceProfileCrud:
             lambda: gw.delete(f"/v1/voices/profiles/{profile_id}", params={"model": resolved_model})
         )
 
-        detail = gw.get(f"/v1/voices/profiles/{profile_id}")
+        # The read must hit the same deployment that served the create: an
+        # unscoped read resolves to whichever provider declares get_profile
+        # first, which is not necessarily where this profile lives.
+        detail = gw.get(f"/v1/voices/profiles/{profile_id}", params={"model": resolved_model})
+        assert isinstance(detail, Success), f"profile read failed: {error_detail(detail)}"
         assert detail.status != 404, "created profile not readable"
+        assert detail.headers.get("x-litellm-voice-resolved-model") == resolved_model, (
+            f"read resolved to {detail.headers.get('x-litellm-voice-resolved-model')!r}, "
+            f"create resolved to {resolved_model!r}"
+        )
+        returned_id = detail.body.get("profile_id") or detail.body.get("id") or detail.body.get("voice_id")
+        assert returned_id == profile_id, (
+            f"read returned {returned_id!r} for a request about {profile_id!r}"
+        )
+
+        # Deletion is part of the test, not only teardown: the delete must
+        # succeed on the same deployment and the profile must stop being
+        # readable afterwards.
+        deleted = gw.delete(f"/v1/voices/profiles/{profile_id}", params={"model": resolved_model})
+        assert isinstance(deleted, Success), f"profile delete failed: {error_detail(deleted)}"
+
+        after = gw.get(f"/v1/voices/profiles/{profile_id}", params={"model": resolved_model})
+        assert isinstance(after, Success), f"post-delete read errored: {error_detail(after)}"
+        # OmniVoice answers a missing-profile read with 200 plus a pod-native
+        # not_found body; any other success body must still lack the identity.
+        body = after.body if isinstance(after.body, dict) else {}
+        err = body.get("error") if isinstance(body.get("error"), dict) else {}
+        identity_gone = (
+            err.get("code") == "not_found"
+            or body.get("detail") == "Not Found"
+            or not (
+                body.get("profile_id") == profile_id
+                or body.get("id") == profile_id
+                or body.get("voice_id") == profile_id
+            )
+        )
+        assert identity_gone, f"profile still readable after delete: {after.body}"
+
+    def test_profile_read_scoped_to_provider_without_a_read_api_400(self, gw: Gateway) -> None:
+        """The Drama 3 pod's OpenAPI has no read-by-id route (only GET/POST
+        /v1/audio/voices and DELETE /v1/audio/voices/{name}), so a profile
+        read explicitly scoped to it must be refused with a meaningful 400 at
+        the gateway, never forwarded to the pod's register branch."""
+        key = _need_scoped(gw)
+        result = gw.get("/v1/voices/profiles/smoke-never-existed-xyz", key=key, params={"model": "fishaudio/drama-3"})
+        assert isinstance(result, HttpError), (
+            f"drama3-scoped profile read must not succeed, got {result.status} {getattr(result, 'body', None)}"
+        )
+        assert result.status == 400, f"expected 400, got {result.status}"
+        detail = error_detail(result)
+        assert "does not support" in detail, detail
+        assert "get_profile" in detail, detail
 
 
 # ---------------------------------------------------------------------------

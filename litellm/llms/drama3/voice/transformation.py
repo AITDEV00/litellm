@@ -87,6 +87,10 @@ class Drama3VoiceConfig(Drama3ModelInfo, BaseVoiceConfig):
     # "load" is deliberately absent: the pod has no load endpoint (only list,
     # upload, delete), and no gateway route produces that action, so declaring
     # it would make _resolve_voice_model route a load request to this pod.
+    # The profile CRUD actions are absent for the same reason: the pod has no
+    # read-by-id or write-by-id API, so the route seam rejects an explicitly
+    # drama3-scoped get/list/create/update_profile with a 400 instead of
+    # letting it fall into the register branch below.
     SUPPORTED_VOICE_ACTIONS: frozenset[str] = frozenset(
         {"register", "list", "delete_profile"}
     )
