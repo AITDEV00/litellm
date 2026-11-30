@@ -9,22 +9,27 @@ even though the routes were registered.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import litellm
 import pytest
 from fastapi import HTTPException
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from litellm import Router
 from litellm.proxy import proxy_server, voice_routes
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.proxy.voice_routes import (
     _audio_speech_chunk_generator,
     _join_audio_url,
+    _reject_unsupported_explicit_action,
     _resolve_audio_api_base,
     _resolve_audio_model,
     _resolve_audio_target_url,
@@ -41,44 +46,57 @@ class _FakeRouter:
         self.model_list = model_list
         self.model_group_alias: dict[str, str] = {}
 
-    def get_all_deployments(
+    def get_routable_deployments(
         self,
-        model_name: str,
-        model_alias: str | None = None,
-        team_id: str | None = None,
-    ) -> list[dict]:
-        matched: Final[list[dict]] = [
-            deployment
-            for deployment in self.model_list
-            if deployment.get("model_name") == model_name
-            or (team_id, model_name)
-            == (
-                (deployment.get("model_info") or {}).get("team_id"),
-                (deployment.get("model_info") or {}).get("team_public_model_name"),
-            )
-        ]
-        if model_alias is None:
-            return matched
-        return [{**deployment, "model_name": model_alias} for deployment in matched]
-
-    def get_model_from_alias(self, model: str) -> str | None:
-        return self.model_group_alias.get(model)
-
-    def has_model_id(self, candidate_id: str) -> bool:
-        return any(
-            (deployment.get("model_info") or {}).get("id") == candidate_id
-            for deployment in self.model_list
+        model: str,
+        request_kwargs: dict[str, object] | None = None,
+    ) -> tuple[dict, ...]:
+        """Mirror Router._common_checks_available_deployment's identity arms:
+        exact model_name, a deployment id (exactly that deployment), a
+        model_group_alias (the target group), then the team-public name for the
+        caller's team, or across teams for a teamless proxy admin."""
+        kwargs: Final[dict] = request_kwargs or {}
+        metadata: Final[dict] = kwargs.get("metadata") or {}  # type: ignore[assignment]
+        team_id: Final[str | None] = metadata.get("user_api_key_team_id")  # type: ignore[union-attr]
+        is_admin: Final[bool] = (
+            kwargs.get("litellm_metadata", {}).get("user_api_key_auth") is not None  # type: ignore[union-attr]
+            if isinstance(kwargs.get("litellm_metadata"), dict)
+            else False
         )
-
-    def resolve_model_name_from_model_id(
-        self, model_id: str | None, custom_llm_provider: str | None = None
-    ) -> str | None:
-        if model_id is None:
-            return None
-        for deployment in self.model_list:
-            if (deployment.get("model_info") or {}).get("id") == model_id:
-                return str(deployment.get("model_name"))
-        return None
+        by_name: Final[list[dict]] = [d for d in self.model_list if d.get("model_name") == model]
+        if by_name:
+            return tuple(by_name)
+        by_id: Final[list[dict]] = [
+            d for d in self.model_list if (d.get("model_info") or {}).get("id") == model
+        ]
+        if by_id:
+            return tuple(by_id)
+        alias_target: Final[str | None] = self.model_group_alias.get(model)
+        if alias_target is not None:
+            by_alias: Final[list[dict]] = [d for d in self.model_list if d.get("model_name") == alias_target]
+            if by_alias:
+                return tuple(by_alias)
+        if team_id is not None:
+            by_team: Final[list[dict]] = [
+                d
+                for d in self.model_list
+                if (team_id, model)
+                == (
+                    (d.get("model_info") or {}).get("team_id"),
+                    (d.get("model_info") or {}).get("team_public_model_name"),
+                )
+            ]
+            if by_team:
+                return tuple(by_team)
+        if team_id is None and is_admin:
+            across_teams: Final[list[dict]] = [
+                d
+                for d in self.model_list
+                if (d.get("model_info") or {}).get("team_public_model_name") == model
+            ]
+            if across_teams:
+                return tuple(across_teams)
+        return ()
 
 
 @pytest.mark.parametrize(
@@ -1450,3 +1468,183 @@ class TestHiddenParamsNeverReachVoiceClients:
 
         assert isinstance(result, JSONResponse)
         assert "_hidden_params" not in _body_of(result)
+
+
+_MIXED_GROUP_MODELS: Final = [
+    {
+        "model_name": "omni-hamsa-group",
+        "litellm_params": {"model": "omnivoice/omnivoice", "api_base": "http://localhost:5999", "api_key": "t"},
+        "model_info": {"id": "omni-uuid-1", "mode": "audio_speech"},
+    },
+    {
+        "model_name": "omni-hamsa-group",
+        "litellm_params": {"model": "hamsa/hamsa-tts-new", "api_base": "http://localhost:5998", "api_key": "t"},
+        "model_info": {"id": "hamsa-uuid-2", "mode": "audio_speech"},
+    },
+    {
+        "model_name": "fishaudio/drama-3",
+        "litellm_params": {"model": "drama3/fishaudio/drama-3", "api_base": "http://localhost:5997", "api_key": "t"},
+        "model_info": {"id": "drama-uuid-3", "mode": "audio_speech"},
+    },
+]
+
+
+class TestRealRouterExplicitSelection:
+    """The explicit-selection guard on a real Router, not a stand-in: the
+    candidate set must come from the router's own expansion, so a deployment
+    UUID resolves to exactly that deployment and a mixed-provider group never
+    rejects a request the router is allowed to serve."""
+
+    @staticmethod
+    def _router() -> Router:
+        return Router(model_list=copy.deepcopy(_MIXED_GROUP_MODELS), routing_strategy="simple-shuffle")
+
+    def test_supported_deployment_uuid_with_unsupported_sibling_is_not_rejected(self) -> None:
+        """The review's reproduction: one OmniVoice and one Hamsa deployment
+        share a model_name; the supported OmniVoice UUID must not 400 naming
+        Hamsa, and real routing keeps selecting the requested deployment."""
+        router: Final = self._router()
+
+        _reject_unsupported_explicit_action(router, "omni-uuid-1", "get_profile", None)
+
+        picked: Final = router.get_available_deployment(model="omni-uuid-1")
+        assert picked["model_info"]["id"] == "omni-uuid-1"
+
+    def test_unsupported_deployment_uuid_rejects_without_register_fallback(self) -> None:
+        router: Final = self._router()
+
+        with pytest.raises(HTTPException) as raised:
+            _reject_unsupported_explicit_action(router, "hamsa-uuid-2", "get_profile", None)
+
+        assert raised.value.status_code == 400
+        assert "(provider 'hamsa')" in str(raised.value.detail)
+        assert "'get_profile'" in str(raised.value.detail)
+        assert "register" in str(raised.value.detail)
+
+    async def test_mixed_group_supported_action_routes_and_unsupported_uuid_cannot_slip_through(
+        self,
+    ) -> None:
+        """A group-scoped request the router may serve passes the guard, while
+        the group's own unsupported UUID still 400s: sibling capability never
+        converts an explicit selection into a register transformation."""
+        router: Final = self._router()
+
+        _reject_unsupported_explicit_action(router, "omni-hamsa-group", "get_profile", None)
+
+        with pytest.raises(HTTPException) as raised:
+            _reject_unsupported_explicit_action(router, "hamsa-uuid-2", "get_profile", None)
+        assert raised.value.status_code == 400
+
+    def test_model_group_alias_redirects_relative_to_exact_names_with_team_id(self) -> None:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "target-group",
+                    "litellm_params": {"model": "drama3/fishaudio/drama-3", "api_key": "t"},
+                    "model_info": {"id": "alias-target-1"},
+                },
+            ],
+            model_group_alias={"drama-alias": "target-group"},
+            routing_strategy="simple-shuffle",
+        )
+
+        routable: Final = router.get_routable_deployments(
+            "drama-alias", {"metadata": {"user_api_key_team_id": "team-1"}}
+        )
+        assert tuple(d["model_info"]["id"] for d in routable) == ("alias-target-1",)
+
+        with pytest.raises(HTTPException) as raised:
+            _reject_unsupported_explicit_action(router, "drama-alias", "get_profile", "team-1")
+        assert "(provider 'drama3')" in str(raised.value.detail)
+
+        _reject_unsupported_explicit_action(router, "drama-alias", "register", "team-1")
+
+    def test_team_public_name_resolves_for_member_team(self) -> None:
+        models: Final = [
+            {
+                "model_name": "internal-omni-name",
+                "litellm_params": {"model": "omnivoice/omnivoice", "api_key": "t"},
+                "model_info": {
+                    "id": "team-omni-1",
+                    "team_id": "team-1",
+                    "team_public_model_name": "team-voice",
+                },
+            },
+        ]
+        router: Final = Router(model_list=models, routing_strategy="simple-shuffle")
+
+        routable: Final = router.get_routable_deployments(
+            "team-voice", {"metadata": {"user_api_key_team_id": "team-1"}}
+        )
+        assert tuple(d["model_info"]["id"] for d in routable) == ("team-omni-1",)
+
+        _reject_unsupported_explicit_action(router, "team-voice", "get_profile", "team-1")
+
+    def test_admin_without_team_expands_the_public_name_across_teams(self) -> None:
+        """A teamless caller is not assumed unknown: proxy admins expand through
+        the established admin arm. A public name owned by one team resolves for
+        the admin, and one owned by several teams keeps the router's own
+        ambiguity error rather than a voice 400."""
+        models: Final = [
+            {
+                "model_name": "internal-a",
+                "litellm_params": {"model": "omnivoice/omnivoice", "api_key": "t"},
+                "model_info": {"id": "team-a-1", "team_id": "team-a", "team_public_model_name": "team-voice"},
+            },
+        ]
+        router: Final = Router(model_list=models, routing_strategy="simple-shuffle")
+        admin_kwargs: Final[dict[str, object]] = {
+            "metadata": {"user_api_key_team_id": None},
+            "litellm_metadata": {"user_api_key_auth": SimpleNamespace(user_role="proxy_admin")},
+        }
+
+        routable: Final = router.get_routable_deployments("team-voice", admin_kwargs)
+        assert tuple(d["model_info"]["id"] for d in routable) == ("team-a-1",)
+
+        _reject_unsupported_explicit_action(router, "team-voice", "get_profile", None)
+
+    def test_admin_public_name_from_multiple_teams_keeps_the_router_ambiguity_error(self) -> None:
+        models: Final = [
+            {
+                "model_name": "internal-a",
+                "litellm_params": {"model": "omnivoice/omnivoice", "api_key": "t"},
+                "model_info": {"id": "team-a-1", "team_id": "team-a", "team_public_model_name": "team-voice"},
+            },
+            {
+                "model_name": "internal-b",
+                "litellm_params": {"model": "omnivoice/omnivoice", "api_key": "t"},
+                "model_info": {"id": "team-b-1", "team_id": "team-b", "team_public_model_name": "team-voice"},
+            },
+        ]
+        router: Final = Router(model_list=models, routing_strategy="simple-shuffle")
+        admin_kwargs: Final[dict[str, object]] = {
+            "metadata": {"user_api_key_team_id": None},
+            "litellm_metadata": {"user_api_key_auth": SimpleNamespace(user_role="proxy_admin")},
+        }
+
+        assert router.get_routable_deployments("team-voice", admin_kwargs) == ()
+
+        _reject_unsupported_explicit_action(router, "team-voice", "get_profile", None)
+
+        with pytest.raises(litellm.BadRequestError):
+            router._common_checks_available_deployment(model="team-voice", request_kwargs=admin_kwargs)
+
+    def test_unknown_model_keeps_the_ordinary_router_error(self) -> None:
+        router: Final = self._router()
+
+        _reject_unsupported_explicit_action(router, "no-such-model-anywhere", "get_profile", None)
+
+        with pytest.raises(litellm.BadRequestError):
+            router.get_available_deployment(model="no-such-model-anywhere")
+
+    def test_create_voice_shares_the_same_supported_decision(self) -> None:
+        """The register seam reaches the same verdict as _route_voice_management
+        for the same explicit selection: a UUID naming a register-capable
+        deployment passes, and an action the deployment lacks still 400s."""
+        router: Final = self._router()
+
+        _reject_unsupported_explicit_action(router, "drama-uuid-3", "register", None)
+        _reject_unsupported_explicit_action(router, "omni-uuid-1", "register", None)
+
+        with pytest.raises(HTTPException):
+            _reject_unsupported_explicit_action(router, "omni-uuid-1", "no_such_voice_action", None)

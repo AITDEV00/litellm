@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import traceback
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, Final, Protocol
 
 import orjson
@@ -68,20 +69,11 @@ if TYPE_CHECKING:
 
         model_list: Final[list[dict[str, Any]]]  # mutable-ok: the Router's own model_list is a genuinely mutable list; the Protocol only describes the attribute, it does not own it
 
-        def get_all_deployments(
+        def get_routable_deployments(
             self,
-            model_name: str,
-            model_alias: str | None = None,
-            team_id: str | None = None,
-        ) -> list[DeploymentTypedDict]: ...  # mutable-ok: the Router's get_all_deployments genuinely returns a list; the Protocol only describes the API, it does not own the collection
-
-        def get_model_from_alias(self, model: str) -> str | None: ...
-
-        def has_model_id(self, candidate_id: str) -> bool: ...
-
-        def resolve_model_name_from_model_id(
-            self, model_id: str | None, custom_llm_provider: str | None = None
-        ) -> str | None: ...
+            model: str,
+            request_kwargs: Mapping[str, object] | None = None,
+        ) -> tuple[DeploymentTypedDict, ...]: ...
 
 _VOICE_DATA_KEYS = frozenset(
     {
@@ -196,33 +188,20 @@ def _explicit_voice_deployments(
     model: str,
     team_id: str | None,
 ) -> tuple[DeploymentTypedDict, ...]:
-    """The concrete deployments an explicit model selection names, or ().
+    """The concrete deployments the router itself would pick for this explicit selection.
 
-    Mirrors the identity expansion the router's own selection applies, in the
-    same order: exact model_name, deployment id, model_group_alias, then the
-    team-public name. Never falls back to a provider the caller did not name,
-    and an empty tuple means the router itself will reject the name with its
-    ordinary unknown-model error, which this seam must not translate.
+    Delegates to Router.get_routable_deployments with the same request metadata routing
+    reads (`user_api_key_team_id`, `user_api_key_auth`), so a deployment UUID resolves
+    to exactly that deployment the way a routed call does, a model_group_alias expands to
+    its target group, and a team-public name resolves for the caller's team (or across
+    teams for a teamless proxy admin, through the established admin arm). An empty tuple
+    means the router does not recognize the name, and its ordinary unknown-model error is
+    the correct answer; this seam must not invent one.
     """
-    named: Final = tuple(router_instance.get_all_deployments(model_name=model))
-    if named:
-        return named
-    if router_instance.has_model_id(model):
-        resolved_name: Final = router_instance.resolve_model_name_from_model_id(model)
-        if resolved_name is not None:
-            by_id: Final = tuple(router_instance.get_all_deployments(model_name=resolved_name))
-            if by_id:
-                return by_id
-    alias_target: Final = router_instance.get_model_from_alias(model)
-    if alias_target is not None:
-        by_alias: Final = tuple(router_instance.get_all_deployments(model_name=alias_target))
-        if by_alias:
-            return by_alias
-    if team_id is not None:
-        by_team: Final = tuple(router_instance.get_all_deployments(model_name=model, team_id=team_id))
-        if by_team:
-            return by_team
-    return ()
+    request_kwargs: Final[Mapping[str, object]] = MappingProxyType(
+        {"model": model, "metadata": {"user_api_key_team_id": team_id}}
+    )
+    return tuple(router_instance.get_routable_deployments(model, request_kwargs))
 
 
 def _deployment_voice_provider(deployment: DeploymentTypedDict) -> str | None:
@@ -259,16 +238,22 @@ def _reject_unsupported_explicit_action(
     action: str,
     team_id: str | None,
 ) -> None:
-    """Refuse an explicitly scoped action the chosen provider cannot serve.
+    """Refuse an explicitly scoped action no candidate the router may pick can serve.
 
     Unscoped requests resolve through _resolve_voice_model, which only picks
     providers whose declared SUPPORTED_VOICE_ACTIONS include the action. An
     explicit ?model= skipped that filter, so a get_profile scoped to a
     registry-only provider fell into that provider's register branch and came
     back as a name/ref_audio validation error. Refuse it here with the reason,
-    the provider, and its supported actions instead of forwarding anything.
-    A selection the router does not recognize at all is left to routing, which
-    answers with the ordinary unknown-model error.
+    a provider that cannot serve it, and that provider's supported actions.
+
+    The candidate set comes from the router's own expansion, so a request the
+    router can serve is never refused: a deployment UUID is exactly that
+    deployment, a group selection passes as long as one routable candidate
+    supports the action, and the downstream voice call re-checks the action
+    against the deployment actually picked using its real metadata. A selection
+    the router does not recognize at all is left to routing, which answers with
+    the ordinary unknown-model error.
     """
     deployments: Final = _explicit_voice_deployments(router_instance, model, team_id)
     if not deployments:
@@ -276,25 +261,44 @@ def _reject_unsupported_explicit_action(
     import litellm  # noqa: PLC0415  # deferred like every other import in this router
     from litellm.llms.oicm_providers import get_provider_voice_config
 
-    for deployment in deployments:
-        provider = _deployment_voice_provider(deployment)
+    def candidate_verdict(deployment: DeploymentTypedDict) -> tuple[str, str] | None:
+        """(provider, supported actions) for a candidate that cannot serve the
+        action, or None for one that can. A candidate whose provider does not
+        resolve, or has no voice config at all, cannot serve the action."""
+        provider: Final = _deployment_voice_provider(deployment)
         if provider is None:
-            continue
+            return ("", "none")
         try:
-            member = litellm.LlmProviders(provider)
+            member: Final = litellm.LlmProviders(provider)
         except ValueError:
-            continue
-        config = get_provider_voice_config(member)
-        if config is not None and action in config.SUPPORTED_VOICE_ACTIONS:
-            continue
-        supported = ", ".join(sorted(config.SUPPORTED_VOICE_ACTIONS)) if config is not None else "none"
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Model '{model}' (provider '{provider}') does not support the "
-                f"'{action}' voice action. Supported actions: {supported}."
-            ),
-        )
+            return (provider, "none")
+        config: Final = get_provider_voice_config(member)
+        if config is None:
+            return (provider, "none")
+        supported: Final = ", ".join(sorted(config.SUPPORTED_VOICE_ACTIONS))
+        if action in config.SUPPORTED_VOICE_ACTIONS:
+            return None
+        return (provider, supported)
+
+    unsupported: Final = tuple(
+        verdict for deployment in deployments if (verdict := candidate_verdict(deployment)) is not None
+    )
+    if len(unsupported) < len(deployments):
+        # The router is allowed to select a candidate that supports the action,
+        # so the request passes exactly as routing would serve it. A sibling
+        # deployment that cannot serve the action is not a rejection: the router
+        # never picks a UUID's siblings for a UUID-scoped request, and for a
+        # group-scoped request the downstream per-deployment check answers with
+        # the picked deployment's own provider metadata.
+        return
+    named_provider, supported_actions = unsupported[0]
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            f"Model '{model}' (provider '{named_provider}') does not support the "
+            f"'{action}' voice action. Supported actions: {supported_actions}."
+        ),
+    )
 
 
 # Upstream LiteLLM surfaces routing/fallback decisions as x-litellm-* headers

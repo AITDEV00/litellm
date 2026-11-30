@@ -14304,9 +14304,24 @@ class Router:
         """
         return [m for m in self.model_list if m["litellm_params"]["model"] == model]
 
-    def get_routable_deployments(self, model: str) -> tuple[DeploymentTypedDict, ...]:
+    def get_routable_deployments(
+        self,
+        model: str,
+        request_kwargs: Mapping[str, object] | None = None,
+    ) -> tuple[DeploymentTypedDict, ...]:
+        """Every deployment routing could pick for `model` under `request_kwargs`.
+
+        Without `request_kwargs` the expansion has no caller context, so team-public names
+        and admin-across-teams resolution are not consulted; callers that need those arms
+        pass the same metadata dict routing itself reads (`user_api_key_team_id`,
+        `user_api_key_auth`). The request context only widens or narrows the candidate
+        set here; it never triggers a strategy pick, pre-call check, or cooldown read.
+        """
         try:
-            _, candidates = self._common_checks_available_deployment(model=model, request_kwargs={})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # its signature leaves input and the result untyped
+            _, candidates = self._common_checks_available_deployment(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # its signature leaves input and the result untyped
+                model=model,
+                request_kwargs=request_kwargs if request_kwargs is not None else {},
+            )
         except (litellm.BadRequestError, ValueError):
             return ()
         if isinstance(candidates, dict):
