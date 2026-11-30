@@ -28,6 +28,7 @@ class Success:
     kind: Literal["success"] = "success"
     status: int = 200
     body: Any = None
+    headers: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +87,7 @@ class Gateway:
         except ValueError:
             body = resp.text
         if resp.status_code < 400:
-            return Success(status=resp.status_code, body=body)
+            return Success(status=resp.status_code, body=body, headers=dict(resp.headers))
         return HttpError(status=resp.status_code, body=body)
 
     def get(self, path: str, *, key: str | None = None, params: Mapping[str, Any] | None = None) -> Result:
@@ -98,8 +99,15 @@ class Gateway:
     def patch(self, path: str, *, key: str | None = None, json: Any = None) -> Result:
         return self.request("PATCH", path, key=key, json=json)
 
-    def delete(self, path: str, *, key: str | None = None, json: Any = None) -> Result:
-        return self.request("DELETE", path, key=key, json=json)
+    def delete(
+        self,
+        path: str,
+        *,
+        key: str | None = None,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+    ) -> Result:
+        return self.request("DELETE", path, key=key, json=json, params=params)
 
 
 @dataclass

@@ -169,7 +169,16 @@ class TestVoiceProfileCrud:
         assert created.status != 404, "voice profile create 404 (voice router dropped?)"
         assert isinstance(created, Success), f"profile create failed: {error_detail(created)}"
         profile_id = created.body.get("profile_id") or created.body.get("id") or created.body.get("voice_id") or alias
-        resources.defer(lambda: gw.delete(f"/v1/voices/profiles/{profile_id}"))
+        # Scope the delete to the deployment that actually served the create.
+        # An unscoped delete resolves to the first provider that declares the
+        # action (drama-3 on this gateway), whose 404 for a profile it never
+        # held then puts it in cooldown for 30s and fails every later drama
+        # test in the suite with 429.
+        resolved_model = created.headers.get("x-litellm-voice-resolved-model")
+        assert resolved_model, "create response must name the serving deployment"
+        resources.defer(
+            lambda: gw.delete(f"/v1/voices/profiles/{profile_id}", params={"model": resolved_model})
+        )
 
         detail = gw.get(f"/v1/voices/profiles/{profile_id}")
         assert detail.status != 404, "created profile not readable"

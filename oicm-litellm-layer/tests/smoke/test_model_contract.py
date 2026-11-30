@@ -427,13 +427,31 @@ class TestReasoningControl:
 class TestChatCompletions:
     def test_simple_chat_returns_content(self, gw: Gateway) -> None:
         key = _need_scoped(gw)
+        # Any chat model the gateway actually serves proves the contract; a
+        # hard-coded deployment name 400s the moment that backend is retired
+        # from the environment, failing the suite for a reason no code
+        # change caused. The scoped key's model list is the source of truth.
+        # The /model/info mode filters out non-chat surfaces; a fixed
+        # max_tokens budget keeps an always-on reasoning model from spending
+        # it all on reasoning_content and returning an empty content string.
+        listing = gw.get("/v1/models", key=key)
+        assert isinstance(listing, Success), f"model listing failed: {error_detail(listing)}"
+        served: set[str] = {m["id"] for m in listing.body["data"]}
+        info = gw.get("/model/info")
+        assert isinstance(info, Success), f"/model/info failed: {error_detail(info)}"
+        chat_models: list[str] = [
+            item["model_name"]
+            for item in info.body.get("data", [])
+            if item.get("model_info", {}).get("mode") == "chat" and item["model_name"] in served
+        ]
+        assert chat_models, "no chat deployment serves this key"
         result = gw.post(
             "/v1/chat/completions",
             key=key,
             json={
-                "model": "Qwen/Qwen3-Next-80B-A3B-Instruct",
+                "model": chat_models[0],
                 "messages": [{"role": "user", "content": "Say hello in one word."}],
-                "max_tokens": 32,
+                "max_tokens": 256,
             },
         )
         assert isinstance(result, Success), f"chat failed: {error_detail(result)}"
