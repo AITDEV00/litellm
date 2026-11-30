@@ -633,6 +633,7 @@ nav:
       - Prisma Shutdown and PgBouncer Verification (plan): operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md
       - Granian Worker Recycle Engine Census (runbook): operations/performance/granian-worker-recycle-engine-census.md
       - Dev PgBouncer A/B Result: operations/performance/dev-pgbouncer-ab-result.md
+      - Dev DeepSeek One-token Pooler Load (2026-11-30): operations/performance/dev-deepseek-one-token-pooler-load-result.md
       - Prod Rollout Option 1 Lifecycle Result (2026-11-29): operations/performance/prod-rollout-option1-lifecycle-result.md
       - Prod Rollout Option 2 PgBouncer Result (2026-11-30): operations/performance/prod-rollout-option2-pgbouncer-result.md
       - Executive Summary (measurements): operations/performance/executive-summary.md

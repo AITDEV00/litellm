@@ -206,6 +206,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Dev PgBouncer A/B measurement result | `docs/operations/performance/dev-pgbouncer-ab-result.md` |
 | Option 1 prod rollout result (lifecycle image, recycle pending) | `docs/operations/performance/prod-rollout-option1-lifecycle-result.md` |
 | Option 2 prod rollout result (PgBouncer enablement on the frozen lifecycle image) | `docs/operations/performance/prod-rollout-option2-pgbouncer-result.md` |
+| Dev DeepSeek unique-prefix one-token PgBouncer load result | `docs/operations/performance/dev-deepseek-one-token-pooler-load-result.md` |
 
 ## Custom routes
 

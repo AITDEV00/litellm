@@ -224,6 +224,7 @@ Click a path to open the page. Paths are relative to `oicm-litellm-layer/docs/`.
 | operations/performance | [dev-pgbouncer-ab-result.md](operations/performance/dev-pgbouncer-ab-result.md) | `operations/performance/dev-pgbouncer-ab-result.md` |
 | operations/performance | [prod-rollout-option1-lifecycle-result.md](operations/performance/prod-rollout-option1-lifecycle-result.md) | `operations/performance/prod-rollout-option1-lifecycle-result.md` |
 | operations/performance | [prod-rollout-option2-pgbouncer-result.md](operations/performance/prod-rollout-option2-pgbouncer-result.md) | `operations/performance/prod-rollout-option2-pgbouncer-result.md` |
+| operations/performance | [dev-deepseek-one-token-pooler-load-result.md](operations/performance/dev-deepseek-one-token-pooler-load-result.md) | `operations/performance/dev-deepseek-one-token-pooler-load-result.md` |
 | operations/performance/live-data | [README.md](operations/performance/live-data/README.md) | `operations/performance/live-data/README.md` |
 | operations/rate-limiting | [HTB-EXECUTIVE-SUMMARY.md](operations/rate-limiting/HTB-EXECUTIVE-SUMMARY.md) | `operations/rate-limiting/HTB-EXECUTIVE-SUMMARY.md` |
 | operations/rate-limiting | [HTB-README.md](operations/rate-limiting/HTB-README.md) | `operations/rate-limiting/HTB-README.md` |

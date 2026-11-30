@@ -104,6 +104,8 @@ spec:
                 secretKeyRef:
                   name: adeo-litellm-postgres-dev-app
                   key: dbname
+            - name: LITELLM_PGBOUNCER_ENABLED
+              value: "true"
             # Client-distribution slice: dev has its own RustFS store
             # (rustfs-dev) with its own credentials, so override the
             # base's prod values.
