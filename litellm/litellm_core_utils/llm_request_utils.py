@@ -218,7 +218,18 @@ def prepare_native_audio_cache_identity(
 ) -> None:
     provider_hint: Final = params.get("custom_llm_provider")
     base_hint: Final = params.get("api_base") or params.get("base_url")
-    if not isinstance(provider_hint, str) or not isinstance(base_hint, str) and base_hint is not None:
+    # Only genuinely malformed hints (a non-string custom_llm_provider, or a
+    # non-string api_base/base_url) must not reach get_llm_provider: it would
+    # TypeError before the caller's own 400. An ABSENT hint is the normal
+    # router shape (deployment litellm_params carry api_base but not
+    # custom_llm_provider), and get_llm_provider then resolves the provider
+    # from the "provider/model" string, so skipping it here would silently
+    # drop the cache identity on every proxied native audio call and let
+    # requests differing only in an extension field (target_language) share
+    # one response-cache entry.
+    if (provider_hint is not None and not isinstance(provider_hint, str)) or (
+        base_hint is not None and not isinstance(base_hint, str)
+    ):
         return
     identity: Final = native_audio_cache_identity(
         model=model or "",

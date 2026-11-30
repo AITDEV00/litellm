@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -359,6 +360,74 @@ async def test_create_voice_consumed_multipart_reaches_missing_audio_validation(
     assert parsed["ref_text"] == "Sample"
     assert await form["ref_audio"].read() == b""
     assert parsed == await read_request_body(request)
+
+
+@pytest.mark.asyncio
+async def test_create_voice_urlencoded_body_reaches_missing_audio_validation():
+    """An x-www-form-urlencoded upload must hit the same 400 as multipart.
+
+    Auth's pre-read consumes the form stream via request.form(); a route that
+    then calls request.body() for urlencoded bodies raises "Stream consumed"
+    and the client sees a 500 instead of the guide's ref_audio 400. The route
+    must read form bodies through request.form(), which re-serves the cached
+    parse.
+    """
+    encoded: Final = httpx.Request(
+        "POST",
+        "http://test/v1/audio/voices",
+        data={"name": "GuideMissingAudio", "consent": "test only", "ref_text": "sample"},
+    )
+    body: Final = encoded.read()
+    messages: Final = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive() -> dict[str, Any]:
+        return messages.pop(0)
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/audio/voices",
+            "headers": [(b"content-type", b"application/x-www-form-urlencoded")],
+            "query_string": b"model=fishaudio/drama-3",
+        },
+        receive=receive,
+    )
+
+    async def _ref_audio_required(**kwargs: Any) -> Any:
+        raise HTTPException(status_code=400, detail="'ref_audio' is required for Drama 3 voice registration.")
+
+    async def _identity(**kwargs: Any) -> Any:
+        return kwargs["data"]
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(voice_routes, "route_request", _ref_audio_required)
+    monkeypatch.setattr(voice_routes, "add_litellm_data_to_request", _identity)
+    logging_obj = MagicMock()
+    logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    logging_obj.update_request_status = AsyncMock()
+    logging_obj.post_call_failure_hook = AsyncMock()
+    logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", logging_obj)
+    monkeypatch.setattr(proxy_server, "user_model", None, raising=False)
+    monkeypatch.setattr(proxy_server, "llm_router", None, raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {}, raising=False)
+    monkeypatch.setattr(proxy_server, "version", "0.0.0-test", raising=False)
+    monkeypatch.setattr(proxy_server, "proxy_config", None, raising=False)
+    try:
+        # Auth's pre-read: consume the stream exactly like user_api_key_auth does
+        await request.form()
+
+        with pytest.raises(HTTPException) as raised:
+            await voice_routes.create_voice(
+                request=request,
+                fastapi_response=MagicMock(),
+                user_api_key_dict=MagicMock(user_id=None, allowed_model_region=""),
+            )
+        assert raised.value.status_code == 400
+        assert "ref_audio" in raised.value.detail
+    finally:
+        monkeypatch.undo()
 
 
 class TestVoiceManagementModelScoping:

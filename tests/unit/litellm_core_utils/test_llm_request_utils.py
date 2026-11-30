@@ -263,3 +263,50 @@ class TestNativeMultipartFields:
         assert parsed["diarization"] == ["true"]
         assert parsed["word_timestamps"] == ["true"]
         assert parsed["timestamp_granularities"] == ["word", "segment"]
+
+
+class TestPrepareNativeAudioCacheIdentity:
+    def test_router_shape_absent_provider_hint_stamps_identity(self):
+        """A proxied call carries no custom_llm_provider kwarg (deployment
+        litellm_params only set api_base), so the provider must resolve from
+        the "provider/model" string. Skipping the stamp on that shape made the
+        response-cache key collapse to model + file checksum, so two
+        translations of one file differing only in target_language shared a
+        single cache entry and the second language replayed the first's text.
+        """
+        from litellm.litellm_core_utils.llm_request_utils import prepare_native_audio_cache_identity
+
+        kwargs = {"api_base": "http://s-nemotron:8080/v1", "response_format": "json", "target_language": "fr"}
+        prepare_native_audio_cache_identity(
+            operation="atranslation",
+            model="nvidia_nim/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
+            params=kwargs,
+        )
+        identity = kwargs["_native_multipart_cache_identity"]
+        assert identity["provider"] == "nvidia_nim"
+        assert ("target_language", "fr") in identity["fields"]
+
+    def test_malformed_hints_do_not_reach_provider_resolution(self):
+        from litellm.litellm_core_utils.llm_request_utils import prepare_native_audio_cache_identity
+
+        malformed = {"custom_llm_provider": 123}
+        prepare_native_audio_cache_identity(operation="atranslation", model="nvidia_nim/x", params=malformed)
+        assert "_native_multipart_cache_identity" not in malformed
+
+    def test_direct_sdk_shape_stamps_identity(self):
+        from litellm.litellm_core_utils.llm_request_utils import prepare_native_audio_cache_identity
+
+        kwargs = {
+            "custom_llm_provider": "nvidia_nim",
+            "api_base": "http://s-nemotron:8080/v1",
+            "response_format": "json",
+            "target_language": "en",
+        }
+        prepare_native_audio_cache_identity(
+            operation="atranslation",
+            model="nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
+            params=kwargs,
+        )
+        identity = kwargs["_native_multipart_cache_identity"]
+        assert identity["provider"] == "nvidia_nim"
+        assert ("target_language", "en") in identity["fields"]

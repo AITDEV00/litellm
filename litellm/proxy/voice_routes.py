@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_ty
 from litellm.proxy._types import ProxyException
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.proxy.common_utils.http_parsing_utils import get_form_data
+from litellm.proxy.common_utils.http_parsing_utils import _is_form_content_type, get_form_data
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.proxy.route_llm_request import route_request
 from litellm.types.llms.openai import HttpxBinaryResponseContent
@@ -381,9 +381,12 @@ async def create_voice(
         # name/consent form fields). Parsing the raw body as JSON 500s on any
         # multipart call, so branch on the content type the same way
         # _route_voice_management below does; voice upload is the one action
-        # whose callers genuinely send files.
-        content_type = request.headers.get("content-type", "")
-        if "multipart/form-data" in content_type:
+        # whose callers genuinely send files. x-www-form-urlencoded clients
+        # (plain `data=` in requests/httpx) must take the same branch: auth's
+        # pre-read consumes the form stream, and request.form() re-serves the
+        # cached parse while request.body() raises "Stream consumed".
+        content_type: Final = request.headers.get("content-type", "")
+        if _is_form_content_type(content_type):
             try:
                 form_data = await get_form_data(request)
             except RuntimeError as e:
