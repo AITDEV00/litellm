@@ -1,4 +1,32 @@
-# Smell audit: prisma shutdown / pgbouncer db slice (2026-11-29)
+# Smell audit: prisma shutdown / pgbouncer db slice (2026-11-29, re-passed 2026-11-30)
+
+Second pass note (2026-11-30, after the prod option 1 + option 2 rollouts, HEAD
+`44e499d9fff`): the only non-docs delta since the first pass is one prod
+overlay env (`LITELLM_PGBOUNCER_ENABLED=true`) plus the image digest pin, so
+`litellm/` is byte-identical to the first pass and L1 findings are unchanged
+by construction. The rerun confirmed the identical rule profile (pyflakes 1,
+vulture 13, ruff 94) with two exceptions the first pass's ruff filter happened
+not to surface, both in upstream code predating this branch:
+
+- `B905` `zip()` without `strict=` at db_spend_update_writer.py:1035 (upstream
+  `ed40241d26f6`, 2026-09-14). Both zip sides iterate the same 6-key
+  `DAILY_SPEND_TABLES` mapping, so lengths are equal by construction and
+  `asyncio.gather` without `return_exceptions` cannot silently truncate.
+  Benign; a `strict=True` would be safe but is upstream churn, not ours.
+- `ARG004` unused static-method argument `proxy_logging_obj` at
+  db_spend_update_writer.py:2961 (upstream `2ad2e68db0d0`, 2026-08-11). Both
+  callers pass it positionally-compatible keyword; the body ignores it.
+  Vestigial parameter, not a wiring bug; removing it would touch upstream call
+  sites for zero behavior change.
+
+No new smells introduced by the lifecycle or pooler work. The option 2
+overlay's own semantic check passed: the env comment matches the live
+defaults verified via `SHOW CONFIG` (20/1000/transaction), and the digest pin
+matches the registry manifest.
+
+The rest of this page is the original 2026-11-29 audit, unchanged.
+
+---
 
 Scope: the db-layer files behind the worker-recycle and PgBouncer rollout on
 `jya0-v1.108.5` (commits `f61dbcae559`, `84ea7d20eed`, `c24dd8ccfee9`,
