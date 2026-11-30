@@ -84,6 +84,20 @@ or secret rollback exists
 
 ## Not done
 
-Option 2 (PgBouncer opt-in) was not touched: no `LITELLM_PGBOUNCER_*` value
-exists in the prod overlay, and the image bytes are frozen for option 2 to
-inherit unchanged
+The option 1 natural-recycle observation remains **pending**: the first
+generation was scheduled for ~2026-11-30T05:56Z and had not arrived when
+option 2 was executed (2026-11-30T04:40Z, see
+`prod-rollout-option2-pgbouncer-result.md`). Run the sanitized census after
+that boundary and compare engine parentage and DB backends, expecting one
+engine per live worker and zero PPID-1 orphans, then update this page
+
+If the recycle observation fails (orphans, defunct engines, or `Unexpected
+exit` lines), roll back with
+`kubectl -n adeo-litellm rollout undo deployment/litellm-proxy --to-revision=57`
+(or the captured YAML) and re-verify ingress health plus the census. No schema
+or secret rollback exists
+
+Option 2 (PgBouncer opt-in) is no longer "not done": it was enabled on
+2026-11-30 as a separate release on this frozen image, recorded in
+`prod-rollout-option2-pgbouncer-result.md`. The option 1 recycle-pending status
+is unaffected by it

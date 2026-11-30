@@ -80,3 +80,7 @@ spec:
                 secretKeyRef:
                   name: litellm-mcp-source-broker
                   key: service-token
+            # In-container PgBouncer (transaction pooling, loopback :6432).
+            # Defaults: max_db_connections 20, max_client_conn 1000.
+            - name: LITELLM_PGBOUNCER_ENABLED
+              value: "true"
