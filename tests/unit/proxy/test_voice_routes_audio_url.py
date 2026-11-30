@@ -33,8 +33,52 @@ from litellm.proxy.voice_routes import (
 
 
 class _FakeRouter:
+    """The router surface the voice seam reads, with the real expansion semantics
+    for model_name, deployment-id, alias, and team-public-name lookups, so tests
+    exercise the same resolution the production router applies."""
+
     def __init__(self, model_list: list[dict]) -> None:
         self.model_list = model_list
+        self.model_group_alias: dict[str, str] = {}
+
+    def get_all_deployments(
+        self,
+        model_name: str,
+        model_alias: str | None = None,
+        team_id: str | None = None,
+    ) -> list[dict]:
+        matched: Final[list[dict]] = [
+            deployment
+            for deployment in self.model_list
+            if deployment.get("model_name") == model_name
+            or (team_id, model_name)
+            == (
+                (deployment.get("model_info") or {}).get("team_id"),
+                (deployment.get("model_info") or {}).get("team_public_model_name"),
+            )
+        ]
+        if model_alias is None:
+            return matched
+        return [{**deployment, "model_name": model_alias} for deployment in matched]
+
+    def get_model_from_alias(self, model: str) -> str | None:
+        return self.model_group_alias.get(model)
+
+    def has_model_id(self, candidate_id: str) -> bool:
+        return any(
+            (deployment.get("model_info") or {}).get("id") == candidate_id
+            for deployment in self.model_list
+        )
+
+    def resolve_model_name_from_model_id(
+        self, model_id: str | None, custom_llm_provider: str | None = None
+    ) -> str | None:
+        if model_id is None:
+            return None
+        for deployment in self.model_list:
+            if (deployment.get("model_info") or {}).get("id") == model_id:
+                return str(deployment.get("model_name"))
+        return None
 
 
 @pytest.mark.parametrize(
@@ -568,6 +612,14 @@ class TestExplicitModelRejectsUnsupportedAction:
     def _patch(
         self, monkeypatch: pytest.MonkeyPatch, forwarded: dict[str, Any]
     ) -> None:
+        self._patch_router(monkeypatch, forwarded, self.MODELS)
+
+    def _patch_router(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        forwarded: dict[str, Any],
+        models: list[dict],
+    ) -> None:
         """Wire the routing path to record whether the request reached it."""
 
         async def _route(**kwargs: Any) -> Any:
@@ -585,7 +637,7 @@ class TestExplicitModelRejectsUnsupportedAction:
         monkeypatch.setattr(voice_routes, "add_litellm_data_to_request", _add_data)
         monkeypatch.setattr(
             "litellm.proxy.proxy_server.llm_router",
-            _FakeRouter(self.MODELS),
+            _FakeRouter(models),
             raising=False,
         )
         monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None, raising=False)
@@ -599,6 +651,16 @@ class TestExplicitModelRejectsUnsupportedAction:
         monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {}, raising=False)
         monkeypatch.setattr("litellm.proxy.proxy_server.version", "0.0.0-test", raising=False)
         monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", None, raising=False)
+
+    @staticmethod
+    def _key(team_id: str | None = None) -> Any:
+        return MagicMock(
+            user_id=None,
+            allowed_model_region="",
+            models=None,
+            team_models=None,
+            team_id=team_id,
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -679,10 +741,301 @@ class TestExplicitModelRejectsUnsupportedAction:
             request=_mnemonic_request("/v1/voices/profiles/x"),
             fastapi_response=MagicMock(),
             profile_id="x",
-            user_api_key_dict=MagicMock(user_id=None, allowed_model_region="", models=None, team_models=None),
+            user_api_key_dict=self._key(),
         )
 
         assert forwarded["data"]["model"] == "omnivoice"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("upstream_model", "expected_provider"),
+        [
+            ("drama3/fishaudio/drama-3", "drama3"),
+            ("hosted_vllm/fishaudio/drama-3", "hosted_vllm"),
+        ],
+    )
+    async def test_scoped_get_profile_rejects_for_both_upstream_spellings(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        upstream_model: str,
+        expected_provider: str,
+    ) -> None:
+        """The provider must come from the same resolver the downstream voice
+        call uses, never from the public name's slash prefix. A public
+        fishaudio/drama-3 row whose upstream transport spelling is
+        hosted_vllm/fishaudio/drama-3 is an ordinary hosted_vllm deployment
+        with no voice config, and a read scoped to it must name hosted_vllm,
+        not silently pass because the prefix split said something else."""
+        forwarded: dict[str, Any] = {}
+        models: Final = [
+            {"model_name": "fishaudio/drama-3", "litellm_params": {"model": upstream_model, "mode": "audio_speech"}},
+        ]
+        self._patch_router(monkeypatch, forwarded, models)
+
+        with pytest.raises(HTTPException) as raised:
+            await voice_routes.get_voice_profile(
+                request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=fishaudio/drama-3"),
+                fastapi_response=MagicMock(),
+                profile_id="x",
+                user_api_key_dict=self._key(),
+            )
+
+        assert raised.value.status_code == 400
+        assert f"(provider '{expected_provider}')" in str(raised.value.detail)
+        assert "get_profile" in str(raised.value.detail)
+        assert forwarded == {}
+
+    @pytest.mark.asyncio
+    async def test_ordinary_hosted_vllm_model_is_not_misidentified_as_drama3(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A hosted_vllm deployment that has nothing to do with voice
+        management must resolve to hosted_vllm (which declares no voice
+        actions at all), so a profile read scoped to it is refused without
+        any provider confusion, rather than matching Drama 3's action set."""
+        forwarded: dict[str, Any] = {}
+        models: Final = [
+            {"model_name": "somecorp/qwen3", "litellm_params": {"model": "hosted_vllm/somecorp/qwen3", "mode": "audio_speech"}},
+        ]
+        self._patch_router(monkeypatch, forwarded, models)
+
+        with pytest.raises(HTTPException) as raised:
+            await voice_routes.get_voice_profile(
+                request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=somecorp/qwen3"),
+                fastapi_response=MagicMock(),
+                profile_id="x",
+                user_api_key_dict=self._key(),
+            )
+
+        assert raised.value.status_code == 400
+        assert "(provider 'hosted_vllm')" in str(raised.value.detail)
+        assert forwarded == {}
+
+    @pytest.mark.asyncio
+    async def test_scoped_by_deployment_id_rejects_unsupported_action(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        forwarded: dict[str, Any] = {}
+        models: Final = [
+            {
+                "model_name": "drama3",
+                "litellm_params": {"model": "drama3/drama-3", "mode": "audio_speech"},
+                "model_info": {"id": "dep-uuid-1"},
+            },
+        ]
+        self._patch_router(monkeypatch, forwarded, models)
+
+        with pytest.raises(HTTPException) as raised:
+            await voice_routes.get_voice_profile(
+                request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=dep-uuid-1"),
+                fastapi_response=MagicMock(),
+                profile_id="x",
+                user_api_key_dict=self._key(),
+            )
+
+        assert raised.value.status_code == 400
+        assert "(provider 'drama3')" in str(raised.value.detail)
+        assert forwarded == {}
+
+    @pytest.mark.asyncio
+    async def test_scoped_by_model_group_alias_rejects_unsupported_action(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        forwarded: dict[str, Any] = {}
+        models: Final = [
+            {
+                "model_name": "hamsa-tts-new",
+                "litellm_params": {"model": "hamsa/hamsa-tts-new", "mode": "audio_speech"},
+            },
+        ]
+        self._patch_router(monkeypatch, forwarded, models)
+
+        def _alias_router(models: list[dict]) -> _FakeRouter:
+            router: Final = _FakeRouter(models)
+            router.model_group_alias = {"hamsa-alias": "hamsa-tts-new"}
+            return router
+
+        async def _route(**kwargs: Any) -> Any:
+            forwarded["data"] = kwargs["data"]
+
+            async def _done() -> dict:
+                return {"should never be returned": True}
+
+            return _done()
+
+        async def _add_data(**kwargs: Any) -> Any:
+            return kwargs["data"]
+
+        monkeypatch.setattr(voice_routes, "route_request", _route)
+        monkeypatch.setattr(voice_routes, "add_litellm_data_to_request", _add_data)
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.llm_router",
+            _alias_router(models),
+            raising=False,
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None, raising=False)
+        logging_obj = MagicMock()
+        logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kw: kw["data"])
+        logging_obj.update_request_status = AsyncMock()
+        logging_obj.post_call_failure_hook = AsyncMock()
+        logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+        monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", logging_obj)
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {}, raising=False)
+        monkeypatch.setattr("litellm.proxy.proxy_server.version", "0.0.0-test", raising=False)
+        monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", None, raising=False)
+
+        with pytest.raises(HTTPException) as raised:
+            await voice_routes.get_voice_profile(
+                request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=hamsa-alias"),
+                fastapi_response=MagicMock(),
+                profile_id="x",
+                user_api_key_dict=self._key(),
+            )
+
+        # Hamsa supports register/load only, so a profile read scoped through
+        # its alias must be refused here, never forwarded to Hamsa's clone
+        # transformation (which treats any non-load action as register).
+        assert raised.value.status_code == 400
+        assert "(provider 'hamsa')" in str(raised.value.detail)
+        assert forwarded == {}
+
+    @pytest.mark.asyncio
+    async def test_scoped_by_team_public_name_rejects_unsupported_action(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        forwarded: dict[str, Any] = {}
+        models: Final = [
+            {
+                "model_name": "team-internal-hamsa",
+                "litellm_params": {"model": "hamsa/hamsa-tts-new", "mode": "audio_speech"},
+                "model_info": {
+                    "id": "dep-uuid-2",
+                    "team_id": "team-1",
+                    "team_public_model_name": "team-hamsa",
+                },
+            },
+        ]
+        self._patch_router(monkeypatch, forwarded, models)
+
+        with pytest.raises(HTTPException) as raised:
+            await voice_routes.get_voice_profile(
+                request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=team-hamsa"),
+                fastapi_response=MagicMock(),
+                profile_id="x",
+                user_api_key_dict=self._key(team_id="team-1"),
+            )
+
+        assert raised.value.status_code == 400
+        assert "(provider 'hamsa')" in str(raised.value.detail)
+        assert forwarded == {}
+
+    @pytest.mark.asyncio
+    async def test_team_public_name_without_team_context_does_not_match(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A team-public name reached without the team context must not expand
+        to the team's deployment: the guard steps aside and the router's own
+        unknown-model error answers, never a provider fallback."""
+        forwarded: dict[str, Any] = {}
+        models: Final = [
+            {
+                "model_name": "team-internal-hamsa",
+                "litellm_params": {"model": "hamsa/hamsa-tts-new", "mode": "audio_speech"},
+                "model_info": {
+                    "id": "dep-uuid-2",
+                    "team_id": "team-1",
+                    "team_public_model_name": "team-hamsa",
+                },
+            },
+        ]
+        self._patch_router(monkeypatch, forwarded, models)
+
+        await voice_routes.get_voice_profile(
+            request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=team-hamsa"),
+            fastapi_response=MagicMock(),
+            profile_id="x",
+            user_api_key_dict=self._key(team_id=None),
+        )
+
+        # No candidates resolved, so the guard permits and routing answers with
+        # the ordinary unknown-model behavior, exactly as before the guard.
+        assert forwarded["data"]["model"] == "team-hamsa"
+
+    @pytest.mark.asyncio
+    async def test_unknown_model_keeps_the_ordinary_error_contract(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A name the router does not recognize at all is not this seam's to
+        answer: the guard stays silent and the request proceeds to routing,
+        which rejects it with the standard unknown-model error."""
+        forwarded: dict[str, Any] = {}
+        self._patch(monkeypatch, forwarded)
+
+        await voice_routes.get_voice_profile(
+            request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=no-such-model-anywhere"),
+            fastapi_response=MagicMock(),
+            profile_id="x",
+            user_api_key_dict=self._key(),
+        )
+
+        assert forwarded["data"]["model"] == "no-such-model-anywhere"
+
+    @pytest.mark.asyncio
+    async def test_supported_route_through_alias_still_forwards_exactly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        forwarded: dict[str, Any] = {}
+        models: Final = [
+            {
+                "model_name": "drama3",
+                "litellm_params": {"model": "drama3/drama-3", "mode": "audio_speech"},
+            },
+        ]
+        self._patch_router(monkeypatch, forwarded, models)
+        router: Final = _FakeRouter(models)
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.llm_router",
+            router,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            router, "model_group_alias", {"drama-alias": "drama3"}, raising=False
+        )
+
+        await voice_routes.delete_voice_profile(
+            request=_mnemonic_request("/v1/voices/profiles/x", query_string=b"model=drama-alias"),
+            fastapi_response=MagicMock(),
+            profile_id="x",
+            user_api_key_dict=self._key(),
+        )
+
+        assert forwarded["data"]["model"] == "drama-alias"
+        assert forwarded["data"]["voice_data"]["action"] == "delete_profile"
+
+    @pytest.mark.asyncio
+    async def test_create_voice_rejects_unsupported_explicit_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The create_voice upload route shares the guard: register is the
+        only action it drives, so a model whose provider lacks register must
+        be refused before the multipart body reaches any transformation."""
+        forwarded: dict[str, Any] = {}
+        models: Final = [
+            {"model_name": "fishaudio/drama-3", "litellm_params": {"model": "hosted_vllm/fishaudio/drama-3", "mode": "audio_speech"}},
+        ]
+        self._patch_router(monkeypatch, forwarded, models)
+
+        with pytest.raises(HTTPException) as raised:
+            await voice_routes.create_voice(
+                request=_mnemonic_request("/v1/audio/voices", query_string=b"model=fishaudio/drama-3"),
+                fastapi_response=MagicMock(),
+                user_api_key_dict=self._key(),
+            )
+
+        assert raised.value.status_code == 400
+        assert "'register'" in str(raised.value.detail)
+        assert "(provider 'hosted_vllm')" in str(raised.value.detail)
+        assert forwarded == {}
 
 
 class TestVoiceResolutionHeaders:

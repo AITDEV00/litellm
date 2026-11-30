@@ -35,6 +35,13 @@ support the 'get_profile' voice action. Supported actions: delete_profile,
 list, register.","type":"BadRequestError"}}
 ```
 
+This 400 was verified on the dev gateway only (the `litellm_voice_profile_fixes`
+image, inspected 2026-11-30), not on prod. The provider named in the error is
+resolved from the model row the router actually selects, the same resolution the
+voice call itself uses, so a row whose upstream spelling is a plain transport
+provider (for example `hosted_vllm/fishaudio/drama-3`) is refused naming that
+provider, never misread as Drama 3 from the public name's prefix.
+
 An unscoped `GET /v1/voices/profiles/{name}` still resolves to a provider
 that serves profile reads (OmniVoice on this gateway), which is where the
 earlier "200 fetch one profile" verification actually landed.
@@ -81,7 +88,7 @@ Authentication is the standard LiteLLM gateway key passed as a Bearer token. The
 Authorization: Bearer <your-api-key>
 ```
 
-The discovery controller registers the model as `fishaudio/drama-3` (upstream `hosted_vllm/fishaudio/drama-3`), so send exactly that id. Unlike diarization, `model` is mandatory here: the route rejects an omitted model with `Invalid model name passed in model=`.
+The model is registered publicly as `fishaudio/drama-3`, so send exactly that id. Its current upstream row spelling is `drama3/fishaudio/drama-3` (verified on dev model metadata, 2026-11-30); the discovery controller's original registration spelled the upstream `hosted_vllm/fishaudio/drama-3`, and the row prefix was reconciled to `drama3/` afterwards (see the upload section). Unlike diarization, `model` is mandatory here: the route rejects an omitted model with `Invalid model name passed in model=`.
 
 ---
 
@@ -94,7 +101,7 @@ The discovery controller registers the model as `fishaudio/drama-3` (upstream `h
 | Type                             | Text to speech (35B MoE, 3B active, 10-codebook audio decoder)                             |
 | Input                            | JSON body with text; direction tags inline (§5)                                           |
 | Output                           | Binary audio, **44.1 kHz mono 16-bit**                                               |
-| Provider (upstream)              | `hosted_vllm`                                                                            |
+| Provider (upstream)              | `drama3` (row upstream `drama3/fishaudio/drama-3`, verified on dev model metadata 2026-11-30; earlier registrations spelled the upstream `hosted_vllm/...` before the §6 reconciliation) |
 | Deployed mode                    | `audio_speech`, `oicm_task: Text-to-Speech` (see [Mode](#9-mode))                       |
 | Capabilities on the pod          | voice cloning, persistent voices, direction tags, streaming, batch, sampling control       |
 | Capabilities through the gateway | all of them except batch (§4, §6, §7)                                                   |
