@@ -216,11 +216,15 @@ def prepare_native_audio_cache_identity(
     model: str | None,
     params: dict,
 ) -> None:
+    provider_hint: Final = params.get("custom_llm_provider")
+    base_hint: Final = params.get("api_base") or params.get("base_url")
+    if not isinstance(provider_hint, str) or not isinstance(base_hint, str) and base_hint is not None:
+        return
     identity: Final = native_audio_cache_identity(
         model=model or "",
         operation=operation,
-        custom_llm_provider=cast(str | None, params.get("custom_llm_provider")),
-        api_base=cast(str | None, params.get("api_base") or params.get("base_url")),
+        custom_llm_provider=provider_hint,
+        api_base=base_hint,
         params=params,
     )
     if identity is not None:

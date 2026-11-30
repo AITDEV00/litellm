@@ -1,30 +1,53 @@
 use litellm_auth::CredentialPlacement;
+use litellm_http::request::header_value;
 use litellm_llms_types::{
     formats::messages::{
         ContextEdit, ContextManagement, Message, MessagesOptionalParams, MessagesRequest, Speed,
     },
-    providers::anthropic::{AnthropicBeta, BetaProvider, BetaSet, DEFAULT_HEADERS},
+    providers::anthropic::{
+        API_VERSION, AnthropicBeta, BetaProvider, BetaSet, DEFAULT_HEADERS, VERSION_HEADER,
+    },
     recognized::Recognized,
 };
 use litellm_router_types::LitellmParams;
 use serde_json::{Map, Value, json};
 
-use super::{handler::shape_anthropic_messages_request, thinking::translate_thinking};
+use super::{
+    handler::{shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids},
+    thinking::translate_thinking,
+};
 use crate::base_llm::messages::context::MessagesTransformContext;
 use crate::{
     Error,
     anthropic::common_utils::{
         ANTHROPIC_API_BASE_ENV, ANTHROPIC_API_KEY_ENV, ANTHROPIC_AUTH_TOKEN_ENV,
         ANTHROPIC_BASE_URL_ENV, OauthHandling, complete_anthropic_url, get_auth_header,
-        has_advisor_tool, has_anthropic_credential, is_tool_search_used, merge_beta_headers,
+        has_advisor_tool, has_anthropic_credential, is_anthropic_tool_use_id_pattern_error,
+        is_tool_search_used, merge_beta_headers, messages_with_renamed_tool_use_ids,
         optionally_handle_anthropic_oauth, requires_native_compaction_beta, strip_advisor_blocks,
-        strip_encrypted_reasoning_blocks,
+        strip_encrypted_reasoning_blocks, strip_unsigned_thinking_blocks,
     },
     base_llm::{
         auth::AuthScheme,
         messages::transformation::{BaseMessagesConfig, Headers, ValidatedEnvironment},
     },
 };
+
+const FIRST_VERSION_WITHOUT_SAMPLING_PARAMS: &str = "2026-10-21";
+const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
+const UNSIGNED_THINKING_HOST_SUFFIXES: [&str; 6] = [
+    "deepseek.com",
+    "minimax.io",
+    "minimaxi.com",
+    "tencentcloudmaas.com",
+    "z.ai",
+    "bigmodel.cn",
+];
+const FOUNDRY_HOST_SUFFIXES: [&str; 3] = [
+    "services.ai.azure.com",
+    "openai.azure.com",
+    "cognitiveservices.azure.com",
+];
 
 pub struct AnthropicMessagesConfig;
 
@@ -36,7 +59,7 @@ impl BaseMessagesConfig for AnthropicMessagesConfig {
         request: MessagesRequest,
         reasoning_auto_summary: bool,
     ) -> Result<MessagesRequest, Error> {
-        shape_anthropic_messages_request(request, reasoning_auto_summary)
+        shape_anthropic_messages_request_keeping_tool_use_ids(request, reasoning_auto_summary)
     }
 
     fn get_complete_url(
@@ -48,6 +71,15 @@ impl BaseMessagesConfig for AnthropicMessagesConfig {
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<String, Error> {
         Ok(complete_anthropic_url(api_base, env_lookup))
+    }
+
+    fn checks_claude_signatures(
+        &self,
+        api_base: Option<&str>,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        !url::Url::parse(&complete_anthropic_url(api_base, env_lookup))
+            .is_ok_and(|url| url.host_str().is_some_and(replays_unsigned_thinking))
     }
 
     fn transform_anthropic_messages_request(
@@ -114,6 +146,38 @@ impl BaseMessagesConfig for AnthropicMessagesConfig {
             provider_feature_betas(request, BetaProvider::Anthropic),
         )
     }
+
+    fn request_body(
+        &self,
+        request: MessagesRequest,
+        url: &str,
+        headers: &Headers,
+        drop_params: bool,
+    ) -> Result<MessagesRequest, Error> {
+        if serves_anthropic_api_versions(url) {
+            return drop_sampling_params_removed_by_requested_version(
+                with_sanitized_tool_use_ids(request),
+                headers,
+                drop_params,
+            );
+        }
+        Ok(request)
+    }
+
+    fn retry_after_http_error(
+        &self,
+        status: u16,
+        error_text: &str,
+        request_body: &Value,
+    ) -> Option<Value> {
+        if status != 400 || !is_anthropic_tool_use_id_pattern_error(error_text) {
+            return None;
+        }
+        let messages = messages_with_renamed_tool_use_ids(request_body)?;
+        let mut fields = request_body.as_object()?.clone();
+        fields.insert("messages".to_owned(), Value::Array(messages));
+        Some(Value::Object(fields))
+    }
 }
 
 pub(crate) fn transform_messages_request(
@@ -135,8 +199,16 @@ pub(crate) fn transform_messages_request(
     } else {
         strip_advisor_blocks(request.messages)
     };
+    let messages = strip_encrypted_reasoning_blocks(messages);
+    let messages = if (context.claude_base_model || is_claude_model(&request.model))
+        && !context.keeps_unsigned_thinking
+    {
+        strip_unsigned_thinking_blocks(messages)
+    } else {
+        messages
+    };
     Ok(MessagesRequest {
-        messages: strip_encrypted_reasoning_blocks(messages),
+        messages,
         params: MessagesOptionalParams {
             context_management,
             extra: without_null_safeguards(request.params.extra),
@@ -144,6 +216,10 @@ pub(crate) fn transform_messages_request(
         },
         ..request
     })
+}
+
+pub fn is_claude_model(model: &str) -> bool {
+    model.to_lowercase().contains("claude")
 }
 
 fn without_null_safeguards(extra: Map<String, Value>) -> Map<String, Value> {
@@ -316,6 +392,87 @@ fn drop_unsupported_params(
     })
 }
 
+fn is_foundry_host(host: &str) -> bool {
+    FOUNDRY_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+fn replays_unsigned_thinking(host: &str) -> bool {
+    UNSIGNED_THINKING_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+fn serves_anthropic_api_versions(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host == ANTHROPIC_API_HOST || is_foundry_host(host))
+    })
+}
+
+fn requested_api_version(headers: &Headers) -> &str {
+    header_value(headers, VERSION_HEADER).map_or(API_VERSION, str::trim)
+}
+
+pub(crate) fn drop_sampling_params_removed_by_requested_version(
+    request: MessagesRequest,
+    headers: &Headers,
+    drop_params: bool,
+) -> Result<MessagesRequest, Error> {
+    drop_sampling_params_removed_by_version(request, requested_api_version(headers), drop_params)
+}
+
+pub(crate) fn drop_sampling_params_removed_by_version(
+    request: MessagesRequest,
+    api_version: &str,
+    drop_params: bool,
+) -> Result<MessagesRequest, Error> {
+    if !removes_sampling_params(api_version) {
+        return Ok(request);
+    }
+    let params = &request.params;
+    let first_sent = [
+        ("temperature", params.temperature.map(|value| json!(value))),
+        ("top_p", params.top_p.map(|value| json!(value))),
+        ("top_k", params.top_k.map(|value| json!(value))),
+    ]
+    .into_iter()
+    .find_map(|(param, value)| Some((param, value?)));
+    if let (Some((param, value)), false) = (first_sent, drop_params) {
+        return Err(unsupported_param(
+            &request.model,
+            param,
+            &value.to_string(),
+            &format!("anthropic-version {api_version} removed temperature, top_p and top_k. "),
+        ));
+    }
+    Ok(MessagesRequest {
+        params: MessagesOptionalParams {
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            ..request.params
+        },
+        ..request
+    })
+}
+
+fn removes_sampling_params(api_version: &str) -> bool {
+    is_dated_version(api_version) && api_version >= FIRST_VERSION_WITHOUT_SAMPLING_PARAMS
+}
+
+fn is_dated_version(version: &str) -> bool {
+    version.len() == 10
+        && version
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                _ => byte.is_ascii_digit(),
+            })
+}
+
 fn speed_text(speed: &Recognized<Speed>) -> String {
     match speed {
         Recognized::Known(speed) => <&'static str>::from(*speed).to_string(),
@@ -447,6 +604,153 @@ mod tests {
             .map(|transformed| serde_json::to_value(transformed).unwrap())
     }
 
+    fn upstream_body(
+        url: &str,
+        version: &[(&str, &str)],
+        fields: Value,
+        drop_params: bool,
+    ) -> Result<Value, Error> {
+        ANTHROPIC_MESSAGES_CONFIG
+            .request_body(request(fields), url, &headers(version), drop_params)
+            .map(|request| serde_json::to_value(request).unwrap())
+    }
+
+    fn versioned_body(
+        version: &[(&str, &str)],
+        fields: Value,
+        drop_params: bool,
+    ) -> Result<Value, Error> {
+        upstream_body(
+            "https://api.anthropic.com/v1/messages",
+            version,
+            fields,
+            drop_params,
+        )
+    }
+
+    #[rstest]
+    #[case::unit_temperature(&[("anthropic-version", "2026-10-21")], json!({"temperature": 1.0}), json!({}))]
+    #[case::any_header_case(&[("Anthropic-Version", "2026-10-21")], json!({"top_p": 0.9}), json!({}))]
+    #[case::padded_header(&[("anthropic-version", " 2026-10-21 ")], json!({"top_k": 40}), json!({}))]
+    #[case::every_sampling_param_keeping_the_rest(
+        &[("anthropic-version", "2026-10-21")],
+        json!({"temperature": 0.3, "top_p": 0.9, "top_k": 40, "stream": true}),
+        json!({"stream": true})
+    )]
+    #[case::later_dated_version(&[("anthropic-version", "2027-01-01")], json!({"top_k": 40}), json!({}))]
+    fn sampling_params_are_dropped_under_an_api_version_that_removed_them(
+        #[case] version: &[(&str, &str)],
+        #[case] fields: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(versioned_body(version, fields, true), Ok(body(expected)));
+    }
+
+    #[rstest]
+    #[case::sdk_1(&[("anthropic-version", "2023-06-01")])]
+    #[case::default_version(&[])]
+    #[case::day_before(&[("anthropic-version", "2026-10-20")])]
+    #[case::undated(&[("anthropic-version", "latest")])]
+    fn sampling_params_reach_an_api_version_that_has_them(
+        #[case] version: &[(&str, &str)],
+        #[values(false, true)] drop_params: bool,
+    ) {
+        let fields = json!({"temperature": 0.3, "top_p": 0.9, "top_k": 40});
+        assert_eq!(
+            versioned_body(version, fields.clone(), drop_params),
+            Ok(body(fields))
+        );
+    }
+
+    #[rstest]
+    #[case::unit_temperature(
+        "2026-10-21",
+        json!({"temperature": 1.0}),
+        "claude does not support temperature=1.0. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`."
+    )]
+    #[case::top_k(
+        "2026-10-21",
+        json!({"top_k": 40}),
+        "claude does not support top_k=40. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`."
+    )]
+    #[case::top_p_ahead_of_top_k(
+        "2026-10-21",
+        json!({"top_p": 0.9, "top_k": 40}),
+        "claude does not support top_p=0.9. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`."
+    )]
+    #[case::later_dated_version(
+        "2027-01-01",
+        json!({"temperature": 0.3}),
+        "claude does not support temperature=0.3. anthropic-version 2027-01-01 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`."
+    )]
+    fn sampling_params_are_rejected_under_an_api_version_that_removed_them(
+        #[case] version: &str,
+        #[case] fields: Value,
+        #[case] message: &str,
+    ) {
+        let Error::InvalidRequest(detail) =
+            versioned_body(&[("anthropic-version", version)], fields, false).unwrap_err()
+        else {
+            panic!("expected an invalid request");
+        };
+        assert_eq!(detail.to_string(), message);
+    }
+
+    #[rstest]
+    fn a_request_without_sampling_params_passes_an_api_version_that_removed_them() {
+        assert_eq!(
+            versioned_body(&[("anthropic-version", "2026-10-21")], json!({}), false),
+            Ok(body(json!({})))
+        );
+    }
+
+    #[rstest]
+    #[case::deepseek("https://api.deepseek.com/anthropic/v1/messages")]
+    #[case::minimax("https://api.minimax.io/anthropic/v1/messages")]
+    #[case::anthropic_lookalike_host("https://api.anthropic.com.gateway.test/v1/messages")]
+    #[case::foundry_lookalike_host(
+        "https://notservices.ai.azure.com.example/anthropic/v1/messages"
+    )]
+    fn sampling_params_reach_a_third_party_messages_api_under_any_api_version(
+        #[case] url: &str,
+        #[values(false, true)] drop_params: bool,
+    ) {
+        let fields = json!({"temperature": 0.2, "top_p": 0.9, "top_k": 40});
+        assert_eq!(
+            upstream_body(
+                url,
+                &[("anthropic-version", "2026-10-21")],
+                fields.clone(),
+                drop_params
+            ),
+            Ok(body(fields))
+        );
+    }
+
+    #[rstest]
+    #[case::services_host("https://team.services.ai.azure.com/anthropic/v1/messages")]
+    #[case::cognitive_services_host(
+        "https://team.cognitiveservices.azure.com/anthropic/v1/messages"
+    )]
+    #[case::openai_host("https://team.openai.azure.com/anthropic/v1/messages")]
+    fn foundry_gates_sampling_params_like_anthropic_under_anthropic_version_2026_10_21(
+        #[case] url: &str,
+    ) {
+        let version = &[("anthropic-version", "2026-10-21")];
+        let fields = json!({"temperature": 0.2, "top_p": 0.9, "top_k": 40, "stream": true});
+        assert_eq!(
+            upstream_body(url, version, fields.clone(), true),
+            Ok(body(json!({"stream": true})))
+        );
+        let Error::InvalidRequest(detail) = upstream_body(url, version, fields, false).unwrap_err()
+        else {
+            panic!("expected an invalid request");
+        };
+        assert!(detail.to_string().starts_with(
+            "claude does not support temperature=0.2. anthropic-version 2026-10-21 removed"
+        ));
+    }
+
     fn advisor_history() -> Value {
         json!([
             {"role": "user", "content": "Build a worker pool."},
@@ -462,6 +766,74 @@ mod tests {
     #[fixture]
     fn unmapped() -> MessagesModelCapabilities {
         MessagesModelCapabilities::default()
+    }
+
+    fn tool_turn(opening: Option<Value>) -> Value {
+        let pending: Vec<Value> = opening
+            .into_iter()
+            .chain([json!({"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}})])
+            .collect();
+        json!([
+            {"role": "user", "content": "List the files."},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "claude plan", "signature": "EqQBCkYIAxgCIkA_anthropic_signed"},
+                {"type": "text", "text": "Draft."}
+            ]},
+            {"role": "user", "content": "Now list them."},
+            {"role": "assistant", "content": pending},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt"}]}
+        ])
+    }
+
+    #[rstest]
+    #[case::empty(json!({"type": "thinking", "thinking": "open model plan", "signature": ""}))]
+    #[case::null(json!({"type": "thinking", "thinking": "open model plan", "signature": null}))]
+    #[case::missing(json!({"type": "thinking", "thinking": "open model plan"}))]
+    fn unsigned_thinking_never_reaches_claude_even_on_the_pending_tool_turn(
+        #[case] unsigned: Value,
+        unmapped: MessagesModelCapabilities,
+    ) {
+        assert_eq!(
+            transform(
+                json!({"messages": tool_turn(Some(unsigned))}),
+                unmapped,
+                false
+            ),
+            Ok(body(json!({"messages": tool_turn(None)})))
+        );
+    }
+
+    #[rstest]
+    #[case::anthropic("https://api.anthropic.com", true)]
+    #[case::gateway("https://llm-gateway.example.com/anthropic", true)]
+    #[case::foundry("https://example.services.ai.azure.com/anthropic", true)]
+    #[case::deepseek("https://api.deepseek.com/anthropic", false)]
+    #[case::z_ai("https://api.z.ai/api/anthropic", false)]
+    fn only_an_anthropic_compatible_host_gets_unsigned_thinking_back(
+        #[case] api_base: &str,
+        #[case] checks: bool,
+    ) {
+        assert_eq!(
+            ANTHROPIC_MESSAGES_CONFIG.checks_claude_signatures(Some(api_base), &|_| None),
+            checks
+        );
+    }
+
+    #[rstest]
+    fn unsigned_thinking_is_still_replayed_to_an_open_model(unmapped: MessagesModelCapabilities) {
+        let messages = tool_turn(Some(
+            json!({"type": "thinking", "thinking": "open model plan", "signature": ""}),
+        ));
+        assert_eq!(
+            transform(
+                json!({"model": "deepseek-v4-pro", "messages": messages.clone()}),
+                unmapped,
+                false
+            ),
+            Ok(body(
+                json!({"model": "deepseek-v4-pro", "messages": messages})
+            ))
+        );
     }
 
     #[fixture]
@@ -804,6 +1176,8 @@ mod tests {
                         },
                     },
                     drop_params: true,
+                    claude_base_model: false,
+                    keeps_unsigned_thinking: false,
                 }
             );
             return;
@@ -1233,5 +1607,40 @@ mod tests {
             })
             .collect();
         assert_eq!(undeclared, Vec::<&String>::new());
+    }
+
+    #[rstest]
+    #[case::rejected_id(
+        400,
+        "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+        Some("functions_Bash_0")
+    )]
+    #[case::server_error(
+        500,
+        "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+        None
+    )]
+    #[case::other_rejection(400, "messages.0.content: Field required", None)]
+    fn a_rejected_tool_use_id_is_retried_with_renamed_ids(
+        #[case] status: u16,
+        #[case] error_text: &str,
+        #[case] retried_id: Option<&str>,
+    ) {
+        let request_body = body(json!({"stream": true, "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "functions.Bash:0", "name": "Bash", "input": {}}]}
+        ]}));
+
+        let retried =
+            ANTHROPIC_MESSAGES_CONFIG.retry_after_http_error(status, error_text, &request_body);
+
+        assert_eq!(
+            retried,
+            retried_id.map(|id| merged(
+                request_body.clone(),
+                json!({"messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {}}]}
+                ]})
+            ))
+        );
     }
 }

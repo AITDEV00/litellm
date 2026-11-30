@@ -1,7 +1,7 @@
 import inspect
 import time
 import types
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Final, Literal, Optional, cast
 
 import httpx
@@ -29,6 +29,7 @@ from litellm import LlmProviders
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.files.types import FileContentStreamingResult
+from litellm.litellm_core_utils.chat_completion_agentic_loop import refuse_a_call_the_choice_excludes
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_utils import speech_request_body, track_llm_api_timing
@@ -50,7 +51,7 @@ from litellm.utils import (
 
 from ...types.llms.openai import *
 from ..base import BaseLLM
-from .chat.gpt_5_transformation import OpenAIGPT5Config
+from .chat.gpt_5_transformation import OpenAIGPT5Config, is_chat_latest_name
 from .chat.gpt_transformation import OpenAIGPTConfig, OpenAIUnknownModelConfig
 from .chat.o_series_transformation import OpenAIOSeriesConfig
 from .common_utils import (
@@ -183,7 +184,7 @@ class OpenAIConfig(BaseConfig):
     def get_config(cls):
         return super().get_config()
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         This function returns the list
         of supported openai parameters for a given OpenAI Model
@@ -200,12 +201,22 @@ class OpenAIConfig(BaseConfig):
         """
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
             return openaiOSeriesConfig.get_supported_openai_params(model=model)
-        elif openAIGPT5Config.is_model_gpt_5_model(model=model):
+        elif self._routes_to_gpt_5_config(model):
             return openAIGPT5Config.get_supported_openai_params(model=model)
         elif litellm.openAIGPTAudioConfig.is_model_gpt_audio_model(model=model):
             return litellm.openAIGPTAudioConfig.get_supported_openai_params(model=model)
         else:
             return self._gpt_config_for_model(model).get_supported_openai_params(model=model)
+
+    def config_for_openai_compatible_provider(self, model: str) -> "OpenAIConfig | OpenAIGPTConfig":
+        if is_chat_latest_name(model):
+            return self._gpt_config_for_model(model)
+        return self
+
+    def _routes_to_gpt_5_config(self, model: str) -> bool:
+        if type(self) is OpenAIConfig:
+            return openAIGPT5Config.is_openai_gpt_5_model(model)
+        return not is_chat_latest_name(model) and openAIGPT5Config.is_model_gpt_5_model(model=model)
 
     def _gpt_config_for_model(self, model: str) -> OpenAIGPTConfig:
         if type(self) is OpenAIConfig and not OpenAIGPTConfig.is_openai_catalog_model(model):
@@ -235,6 +246,9 @@ class OpenAIConfig(BaseConfig):
         optional_params: dict,
         model: str,
         drop_params: bool,
+        *,
+        declared_reasoning_efforts: Collection[str] | None = None,
+        allowed_openai_params: Collection[str] = (),
     ) -> dict:
         """ """
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
@@ -243,8 +257,10 @@ class OpenAIConfig(BaseConfig):
                 optional_params=optional_params,
                 model=model,
                 drop_params=drop_params,
+                declared_reasoning_efforts=declared_reasoning_efforts,
+                allowed_openai_params=allowed_openai_params,
             )
-        elif openAIGPT5Config.is_model_gpt_5_model(model=model):
+        elif self._routes_to_gpt_5_config(model):
             return openAIGPT5Config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
@@ -653,51 +669,57 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         )
         # Get custom_llm_provider from litellm_params
         custom_llm_provider: Final = litellm_params.get("custom_llm_provider", "openai")
+        request_litellm_params: Final = cast(  # cast-ok: litellm_params is a str-keyed dict
+            "Mapping[str, object]", litellm_params
+        )
 
         for callback in callbacks:
+            if not isinstance(callback, CustomLogger) or not hasattr(
+                callback, "async_should_run_chat_completion_agentic_loop"
+            ):
+                continue
+
             try:
-                if isinstance(callback, CustomLogger):
-                    # Check if the callback has the chat completion agentic loop methods
-                    if not hasattr(callback, "async_should_run_chat_completion_agentic_loop"):
-                        continue
-
-                    # First: Check if agentic loop should run (using chat completion method)
-                    (
-                        should_run,
-                        tool_calls,
-                    ) = await callback.async_should_run_chat_completion_agentic_loop(
-                        response=response,
-                        model=model,
-                        messages=messages,
-                        tools=tools,
-                        stream=stream,
-                        custom_llm_provider=custom_llm_provider,
-                        kwargs=litellm_params,
-                    )
-
-                    if should_run:
-                        # Second: Execute agentic loop
-                        kwargs_with_provider = litellm_params.copy() if litellm_params else {}
-                        kwargs_with_provider["custom_llm_provider"] = custom_llm_provider
-
-                        # For OpenAI Chat Completions, use the chat completion agentic loop method
-                        agentic_response: object = await callback.async_run_chat_completion_agentic_loop(
-                            tools=tool_calls,
-                            model=model,
-                            messages=messages,
-                            response=response,
-                            optional_params=optional_params,
-                            logging_obj=logging_obj,
-                            stream=stream,
-                            kwargs=kwargs_with_provider,
-                        )
-                        # First hook that runs agentic loop wins
-                        return agentic_response
-
+                (
+                    should_run,
+                    tool_calls,
+                ) = await callback.async_should_run_chat_completion_agentic_loop(
+                    response=response,
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    stream=stream,
+                    custom_llm_provider=custom_llm_provider,
+                    kwargs=litellm_params,
+                )
             except Exception as e:
                 verbose_logger.exception(
                     "LiteLLM.AgenticHookError: Exception in agentic completion hooks for OpenAI: %s", e
                 )
+                continue
+
+            if not should_run:
+                continue
+
+            refuse_a_call_the_choice_excludes(response, request_litellm_params, callbacks, model)
+
+            try:
+                agentic_response: object = await callback.async_run_chat_completion_agentic_loop(
+                    tools=tool_calls,
+                    model=model,
+                    messages=messages,
+                    response=response,
+                    optional_params=optional_params,
+                    logging_obj=logging_obj,
+                    stream=stream,
+                    kwargs={**(litellm_params or {}), "custom_llm_provider": custom_llm_provider},
+                )
+            except Exception as e:  # noqa: BLE001  # a failing hook is logged and skipped, as the line always did
+                verbose_logger.exception(
+                    "LiteLLM.AgenticHookError: Exception in agentic completion hooks for OpenAI: %s", e
+                )
+            else:
+                return agentic_response
 
         return None
 
@@ -1174,7 +1196,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         shared_session: Optional["ClientSession"] = None,
     ):
         response = None
-        data = provider_config.transform_request(
+        data = await provider_config.async_transform_request(
             model=model,
             messages=messages,
             optional_params=optional_params,

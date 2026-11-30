@@ -119,8 +119,12 @@ def hydrate_transcription_response(
 
     response.text = str(response_object.get("text") or "")
 
+    cache_hit: Final = isinstance(hidden_params, Mapping) and hidden_params.get("cache_hit") is True
+    cache_hit_only_keys: Final = frozenset({"request_id", "truncated"})
     for key, value in response_object.items():
         if key in {"text", _USAGE_FIELD, _AUDIO_DURATION_INTERNAL_KEY} or key.startswith("_"):
+            continue
+        if key in cache_hit_only_keys and not cache_hit:
             continue
         if value is None or not _json_compatible(value):
             continue
