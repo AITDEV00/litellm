@@ -116,6 +116,10 @@ EXCLUSIONS_DEV  := deploy/dev/oicm-exclusions-dev.yaml
 EXCLUSIONS_PROD := deploy/oicm/exclusions.yaml
 
 OVERLAY_DEV  := deploy/overlays/dev
+
+# Python with PyYAML for the deploy scripts (system python3 on some boxes has
+# no yaml module; the repo venv always does).
+LAYER_PYTHON ?= $(LITELLM_SRC_DIR)/.venv/bin/python
 OVERLAY_PROD := deploy/overlays/prod
 
 GATEWAY_MANIFEST := deploy/base/gateway/proxy/deployment.yaml
@@ -524,7 +528,7 @@ dev-gateway-scoped:
 	dir=$$(mktemp -d); \
 	trap 'rm -rf "$$dir"' EXIT; \
 	$(KUBECTL) kustomize $(OVERLAY_DEV) > "$$dir/rendered.yaml"; \
-	python3 scripts/strip_excluded_objects.py "$$dir/rendered.yaml" "$$dir/scoped.yaml"; \
+	$(LAYER_PYTHON) scripts/strip_excluded_objects.py "$$dir/rendered.yaml" "$$dir/scoped.yaml"; \
 	$(KUBECTL) apply -f "$$dir/scoped.yaml"
 
 ## Apply the prod gateway overlay plus its ServiceMonitor. Does NOT restart the
@@ -540,7 +544,7 @@ prod-gateway-scoped:
 	dir=$$(mktemp -d); \
 	trap 'rm -rf "$$dir"' EXIT; \
 	$(KUBECTL) kustomize $(OVERLAY_PROD) > "$$dir/rendered.yaml"; \
-	python3 scripts/strip_excluded_objects.py "$$dir/rendered.yaml" "$$dir/scoped.yaml"; \
+	$(LAYER_PYTHON) scripts/strip_excluded_objects.py "$$dir/rendered.yaml" "$$dir/scoped.yaml"; \
 	$(KUBECTL) apply -f "$$dir/scoped.yaml"
 	$(KUBECTL) apply -f $(SERVICEMONITOR_PROD)
 
