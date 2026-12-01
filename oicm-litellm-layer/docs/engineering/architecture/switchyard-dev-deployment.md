@@ -187,3 +187,31 @@ run; every temporary proof key is deleted at the end of each session.
   identically). LiteLLM load-balances between them, so the routing log's
   `model` field names the model, not the exact deployment; spend rows do not
   distinguish which of the two served a given call.
+
+## Phase 2 state: the Kimi review canary
+
+The `adeo/auto-kimi-review` route (`stage_review`, see the
+[Phase 2 design](switchyard-phase2-kimi-review-design.md)) is configured and
+its image is built and pushed, but the cluster was unreachable when it was
+finalized, so the live rollout and the on-cluster validation gate have not
+run. The pending sequence, exactly as the Makefile encodes it:
+
+```bash
+# from oicm-litellm-layer, with the bastion tunnel up
+make switchyard-dev-deploy   # applies the manifests, restarts, waits for rollout
+make switchyard-dev-model-register  # then register adeo/auto-kimi-review at the
+                                    # gateway per scripts/register_switchyard_dev_model.py
+```
+
+The image pin is
+`switchyard:v0.4.0-f4d3362@sha256:5135b6f37c15bd5cc044bf289aee24ff7c5980dc75a365342016e33571024ad4`
+(source commit `f4d336258` on the
+[AITDEV00/Switchyard](https://github.com/AITDEV00/Switchyard) `adeo-stage-review`
+branch). The podman `--dry-run` against the exact committed TOML prints
+`server OK: adeo/auto, adeo/auto-kimi-review`, and the canary does not alter
+the `adeo/auto` route: a rollback is `make switchyard-dev-rollback
+SWITCHYARD_DEV_ROLLBACK_TAG=v0.4.0-5386e20`.
+
+Do not mark the Phase 2 validation table complete until the nine live
+scenarios in the design doc run against the port-forwarded gateway
+(14001) and router (18800) with real spend evidence attached.

@@ -9,6 +9,7 @@ Current source and deployed configuration outrank every reference document here.
 | [Three-system architecture](THREE_SYSTEMS.md) | Architecture decision reference, dated 2026-11-30 and supplemented 2026-12-01 | Defines the selected routing engines, zero-cost orchestration, caller-owned child billing, and the non-passthrough Switchyard authentication design |
 | [Routing and accounting contract](DECISION_ROUTING_ACCOUNTING.md) | Architecture decision reference, dated 2026-12-01 | Defines the future unified topology, child-model billing, correlation fields, model IDs, reporting, and acceptance gates |
 | [Switchyard dev deployment](switchyard-dev-deployment.md) | Verified dev runtime record, 2026-12-01 | What is actually running: manifests, image digest, auth flow, billing evidence, session evidence, rollback |
+| [Switchyard Phase 2 Kimi review design](switchyard-phase2-kimi-review-design.md) | Implemented on the AITDEV00 fork, 2026-12-01 | Why v0.4.0 advisor/direct cannot express conditional deep review, and the `stage_review` composition that can; live canary validation pending |
 
 The deployment record above is the only page that states what is live. The
 other two are design references; where they describe vLLM SR, Fusion,
