@@ -43,6 +43,11 @@ OPERATOR: Final = "operator"
 EXCLUDED: Final = "excluded"
 HISTORICAL: Final = "historical"
 
+# The dev-only router lives outside the overlays, so its apply command is a
+# dedicated make target rather than `kubectl apply -k`. One constant so the five
+# Switchyard object rows cannot disagree about how they are installed.
+SWITCHYARD_APPLY_DEV: Final = "make switchyard-dev-deploy"
+
 
 @dataclass(frozen=True)
 class InvObj:
@@ -143,6 +148,11 @@ def inventory() -> tuple[InvObj, ...]:
         _o("Cluster", "adeo-litellm-postgres-dev", "adeo-litellm", OPERATOR, "deploy/dev/litellm-postgres-dev-cluster.yaml (declaration)", "cnpg-operator", "never applied by the release path", "Same contract as the prod cluster"),
         _o("CronJob", "spend-logs-janitor-prod", "adeo-litellm", APPLIER, "deploy/prod/spend-logs-janitor/", "janitor", "kubectl apply -f deploy/prod/spend-logs-janitor/kustomization.yaml rendered set", "Janitor CronJob + scripts ConfigMap + archive PVC; bounded archival operations only"),
         _o("CronJob", "spend-logs-janitor", "adeo-litellm", APPLIER, "deploy/dev/spend-logs-janitor/", "janitor", "kubectl apply -f deploy/dev/spend-logs-janitor/ (rendered)", "Dev janitor"),
+        _o("Deployment", "switchyard-dev", "adeo-litellm", APPLIER, "deploy/dev/switchyard/deployment.yaml", "switchyard", SWITCHYARD_APPLY_DEV, "Dev-only model router behind the `adeo/auto` gateway model. Outside every kustomize overlay on purpose: no prod overlay references deploy/dev/switchyard, so a dev apply cannot create it in prod. Image is pinned by tag plus registry manifest digest; rollback is `make switchyard-dev-uninstall`"),
+        _o("Service", "switchyard-dev", "adeo-litellm", APPLIER, "deploy/dev/switchyard/deployment.yaml", "switchyard", SWITCHYARD_APPLY_DEV, "ClusterIP, cluster-internal only. No Ingress references it, so it is unreachable from outside the cluster; the dev gateway is its only caller"),
+        _o("ConfigMap", "switchyard-config-dev", "adeo-litellm", APPLIER, "deploy/dev/switchyard/configmap.yaml", "switchyard", SWITCHYARD_APPLY_DEV, "Routing TOML embedded from deploy/dev/switchyard/switchyard.toml. A committed edit that skips scripts/sync_switchyard_dev_config.py fails tests/deploy/test_switchyard_dev_config.py, so the mounted bytes cannot silently differ from the reviewed file"),
+        _o("NetworkPolicy", "switchyard-dev", "adeo-litellm", APPLIER, "deploy/dev/switchyard/networkpolicy.yaml", "switchyard", SWITCHYARD_APPLY_DEV, "Ingress only from app=litellm-proxy-dev on 8800; egress only to that same gateway on 4000 and to kube-dns. Removing it would expose the router to every pod in the cluster"),
+        _o("Secret", "switchyard-dev-systemone-key", "adeo-litellm", APPLIER, "created from a scoped dev virtual key, never committed", "switchyard", "make switchyard-dev-secret (reads the key from stdin)", "Holds SWITCHYARD_DEV_SYSTEMONE_KEY, a virtual key scoped to Cloudflare/clef-flash with a small budget. v0.4.0 decision_clients cannot forward a caller bearer, so this is the router's own classifier identity. Never commit the value; the gateway master key must never be used here"),
         _o("ConfigMap", "oicm-sources", "adeo-litellm", APPLIER, "deploy/oicm/sources.yaml", "controller", "applied with the controller manifests (prod-controller/dev-controller composition)", "OICM status sources the controller polls"),
         _o("ConfigMap", "oicm-exclusions", "adeo-litellm", APPLIER, "deploy/oicm/exclusions.yaml", "controller", "applied with the prod controller", "Prod excluded models (empty)"),
         _o("ConfigMap", "oicm-exclusions-dev", "adeo-litellm", APPLIER, "deploy/dev/oicm-exclusions-dev.yaml", "controller", "applied with the dev controller", "Dev excluded models"),

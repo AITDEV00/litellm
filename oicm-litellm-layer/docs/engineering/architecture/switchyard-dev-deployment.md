@@ -1,6 +1,7 @@
 # Switchyard dev deployment — `adeo/auto`
 
-Status: **deployed and verified on dev, 2026-12-01**. Nothing on this page
+Status: **deployed and verified on dev, 2026-12-01 (Phase 1: stage_router with
+a SystemOne tier judge)**. Nothing on this page
 applies to prod. This page describes what is running; the architecture
 references and open future work live in
 [the architecture index](README.md),
@@ -17,14 +18,22 @@ model inference under the original caller's identity:
 
 ```
 caller -> dev gateway (adeo/auto, zero-priced parent)
-       -> switchyard-dev:8800 (route adeo/auto, type=auto)
+       -> switchyard-dev:8800 (route adeo/auto, type=stage_router)
+          |\ capable: zai-org/GLM-5.3        (hard override or clef >= 0.6)
+          |\ efficient: deepseek-ai/DeepSeek-V4.1-Flash (default)
+          \-- on ambiguous turns only: Cloudflare/clef-flash over
+              /v1/systemone as the binary tier judge (decision target `clef`)
        -> dev gateway (concrete child, normal price)
 ```
 
-The `auto` preset is efficient-first with no first-turn classifier. It is not
-the future cross-engine coordinator described in the architecture docs; vLLM
-Semantic Router, Fusion, and `adeo/deepthink` are out of scope and not
-deployed.
+Phase 1 replaced the earlier `type = "auto"` preset with an explicit
+`stage_router` so the tier judge could be attached: DeepSeek V4.1 Flash is the
+efficient default, GLM 5.3 is the capable tier for difficult coding and
+recovery, and clef-flash is consulted only on ambiguous or no-history turns.
+Stage's own tool-result signals (repeated failure, critical error, compaction)
+still escalate to GLM without consulting clef. This is not the future
+cross-engine coordinator described in the architecture docs; vLLM Semantic
+Router, Fusion, and `adeo/deepthink` are out of scope and not deployed.
 
 ## Configuration identity
 
@@ -36,19 +45,28 @@ deployed.
 | Image | `.../mlops-serving/switchyard:v0.4.0-5386e20@sha256:69533f8c76da2c1eda4fd39fdcd589034900685a9d19263d62b172c6b6b17c45` |
 | Namespace | `adeo-litellm` |
 | Service | `switchyard-dev` (ClusterIP, port 8800) |
-| Route | id `adeo/auto`, `type = "auto"` |
-| Efficient target | `zai-org/GLM-5.3-Flash` |
+| Route | id `adeo/auto`, `type = "stage_router"` |
+| Efficient target | `deepseek-ai/DeepSeek-V4.1-Flash` |
 | Capable target | `zai-org/GLM-5.3` |
+| Tier judge | `Cloudflare/clef-flash` over `/v1/systemone`, decision target `clef` |
+| Classifier credential | virtual key `switchyard-dev-systemone` in Secret `switchyard-dev-systemone-key`, env `SWITCHYARD_DEV_SYSTEMONE_KEY` |
 
 Manifests: `deploy/dev/switchyard/` in this repository (ConfigMap, Deployment
 with the Service, NetworkPolicy). The TOML source of truth is
-`deploy/dev/switchyard/switchyard.toml`; the ConfigMap embeds the same file.
-Validate a change locally before rollout:
+`deploy/dev/switchyard/switchyard.toml`; the ConfigMap embeds the same file
+through `scripts/sync_switchyard_dev_config.py`, and
+`tests/deploy/test_switchyard_dev_config.py` fails if the two drift.
+
+The lifecycle is scripted, not manual:
 
 ```bash
-podman run --rm -v $PWD/oicm-litellm-layer/deploy/dev/switchyard/switchyard.toml:/etc/switchyard/config.toml:ro,Z \
-  registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/switchyard:v0.4.0-5386e20 \
-  --config /etc/switchyard/config.toml --dry-run
+make switchyard-dev-config          # regenerate + dry-run the real binary
+make switchyard-dev-secret          # create/update the classifier key Secret
+make switchyard-dev-deploy           # apply manifests + restart + wait
+make switchyard-dev-model-register   # (re)create the gateway model row
+make switchyard-dev-rollback SWITCHYARD_DEV_ROLLBACK_TAG=<tag>
+make switchyard-dev-uninstall        # delete the four objects
+make switchyard-dev-model-unregister # remove just the gateway model row
 ```
 
 ## Authentication flow
@@ -77,6 +95,14 @@ models too**, because `forward_auth` re-authenticates the child call as that
 same caller. A key scoped to `adeo/auto` alone gets 403 on the child, which is
 the correct behavior, not a bug to work around.
 
+The tier judge is the one deliberate exception to "no held credential".
+v0.4.0 `decision_clients` cannot forward a caller bearer at all: the
+SystemOne client takes one static key read at startup (`config.rs`,
+`DecisionClientConfig.api_key_env`). That key is a dedicated virtual key
+scoped to `Cloudflare/clef-flash` only, with a small budget, stored in the
+`switchyard-dev-systemone-key` Secret and referenced by `secretKeyRef`. It is
+never the gateway master key, and it grants no model other than the judge.
+
 ## Billing contract
 
 - parent `adeo/auto` is registered with `input_cost_per_token: 0` and
@@ -88,38 +114,58 @@ the correct behavior, not a bug to work around.
 - both rows attribute to the calling user/key; nothing is hidden behind an
   internal-call origin
 
-Verified on 2026-12-01: for one 65-token call, parent row `adeo/auto` spend
-`0.0`, child row `zai-org/GLM-5.3-Flash` spend `3.397e-05`, same 65 tokens,
-same user. Two sequential callers sharing one session id were each billed to
-themselves only.
+Verified 2026-12-01 (Phase 1, stage_router + clef judge): for a complex
+debugging request, parent row `adeo/auto` spend `0.0`, child row
+`zai-org/GLM-5.3` spend `0.00063544` over 212 tokens, both under the calling
+key's alias. For a simple request, child row
+`deepseek-ai/DeepSeek-V4.1-Flash` spend `3.84e-06` over 27 tokens, parent
+`0.0`. Classifier rows are separate: every clef judgment is billed under the
+`switchyard-dev-systemone` alias, never the caller's, with the judge's own
+token counts. Attribution of classifier spend back to a tenant is not
+implemented; v0.4.0 records it under the service identity only.
 
 ## Session evidence
 
 With `--routing-log-file /tmp/routing.jsonl` set, `GET
-/v1/routing/session-stats?session_id=...` aggregates per session. Two
-correlated turns in session `sess-cont-9` showed 2 calls, 70 prompt and 31
-completion tokens, all on `zai-org/GLM-5.3-Flash`, with
-`provider_reported_calls: 2`, matching the child rows in the gateway spend
-log. The routing log itself records only routing/accounting fields (model,
-target, tier, tokens, session_id, turn_id, cost) and no header or credential
-material.
+/v1/routing/session-stats?session_id=...` aggregates per session and splits
+`answer_cost` from `routing_cost`. The routing log also records a per-decision
+outcome object with the judge evidence, for example a clef verdict of
+`capable` at `0.9529` probability against the 0.6 cutoff, and a `fail_open`
+outcome with `reason_code: upstream_non_5xx` when the judge is unavailable.
+It contains only routing/accounting fields; no header or credential
+material. Verified live: simple and clean-progress sessions selected the
+efficient tier; a complex debugging session and a repeated-failure history
+both escalated to capable, the latter through Stage's own `override` path
+with zero classifier calls.
 
 ## Rollback
 
-Dev objects are created by four files and none of them are referenced by
-anything else, so rollback is a delete plus removing the model row:
+The exact Phase 1 baseline is the state described by this page at commit
+`20e372cb6a1` plus the Phase 1 config. To restore it after an experiment:
 
 ```bash
-kubectl -n adeo-litellm delete -f deploy/dev/switchyard/
-# then delete the adeo/auto model row (admin API or UI), or:
-# DELETE via /model/delete with model_id=<the id shown by /model/info>
+git checkout <phase1-baseline-commit> -- oicm-litellm-layer/deploy/dev/switchyard/
+make switchyard-dev-deploy
+make switchyard-dev-model-register
 ```
+
+To remove the router entirely:
+
+```bash
+make switchyard-dev-model-unregister   # gateway model row
+make switchyard-dev-uninstall          # Deployment, Service, ConfigMap, NetworkPolicy
+kubectl -n adeo-litellm delete secret switchyard-dev-systemone-key
+```
+
+A live image rollback without touching the manifest:
+`make switchyard-dev-rollback SWITCHYARD_DEV_ROLLBACK_TAG=v0.4.0-5386e20`.
 
 To temporarily disable routing without removing Switchyard, remove
 `litellm_hooks.switchyard_forward_auth.switchyard_forward_auth` from the
 dev config callbacks, re-apply the overlay, and restart the gateway; calls to
-`adeo/auto` then fail closed on auth, which is the safe direction. The two
-proof users and temporary keys used during verification were already deleted.
+`adeo/auto` then fail closed on auth, which is the safe direction. The
+`switchyard-dev-systemone` key is the only credential that outlives a proof
+run; every temporary proof key is deleted at the end of each session.
 
 ## Open items
 
@@ -129,3 +175,15 @@ proof users and temporary keys used during verification were already deleted.
   only virtual-key bearers are proven.
 - Switchyard runs one replica with no PDB; acceptable for dev, not for a
   traffic path.
+- The 0.6 clef cutoff is a starting value, not a calibrated one. Live checks
+  show a trivial typo fix scored `capable` at 0.043 (efficient, correct) and a
+  detailed-debugging request at 0.9529 (capable, correct), but no benchmark
+  fixes the false-positive/false-negative boundary; tune from evidence.
+- Judge spend is recorded under the `switchyard-dev-systemone` service
+  identity only. Reattributing classifier cost per tenant needs a separate
+  measured mechanism; v0.4.0 does not provide one.
+- The dev namespace has two deployments registered under the same
+  `deepseek-ai/DeepSeek-V4.1-Flash` model name (both hosted_vllm, both priced
+  identically). LiteLLM load-balances between them, so the routing log's
+  `model` field names the model, not the exact deployment; spend rows do not
+  distinguish which of the two served a given call.

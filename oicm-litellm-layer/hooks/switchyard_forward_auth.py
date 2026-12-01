@@ -173,18 +173,28 @@ def _without_credentials(headers: dict[str, str]) -> dict[str, str]:
 
 
 def _bearer(inbound: dict[str, str]) -> str | None:
-    """Normalise the caller's header into exactly one `Bearer <token>` value.
+    """Extract the token from a well-formed `Bearer <token>` header.
 
-    A header that is present but carries no token (`Bearer` alone, or whitespace)
-    is malformed, not authenticated, and returns None so the caller fails closed.
+    Only `Bearer` followed by a single non-whitespace token is accepted. Every
+    other shape is malformed rather than authenticated, so it returns None and
+    the caller fails closed with no service-key fallback:
+
+    - no header, or an empty/whitespace-only one
+    - a bare token with no scheme (`sk-abc`), whose scheme we would be guessing
+    - `Bearer` with nothing after it, or with only whitespace
+    - any other scheme (`Basic ...`, `Token ...`)
+    - a token that itself contains whitespace, which no bearer token may
     """
     credential = inbound.get(_AUTHORIZATION, "").strip()
     if not credential:
         return None
-    scheme, _, token = credential.partition(" ")
-    if scheme.lower() != _BEARER_PREFIX.strip():
-        return f"Bearer {credential}"
-    return f"Bearer {token.strip()}" if token.strip() else None
+    scheme, separator, token = credential.partition(" ")
+    if not separator or scheme.lower() != _BEARER_PREFIX.strip():
+        return None
+    token = token.strip()
+    if not token or any(character.isspace() for character in token):
+        return None
+    return f"Bearer {token}"
 
 
 switchyard_forward_auth = SwitchyardForwardAuth()

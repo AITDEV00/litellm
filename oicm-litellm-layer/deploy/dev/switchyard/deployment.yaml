@@ -13,11 +13,22 @@
 #   legs are in-cluster. There is no Ingress and no public Service.
 #
 # AUTH
-#   Switchyard holds no credential. Its llm_client sets `forward_auth = true`,
-#   so it relays whatever Authorization header the gateway put on the request,
-#   which is the caller's restored gateway key. The gateway's zero-cost
-#   `adeo/auto` deployment hook is what restores that header; see
+#   Two independent credentials, deliberately not the same one.
+#
+#   Child completions: Switchyard holds no credential. Its llm_client sets
+#   `forward_auth = true`, so it relays whatever Authorization header the gateway
+#   put on the request, which is the caller's restored gateway key. The gateway's
+#   zero-cost `adeo/auto` deployment hook is what restores that header; see
 #   `litellm_hooks.switchyard_forward_auth` in the shared hooks ConfigMap.
+#
+#   The SystemOne tier judge is different. v0.4.0 `decision_clients` cannot
+#   forward a caller bearer; they require one static key read from the process
+#   environment at startup. `SWITCHYARD_DEV_SYSTEMONE_KEY` is therefore the
+#   dedicated, tightly scoped virtual key created for this deployment, limited to
+#   `Cloudflare/clef-flash` and a small monthly budget, so classifier spend is
+#   attributable to the router service identity and never spent from a caller's
+#   key or the gateway master key. Switchyard adds the `Bearer` prefix itself, so
+#   the Secret value is the bare token.
 #
 # IMAGE
 #   Built from the pinned upstream Dockerfile at vendor/switchyard (v0.4.0,
@@ -81,6 +92,15 @@ spec:
             - "/etc/switchyard/switchyard.toml"
             - "--routing-log-file"
             - "/tmp/routing.jsonl"
+          env:
+            # Required by the SystemOne decision client, which reads it once at
+            # startup. Not used by child completions; those carry the caller's
+            # own bearer. Value is the bare token: Switchyard prepends `Bearer`.
+            - name: SWITCHYARD_DEV_SYSTEMONE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: switchyard-dev-systemone-key
+                  key: SWITCHYARD_DEV_SYSTEMONE_KEY
           ports:
             - name: http
               containerPort: 8800

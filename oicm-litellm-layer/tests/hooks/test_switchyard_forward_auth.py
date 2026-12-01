@@ -66,29 +66,44 @@ async def test_static_authorization_in_extra_headers_does_not_create_a_second_va
 
 
 @pytest.mark.asyncio
-async def test_bare_token_is_normalised_to_one_bearer(hook: SwitchyardForwardAuth):
-    out = await hook.async_pre_call_deployment_hook(
-        _kwargs(headers={"authorization": "caller-token"}), "acompletion"
-    )
-
-    assert _authorization(out["extra_headers"]) == ["Bearer caller-token"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "headers",
+    ("headers", "why"),
     [
-        {},
-        {"authorization": ""},
-        {"authorization": "Bearer "},
-        {"x-litellm-api-key": "sk-should-not-be-used"},
+        ({}, "no Authorization header at all"),
+        ({"authorization": ""}, "empty header value"),
+        ({"authorization": "   "}, "whitespace-only header value"),
+        ({"authorization": "Bearer "}, "scheme with no token"),
+        ({"authorization": "Bearer    "}, "scheme with whitespace only"),
+        ({"authorization": "caller-token"}, "bare token, scheme unknown"),
+        ({"authorization": "sk-abc.more-token"}, "bare token that looks like a key"),
+        ({"authorization": "Basic dXNlcjpwYXNz"}, "wrong scheme"),
+        ({"authorization": "Token abc123"}, "Token scheme, not Bearer"),
+        ({"authorization": "Bearer two tokens"}, "token containing whitespace"),
+        ({"authorization": "Bearer\tkey-with-tab"}, "tab separator rather than space"),
+        ({"x-litellm-api-key": "sk-should-not-be-used"}, "gateway key header, not a bearer"),
     ],
 )
 async def test_missing_or_malformed_caller_credential_fails_closed(
-    hook: SwitchyardForwardAuth, headers: dict[str, str]
+    hook: SwitchyardForwardAuth, headers: dict[str, str], why: str
 ):
-    with pytest.raises(ValueError):
+    """A malformed credential must never be promoted to a synthesized Bearer.
+
+    The gateway already authenticated the caller, so a badly shaped header means
+    the deployment hook cannot prove identity. Guessing a scheme or tokens would
+    forward a value the caller never sent; the only safe outcome is refusal.
+    """
+    with pytest.raises(ValueError, match="authenticated caller"):
         await hook.async_pre_call_deployment_hook(_kwargs(headers=headers), "acompletion")
+
+
+@pytest.mark.asyncio
+async def test_valid_bearer_passes_through_unchanged(hook: SwitchyardForwardAuth):
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(headers={"authorization": "Bearer sk-valid.token-value_123"}),
+        "acompletion",
+    )
+
+    assert _authorization(out["extra_headers"]) == ["Bearer sk-valid.token-value_123"]
 
 
 @pytest.mark.asyncio

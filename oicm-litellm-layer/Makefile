@@ -548,6 +548,104 @@ prod-gateway-scoped:
 	$(KUBECTL) apply -f "$$dir/scoped.yaml"
 	$(KUBECTL) apply -f $(SERVICEMONITOR_PROD)
 
+# ---------------------------------------------------------------------------
+# Dev-only model router (NVIDIA Switchyard) behind the `adeo/auto` model.
+#
+# These objects live in deploy/dev/switchyard and are NOT part of any kustomize
+# overlay, because no prod overlay may ever produce them. Applying the dev
+# gateway overlay does not create, replace, or delete them; they move only
+# through the targets below, which is what makes the lifecycle explicit instead
+# of depending on whether an overlay happened to include the directory.
+#
+# Full sequence, from source to live traffic, is documented in
+# docs/engineering/architecture/switchyard-dev-deployment.md.
+# ---------------------------------------------------------------------------
+SWITCHYARD_DEV_DIR := deploy/dev/switchyard
+SWITCHYARD_DEV_MANIFESTS := $(SWITCHYARD_DEV_DIR)/configmap.yaml $(SWITCHYARD_DEV_DIR)/deployment.yaml $(SWITCHYARD_DEV_DIR)/networkpolicy.yaml
+SWITCHYARD_DEV_DEPLOYMENT := switchyard-dev
+SWITCHYARD_DEV_IMAGE := $(REGISTRY)/$(REPO_PATH)/switchyard
+SWITCHYARD_DEV_SRC := $(LITELLM_SRC_DIR)/vendor/switchyard
+# Switchyard is built from its own upstream Dockerfile at the pinned submodule
+# SHA, so the tag names that SHA. It is never derived from this repo's branch:
+# the bytes are upstream's, and the tag has to say so.
+SWITCHYARD_DEV_TAG ?= v0.4.0-$(shell git -C $(SWITCHYARD_DEV_SRC) rev-parse --short=7 HEAD)
+SWITCHYARD_DEV_KEY_SECRET := switchyard-dev-systemone-key
+
+.PHONY: switchyard-dev-build switchyard-dev-push switchyard-dev-pin \\
+	switchyard-dev-config switchyard-dev-secret switchyard-dev-deploy \\
+	switchyard-dev-rollback switchyard-dev-uninstall \\
+	switchyard-dev-model-register switchyard-dev-model-unregister switchyard-dev-status
+
+## Compile the Switchyard server image from the pinned submodule.
+switchyard-dev-build:
+	podman build -t $(SWITCHYARD_DEV_IMAGE):$(SWITCHYARD_DEV_TAG) -f $(SWITCHYARD_DEV_SRC)/Dockerfile $(SWITCHYARD_DEV_SRC)
+
+## Push the built image to Harbor.
+switchyard-dev-push:
+	podman push --tls-verify=false $(SWITCHYARD_DEV_IMAGE):$(SWITCHYARD_DEV_TAG)
+
+## Rewrite the committed TOML and hook copies from their sources, then validate
+## the exact bytes the pod will mount with the real binary.
+switchyard-dev-config:
+	$(LAYER_PYTHON) scripts/sync_switchyard_dev_config.py
+	podman run --rm --pull=never -e SWITCHYARD_DEV_SYSTEMONE_KEY=dry-run \
+		-v $(CURDIR)/$(SWITCHYARD_DEV_DIR)/switchyard.toml:/etc/switchyard/switchyard.toml:ro,Z \\
+		$(SWITCHYARD_DEV_IMAGE):$(SWITCHYARD_DEV_TAG) \\
+		--config /etc/switchyard/switchyard.toml --dry-run
+
+## Create or update the classifier credential Secret. The key is read from stdin
+## so it never lands in shell history, a manifest, or this Makefile.
+switchyard-dev-secret:
+	@read -r -p "scoped Cloudflare/clef-flash virtual key: " key; \\
+	[ -n "$$key" ] || { echo "empty key; nothing written" >&2; exit 1; }; \\
+	$(KUBECTL) -n $(NAMESPACE) create secret generic $(SWITCHYARD_DEV_KEY_SECRET) \\
+		--from-literal=SWITCHYARD_DEV_SYSTEMONE_KEY="$$key" \\
+		--dry-run=client -o yaml | $(KUBECTL) apply -f -; \\
+	unset key
+
+## Apply the dev router objects and wait for the Deployment to become available.
+## A ConfigMap-only change updates the stored object but not a mounted file the
+## running pod already opened, so the restart is part of the operation rather than
+## a separate step someone has to remember.
+switchyard-dev-deploy: switchyard-dev-config
+	$(KUBECTL) apply -f $(SWITCHYARD_DEV_MANIFESTS)
+	$(KUBECTL) -n $(NAMESPACE) rollout restart deployment/$(SWITCHYARD_DEV_DEPLOYMENT)
+	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_DEV_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
+
+## Roll back the dev router to a previously validated image tag without editing
+## the manifest: SWITCHYARD_DEV_ROLLBACK_TAG=<tag>. The manifest keeps its pin,
+## so this is a live rollback, not a source change.
+switchyard-dev-rollback:
+	@[ -n "$(SWITCHYARD_DEV_ROLLBACK_TAG)" ] || { echo "set SWITCHYARD_DEV_ROLLBACK_TAG=<validated tag>" >&2; exit 1; }
+	$(KUBECTL) -n $(NAMESPACE) set image deployment/$(SWITCHYARD_DEV_DEPLOYMENT) \\
+		switchyard=$(SWITCHYARD_DEV_IMAGE):$(SWITCHYARD_DEV_ROLLBACK_TAG)
+	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_DEV_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
+
+## Remove the dev router objects. The registered `adeo/auto` model is separate so
+## the two can be reversed independently; see switchyard-dev-model-unregister.
+switchyard-dev-uninstall:
+	-$(KUBECTL) delete -f $(SWITCHYARD_DEV_MANIFESTS) --ignore-not-found
+
+## Print what the dev router is actually serving right now.
+switchyard-dev-status:
+	$(KUBECTL) -n $(NAMESPACE) get deployment,service,configmap,networkpolicy \\
+		-l app=$(SWITCHYARD_DEV_DEPLOYMENT) -o wide
+
+## Register `adeo/auto` on the dev gateway. Idempotent: the gateway matches on
+## model_name, so a second call updates the existing deployment instead of
+## adding a duplicate route.
+switchyard-dev-model-register:
+	$(KUBECTL) -n $(NAMESPACE) port-forward svc/litellm-proxy-dev 14002:4000 >/dev/null 2>&1 & \\
+	PF=$$!; trap 'kill $$PF 2>/dev/null' EXIT; sleep 3; \\
+	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --base http://localhost:14002 \
+		$(if $(SWITCHYARD_DEV_MODEL_REPLACE),--replace,)
+
+## Remove the `adeo/auto` model registration, leaving the router running.
+switchyard-dev-model-unregister:
+	$(KUBECTL) -n $(NAMESPACE) port-forward svc/litellm-proxy-dev 14002:4000 >/dev/null 2>&1 & \\
+	PF=$$!; trap 'kill $$PF 2>/dev/null' EXIT; sleep 3; \\
+	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --base http://localhost:14002 --delete
+
 ## Everything prod: config, controller, gateway overlay, ServiceMonitor.
 deploy: prod-controller prod-gateway
 
