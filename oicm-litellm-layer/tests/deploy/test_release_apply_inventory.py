@@ -97,6 +97,24 @@ class TestForbiddenRules:
     def test_old_rollback_sets_are_historical_not_applier(self, objects: tuple) -> None:
         historical = [o for o in objects if o.lifecycle == inv.HISTORICAL]
         assert any("20261119" in o.name for o in historical)
+        assert any("prod-live-20261201" in o.name for o in historical)
         for obj in historical:
-            assert "never applied as prep" in obj.apply_cmd
             assert obj.lifecycle != inv.APPLIER
+            # Every historical set is restore-only or audit-only: never a deploy prep.
+            lowered = obj.apply_cmd.lower()
+            assert "restore only" in lowered or "never applied" in lowered, obj.apply_cmd
+            assert "kubectl apply -k" not in obj.apply_cmd
+
+    def test_canonical_rollback_is_restore_only_and_preserve_only(self, objects: tuple) -> None:
+        canonical = next(o for o in objects if o.name.rstrip("/").endswith("prod-live-20261201"))
+        assert canonical.lifecycle == inv.HISTORICAL
+        assert "apply-inputs.txt" in canonical.apply_cmd
+        assert "preserve-only" in canonical.rule
+        assert "no prune" in canonical.rule.lower() or "prune" in canonical.rule.lower()
+        assert "no schema undo" in canonical.rule or "schema" in canonical.rule.lower()
+
+    def test_audit_stub_directory_is_never_applied(self, objects: tuple) -> None:
+        stubs = next(o for o in objects if "audit-stubs" in o.name)
+        assert stubs.lifecycle == inv.HISTORICAL
+        assert "never applied" in stubs.apply_cmd
+        assert "Metadata-only" in stubs.rule or "no data" in stubs.rule.lower()

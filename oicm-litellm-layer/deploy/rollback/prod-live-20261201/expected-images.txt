@@ -1,0 +1,6 @@
+Deployment|litellm-mcp-broker|broker|registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-mcp-broker:jya0-v1.108.5-prod@sha256:2728d6a738d13156e05fee5671a46c892654a50044029b391e317935a98bee89
+Deployment|litellm-mcp-broker|source-link|registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/mcp-source-link-worker:jya0-v1.108.5-prod@sha256:ce3c214c205b32aaa34010fff1466ef9f8b790c7e45fc27f836d9c2b9091242c
+Deployment|litellm-proxy|litellm|registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.5-prod@sha256:92fe45b8dee7c6e3cf2fe1eebed0cc0d32499451be1799d0a250f2b50cbe3789
+Deployment|oicm-discovery-controller|controller|registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/oicm-discovery-controller:0.1.0-20261123-6edfbec@sha256:1f37d94c50eaf49228acf945854fc21e8c16f464dfe14b72827d074013f8a9e0
+StatefulSet|litellm-redis|redis|docker.io/bitnamilegacy/redis:7.4.3-debian-12-r0
+StatefulSet|rustfs|rustfs|registry.adeoaiengine.ecouncil.ae/rustfs/rustfs:1.0.1

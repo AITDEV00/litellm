@@ -54,7 +54,7 @@ they diverge in any way those patches do not declare.
 | `deploy/dev/litellm-postgres-dev-cluster.yaml` | Dev Postgres cluster | `adeo-litellm` |
 | `deploy/dev/litellm-servicemonitor-dev.yaml` | Dev ServiceMonitor | `adeo-litellm` |
 | `deploy/dev/spend-logs-janitor/` | Dev janitor (adds README) | `adeo-litellm` |
-| `deploy/rollback/` | 2026-11-12 live-production configuration snapshot: v1.106.6 gateway and controller pinned by digest | `adeo-litellm`, plus watched/network-policy namespaces |
+| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261201/` (healthy v1.108.5 configuration); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
 
 ## Configuration rollback
 
@@ -62,24 +62,33 @@ they diverge in any way those patches do not declare.
 live production on 2026-12-01 (before the v1.108.21 rollout) by
 `scripts/generate_rollback_package.py`. It pins the healthy v1.108.5 baseline
 gateway, controller, broker and sidecar at their exact running digests, plus
-every supporting object a gateway release can change. Credential Secrets are
-metadata-only stubs: restoring preserves live credentials and the restore
-script proves that before applying. This is a configuration restore, not a data
-or fresh-cluster restoration.
+every supporting object a gateway release can change. This is a configuration
+restore, not a data or fresh-cluster restoration.
+
+The apply set is `apply-inputs.txt`: 28 non-Secret objects. `manifest.json`,
+`README.md`, `SHA256SUMS`, `rollback.sh` and the other package files are never
+kubectl inputs, because a directory apply feeds `manifest.json` to kubectl and
+fails on it. Credential Secrets are preserve-only: they are not applied, never
+created and never rotated, and the script aborts if a required key is missing
+rather than fabricating one.
 
 ```bash
-export KUBECONFIG="$HOME/.kube/alain-oicm.conf"
-kubectl config current-context
+export KUBECONFIG="$HOME/.kube/oicm-alain.conf"
+export ROLLBACK_API_KEY="<authorized key for /v1/models>"
 bash deploy/rollback/prod-live-20261201/rollback.sh
 ```
 
-The restore script dry-runs server-side, proves credential preservation,
-prints the full diff, requires confirmation, applies without pruning, and
-waits for the rollouts. Review the complete diff first. Later-created
-resources surface in the diff and need explicit review; nothing is deleted
-automatically. Database records, persistent volumes, object-store contents
-and completed Jobs are not restored. The full
-[rollback runbook](runbooks/rollback.md) has the inventory, limitations,
+The restore script requires the captured production context, checks every
+credential key is present, verifies every file hash, runs a server-side dry-run
+and a diff over the exact input list, then applies without pruning and waits on
+the rollouts. It fails closed on any drift, any unexpected diff status, any
+incorrect container image and any wrong readiness or health result, and prints
+`rollback complete` only when every assertion holds. Review the complete diff
+first. Later-created resources surface in the diff and need explicit review;
+nothing is deleted automatically, and a manifest-only diff cannot discover
+resources outside its input list. Database records, persistent volumes,
+object-store contents, schema changes and completed Jobs are not restored. The
+full [rollback runbook](runbooks/rollback.md) has the inventory, limitations,
 deliberate exclusions and the migration-compatibility rule.
 
 The older flat 2026-11-12 snapshot (v1.106.6) and the 2026-11-19 dated package

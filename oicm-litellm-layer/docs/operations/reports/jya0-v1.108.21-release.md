@@ -20,8 +20,54 @@ Both pods (`RS 6c58666cdf`) run the pinned digest, 2/2 Ready, 0 restarts. Per po
 
 ## Rollback
 
-Fresh v1.108.5 rollback package at `deploy/rollback/prod-live-20261201/` (34 objects, gateway pinned at the pre-release digest `92fe45b8dee7...`, per-file server dry-run, credential preservation proof, no deletes). Schema is compatible by inspection: both ledgers sit at `20261126120000_add_rollup_array_sum_aggregate`, no new migrations in this release, so reapplying the older image needs no schema undo
+Fresh v1.108.5 rollback package at `deploy/rollback/prod-live-20261201/`, whose
+apply set is the explicit 28-object `apply-inputs.txt` and whose gateway pins
+the pre-release digest `92fe45b8dee7...`. Schema is compatible by inspection:
+both ledgers sit at `20261126120000_add_rollup_array_sum_aggregate`, no new
+migrations in this release, so reapplying the older image needs no schema undo
+
+### Rollback tooling defects found in independent review, now repaired
+
+The first cut of this package shipped three defects. Independent review found
+them after the release; none had caused damage, because the rollback had not
+been invoked:
+
+- Its complete dry-run and restore failed outright. The script passed both the
+  package directory and its YAML files to kubectl, so kubectl read
+  `manifest.json` as an object and aborted with `apiVersion not set, kind not
+  set`. The fix is an explicit, shell-safe `apply-inputs.txt` handed to every
+  dry-run, diff and apply. Package metadata is never an input, and validation
+  is not disabled
+- Its credential-preservation proof proved nothing. It hashed live Secret data
+  around a server-side dry-run, which cannot change live state, so the
+  comparison was vacuous and an absent Secret could have been created empty.
+  Credentials are now preserve-only and outside the apply set: the script
+  validates that each declared Secret exists with non-empty required keys and
+  stops otherwise, and it never creates or rotates a credential
+- Its manifest recorded the wrong broker image. `live_image()` ignored its
+  container argument and always selected the first container, which for the
+  broker Deployment is the source-link sidecar, so the recorded broker image
+  duplicated the sidecar. Image capture now selects by container name, and a
+  dual-container regression compares the committed metadata against the
+  captured Deployment
+
+The generated restore script also gained real post-restore verification in
+place of printed labels: required-context enforcement, file-hash checks,
+required-object presence, a fail-closed server dry-run, diff status 0/1/other
+handling, per-container image comparison by name, the full ready-replica count,
+one PgBouncer per gateway pod, and public liveness plus authorized `/v1/models`.
+The repaired package was re-derived from its existing sanitized resources with
+`--rebuild`: the 2026-12-01T08:49:22Z capture timestamp, the source commit and
+every intended v1.108.5 image are unchanged, so it remains the pre-release
+baseline rather than a snapshot of the current v1.108.21 state
 
 ## Known limitations
 
 Mixed-provider voice routing may reject a chosen incompatible sibling at the SDK seam even when another deployment could serve the action, which is the guard working as designed. The 30s voice-management cooldown can surface a transient 500 after an upstream provider error; it clears on retry and is not a release regression. Reapplying an older gateway image does not undo database/schema changes; here none were made. The `test_prisma_query_span` failure is pre-existing upstream drift at base, not introduced by this release
+
+The rollback package restores configuration only. It does not restore SQL rows,
+Redis keys, RustFS objects or PVC contents, and it does not undo a migration
+without a separate reviewed schema-compatibility check. Operator-controlled
+credentials are out of scope beyond the presence and non-empty-key checks; a
+missing credential Secret blocks the restore by design rather than being
+recreated

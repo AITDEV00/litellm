@@ -258,17 +258,21 @@ Peer authentication fails for `litellm` over the unix socket; connect over
 on 2026-12-01 by `scripts/generate_rollback_package.py` before the
 jya0-v1.108.21 rollout. It pins the healthy v1.108.5 baseline (gateway,
 controller, broker and sidecar at their exact running digests) and restores
-through a guarded script that never deletes objects, never prunes, and
-proves credential preservation before applying anything:
+only the explicit `apply-inputs.txt` set: 28 non-Secret objects, never the
+directory, so `manifest.json` cannot reach kubectl as an object. Credential
+Secrets are preserve-only and validated for presence, never applied. The script
+never deletes, never prunes, fails closed on any drift, wrong image, wrong
+context or failed health check:
 
 ```bash
+export ROLLBACK_API_KEY="<authorized key for /v1/models>"
 bash deploy/rollback/prod-live-20261201/rollback.sh
 ```
 
 See `docs/operations/runbooks/rollback.md` for the full contract,
 deliberate exclusions and the migration-compatibility rule.
 
-The older packages are immutable history, never the rollback:
+The older packages are immutable history, not current shell commands:
 
 - `deploy/rollback/prod-live-20261119/rollback.sh` deletes the four broker
   objects, which is destructive against the current live broker. Do not run

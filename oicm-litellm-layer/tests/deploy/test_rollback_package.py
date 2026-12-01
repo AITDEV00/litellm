@@ -1,14 +1,15 @@
-"""Tests for the rollback package generator and the release apply inventory.
+"""Supplemental structural tests for the rollback package generator.
 
-The generator is disaster-path tooling: the properties that matter are what
-it MUST NOT do (delete the broker, downgrade the controller, leak secrets,
-swallow a negative case), so the tests pin behavior against mocked cluster
-output rather than running kubectl.
+Behavioral coverage lives in `test_rollback_restore_behavior.py`, which runs the
+actual generated `rollback.sh` under bash with a faithful kubectl fake. This file
+keeps the cheap structural checks: the capture list, sanitization, credential
+specs, and the shape and integrity of the committed package.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Final
@@ -18,6 +19,7 @@ import yaml
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _SCRIPT: Final = _LAYER_ROOT / "scripts" / "generate_rollback_package.py"
+_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261201"
 
 spec: Final = importlib.util.spec_from_file_location("generate_rollback_package", _SCRIPT)
 grm = importlib.util.module_from_spec(spec)
@@ -40,69 +42,71 @@ def _deployment(name: str, image: str) -> dict:
     }
 
 
-def _secret(name: str, with_data: bool = True) -> dict:
-    doc: dict = {
+def _secret(name: str) -> dict:
+    return {
         "apiVersion": "v1",
         "kind": "Secret",
         "metadata": {"name": name, "namespace": "adeo-litellm"},
         "type": "Opaque",
+        "data": {"password": "c2VjcmV0"},
     }
-    if with_data:
-        doc["data"] = {"password": "c2VjcmV0"}
-    return doc
 
 
-@pytest.fixture()
-def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
-    """A fake cluster served from a directory of YAML files keyed by call."""
-    state: dict[str, object] = {}
-    kubeconfig: Final = tmp_path / "kubeconfig"
-    kubeconfig.write_text("fake")
+class TestCaptureList:
+    def test_both_ingresses_are_captured_separately(self) -> None:
+        keys: Final = {(plural, name) for plural, name, _ in grm.CAPTURED}
+        assert ("ingress", "litellm-proxy") in keys
+        assert ("ingress", "litellm-mcp-tunnel") in keys
 
-    def fake_kubectl(kc: Path, args: tuple[str, ...]) -> str:
-        key: Final = " ".join(args)
-        if key not in state:
-            raise RuntimeError(f"kubectl {' '.join(args)} failed: not found")
-        return str(state[key])
+    def test_every_release_coupled_workload_is_captured(self) -> None:
+        keys: Final = {(plural, name) for plural, name, _ in grm.CAPTURED}
+        for required in (
+            ("deployment", "litellm-proxy"),
+            ("deployment", "oicm-discovery-controller"),
+            ("deployment", "litellm-mcp-broker"),
+            ("statefulset", "rustfs"),
+            ("statefulset", "litellm-redis"),
+        ):
+            assert required in keys, f"{required} missing from the rollback capture"
 
-    monkeypatch.setattr(grm, "_kubectl", fake_kubectl)
-    return state
+    def test_controller_rbac_is_captured_in_its_own_namespace(self) -> None:
+        entries: Final = {(plural, name): ns for plural, name, ns in grm.CAPTURED}
+        assert entries[("serviceaccount", "oicm-discovery-controller")] == "adeo-litellm"
+        assert entries[("role", "oicm-discovery-controller")] == "adeo"
+        assert entries[("rolebinding", "oicm-discovery-controller")] == "adeo"
+
+    def test_shared_namespace_objects_are_captured(self) -> None:
+        entries: Final = {(plural, name): ns for plural, name, ns in grm.CAPTURED}
+        assert entries[("networkpolicy", "allow-all-from-adeo-litellm")] == "adeo"
+        assert entries[("statefulset", "litellm-redis")] == "redis"
+        assert entries[("service", "litellm-redis")] == "redis"
+
+    def test_janitor_objects_are_captured(self) -> None:
+        keys: Final = {(plural, name) for plural, name, _ in grm.CAPTURED}
+        assert ("cronjob", "spend-logs-janitor-prod") in keys
+        assert ("configmap", "spend-logs-janitor-scripts-prod") in keys
+
+    def test_bootstrap_job_is_not_captured(self) -> None:
+        """Its mc:latest pin is a known gap; a restore must not create it."""
+        assert not any(plural == "job" for plural, _, _ in grm.CAPTURED)
+
+    def test_pvc_data_is_not_captured(self) -> None:
+        assert not any(plural in ("persistentvolumeclaim", "pvc") for plural, _, _ in grm.CAPTURED)
+
+    def test_operator_owned_secrets_are_not_captured(self) -> None:
+        names: Final = {name for plural, name, _ in grm.CAPTURED if plural == "secret"}
+        assert "litellm-ecouncil-ae-tls" not in names
+        assert "litellm-microsoft-sso-prod" not in names
 
 
-def _register(state: dict, plural: str, name: str, ns: str, doc: dict) -> None:
-    key: Final = f"-n {ns} get {plural} {name} -o yaml"
-    state[key] = yaml.safe_dump(doc)
-
-
-class TestGeneratorSafetyProperties:
-    def test_package_never_contains_delete_commands(self) -> None:
-        """The generated restore script must not delete the broker or anything else.
-
-        The 2026-11-19 rollback.sh deleted the four broker objects, which is
-        destructive against the current live broker; its replacement must not.
-        """
-        assert "kubectl delete" not in grm.RESTORE_SCRIPT
-        assert "--prune" not in grm.RESTORE_SCRIPT
-
-    def test_restore_verifies_credential_preservation_before_applying(self) -> None:
-        """The restore must prove the three-way secret semantics, not assume them."""
-        assert "credential-preservation proof" in grm.RESTORE_SCRIPT
-        assert "FATAL: the metadata-only stub would change live secret data" in grm.RESTORE_SCRIPT
-
-    def test_restore_does_server_dry_run_first(self) -> None:
-        assert "--dry-run=server" in grm.RESTORE_SCRIPT
-
-    def test_restore_prompts_before_applying(self) -> None:
-        assert "Review the diff above" in grm.RESTORE_SCRIPT
-        assert "ROLLBACK_YES" in grm.RESTORE_SCRIPT
-
-    def test_credential_stubs_drop_secret_data(self) -> None:
-        doc = _secret("litellm-master-key")
-        sanitized = grm._sanitize(doc, credential_stub=True)
+class TestSanitization:
+    def test_credential_stub_drops_secret_data(self) -> None:
+        sanitized = grm._sanitize(_secret("litellm-master-key"), credential_stub=True)
         assert "data" not in sanitized
+        assert "stringData" not in sanitized
         assert sanitized["kind"] == "Secret"
 
-    def test_sanitize_strips_managed_fields_and_status(self) -> None:
+    def test_sanitize_strips_server_noise(self) -> None:
         doc = _deployment("litellm-proxy", "img:1")
         doc["metadata"]["managedFields"] = [{"manager": "kubectl"}]
         doc["metadata"]["annotations"] = {
@@ -117,47 +121,139 @@ class TestGeneratorSafetyProperties:
         assert sanitized["spec"]["replicas"] == 2
 
     def test_non_credential_objects_keep_their_data(self) -> None:
-        """ConfigMaps are content: they must survive sanitization intact."""
         doc = {
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": "litellm-config", "namespace": "adeo-litellm"},
             "data": {"general_settings": "kept"},
         }
-        sanitized = grm._sanitize(doc, credential_stub=False)
-        assert sanitized["data"] == {"general_settings": "kept"}
-
-    def test_capture_list_keeps_both_ingresses_separate(self) -> None:
-        """Both independent prod Ingress objects must be captured, never merged."""
-        names: Final = {name for _, name, _ in grm.CAPTURED}
-        assert "litellm-proxy" in names
-        assert "litellm-mcp-tunnel" in names
-
-    def test_capture_list_pins_all_release_coupled_images(self) -> None:
-        names: Final = {name for _, name, _ in grm.CAPTURED}
-        for required in ("litellm-proxy", "oicm-discovery-controller", "litellm-mcp-broker", "rustfs", "litellm-redis"):
-            assert required in names, f"{required} missing from the rollback capture"
-
-    def test_bootstrap_job_is_not_captured(self) -> None:
-        """The RustFS bootstrap Job is excluded: its mc:latest pin is a known gap."""
-        names: Final = {name for _, name, _ in grm.CAPTURED}
-        assert "litellm-rustfs-bootstrap-job" not in names
-        assert all("bootstrap" not in n or n.startswith("litellm-rustfs-bootstrap") and "configmap" for n in names)
-
-    def test_pvc_data_is_not_in_the_apply_set(self) -> None:
-        """PVCs are data, not configuration: restoring must not touch them."""
-        kinds: Final = {plural for plural, _, _ in grm.CAPTURED}
-        assert "persistentvolumeclaim" not in kinds
+        assert grm._sanitize(doc, credential_stub=False)["data"] == {"general_settings": "kept"}
 
 
-class TestNegativeDeltaCases:
-    def test_missing_live_object_aborts_instead_of_silently_skipping(self, cluster: dict, tmp_path: Path) -> None:
-        """A capture-list object missing from live must be loud, not silent."""
-        for plural, name, ns in grm.CAPTURED:
-            if plural == "deployment" and name == "litellm-proxy":
-                _register(cluster, "deployments.apps", name, ns, _deployment(name, "img:1"))
-                break
-        # everything else unregistered: the run must raise, not write a partial package
-        out: Final = tmp_path / "pkg"
-        with pytest.raises(RuntimeError, match="not found"):
-            grm._kubectl(Path("kc"), ("-n", "adeo-litellm", "get", "deployments.apps", "litellm-mcp-broker", "-o", "yaml"))
+class TestImageSelection:
+    def test_container_images_are_keyed_by_name_not_order(self) -> None:
+        doc = {
+            "kind": "Deployment",
+            "metadata": {"name": "litellm-mcp-broker"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {"name": "source-link", "image": "side:1"},
+                            {"name": "broker", "image": "brk:1"},
+                        ]
+                    }
+                }
+            },
+        }
+        images: Final = grm.container_images(doc)
+        assert images["broker"] == "brk:1"
+        assert images["source-link"] == "side:1"
+
+    def test_workload_images_are_restricted_to_checked_containers(self) -> None:
+        doc = {
+            "kind": "Deployment",
+            "metadata": {"name": "litellm-mcp-broker"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {"name": "broker", "image": "brk:1"},
+                            {"name": "unrelated-sidecar", "image": "x:1"},
+                        ]
+                    }
+                }
+            },
+        }
+        assert grm.workload_images(doc) == {"broker": "brk:1"}
+
+    def test_no_workload_image_selection_by_container_zero(self) -> None:
+        """The old defect selected containers[0]; a coupled workload must never do that."""
+        assert "containers[0].image" not in _SCRIPT.read_text()
+
+
+class TestPackageShape:
+    def test_metadata_files_are_never_apply_inputs(self) -> None:
+        names: Final = {p.name for p in grm.apply_inputs(_PACKAGE)}
+        assert not (names & grm.PACKAGE_METADATA_FILES)
+
+    def test_apply_inputs_are_all_yaml(self) -> None:
+        assert all(p.suffix in (".yaml", ".yml") for p in grm.apply_inputs(_PACKAGE))
+
+    def test_audit_stub_directory_is_outside_the_apply_set(self) -> None:
+        assert not any(p.parent.name == grm.AUDIT_STUBS_DIRNAME for p in grm.apply_inputs(_PACKAGE))
+
+    def test_package_has_every_generated_file(self) -> None:
+        for name in (
+            "README.md",
+            "SHA256SUMS",
+            "apply-inputs.txt",
+            "credentials.txt",
+            "required-objects.txt",
+            "expected-images.txt",
+            "manifest.json",
+            "rollback.sh",
+        ):
+            assert (_PACKAGE / name).is_file(), f"{name} missing from the package"
+
+    def test_manifest_records_provenance_and_context(self) -> None:
+        manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
+        assert manifest["expected_context"] == grm.EXPECTED_CONTEXT
+        assert manifest["release_preceding"] == "jya0-v1.108.21"
+        assert manifest["captured_at_utc"]
+
+    def test_manifest_credentials_are_identity_and_keys_only(self) -> None:
+        manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
+        for entry in manifest["credentials_preserve_only"]:
+            assert set(entry) == {"name", "namespace", "required_keys"}
+            assert entry["required_keys"]
+
+    def test_sha256sums_covers_every_file_but_itself(self) -> None:
+        listed: Final = {
+            line.split("  ", 1)[1] for line in (_PACKAGE / "SHA256SUMS").read_text().splitlines() if line.strip()
+        }
+        actual: Final = {p.name for p in _PACKAGE.iterdir() if p.is_file() and p.name != "SHA256SUMS"}
+        assert listed == actual
+
+    def test_sha256sums_hashes_are_current(self) -> None:
+        for line in (_PACKAGE / "SHA256SUMS").read_text().splitlines():
+            if not line.strip():
+                continue
+            digest, name = line.split("  ", 1)
+            assert grm._sha256((_PACKAGE / name).read_text()) == digest, f"{name} hash is stale"
+
+    def test_apply_inputs_file_matches_the_directory(self) -> None:
+        listed: Final = {line for line in (_PACKAGE / "apply-inputs.txt").read_text().splitlines() if line.strip()}
+        actual: Final = {p.name for p in grm.apply_inputs(_PACKAGE)}
+        assert listed == actual
+
+    def test_required_objects_file_matches_the_apply_inputs(self) -> None:
+        listed: Final = {line for line in (_PACKAGE / "required-objects.txt").read_text().splitlines() if line.strip()}
+        docs: Final = grm.load_package(_PACKAGE)
+        expected: Final = {
+            f"{doc['kind']}|{doc['metadata']['name']}|{doc['metadata'].get('namespace', '')}" for _, doc in docs
+        }
+        assert listed == expected
+
+    def test_load_package_rejects_a_secret_in_the_apply_set(self, tmp_path: Path) -> None:
+        pkg: Final = tmp_path / "pkg"
+        pkg.mkdir()
+        (pkg / "secret_x.yaml").write_text(yaml.safe_dump(_secret("some-credential")))
+        with pytest.raises(ValueError, match="preserve-only"):
+            grm.load_package(pkg)
+
+
+class TestCredentialSpecs:
+    def test_every_declared_key_is_a_real_key_shape(self) -> None:
+        for spec_entry in grm.CREDENTIAL_SETS:
+            assert spec_entry.name and spec_entry.namespace and spec_entry.required_keys
+            assert all(key and " " not in key for key in spec_entry.required_keys)
+
+    def test_db_credentials_requires_the_assembled_url(self) -> None:
+        """The committed Secret carries DATABASE_URL, not a username/password pair."""
+        specs: Final = {spec_entry.name: spec_entry for spec_entry in grm.CREDENTIAL_SETS}
+        assert specs["litellm-db-credentials"].required_keys == ("DATABASE_URL",)
+
+    def test_broker_credential_requires_both_pepper_and_token(self) -> None:
+        specs: Final = {spec_entry.name: spec_entry for spec_entry in grm.CREDENTIAL_SETS}
+        assert set(specs["litellm-mcp-source-broker"].required_keys) == {"pepper", "service-token"}
