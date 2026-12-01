@@ -42,6 +42,8 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | `docs/structure.md` | Full directory map |
 | `docs/operations/credentials.md` | **Master key & password contract + rotation runbook + ⚠️ SALT KEY (DO NOT TOUCH) ⚠️** |
 | `docs/operations/deployment.md` | Apply / rollout / cluster access |
+| `scripts/release_apply_inventory.py` | The versioned apply inventory: one documented lifecycle rule per managed object (applier / operator / excluded / historical), with tests in `tests/deploy/test_release_apply_inventory.py` |
+| `scripts/generate_rollback_package.py` | Generates the dated production rollback package from live state, with credential-stub sanitization and a guarded non-deleting restore script; tests in `tests/deploy/test_rollback_package.py` |
 | `docs/operations/Makefile-reference.md` | Makefile variables, primitives, and compositions |
 | `docs/operations/runbooks/postgres-backup-and-recovery.md` | Postgres backup architecture, the org CNPG+MinIO convention, snapshot retirement |
 | `docs/operations/runbooks/spend-view-legacy-repair.md` | One-shot operator repair for foreign-owned spend views (2026-11-24 dashboard 500s) |

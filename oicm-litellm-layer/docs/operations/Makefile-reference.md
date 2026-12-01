@@ -264,6 +264,22 @@ make docs          # build mkdocs site to ./site (gitignored)
 make litellm-logo  # create litellm-logo ConfigMap from decor/ images
 ```
 
+## Release tooling outside the Makefile
+
+Two scripts own the audited release path; both are tested under
+`tests/deploy/`:
+
+- `scripts/release_apply_inventory.py` prints the versioned apply inventory:
+  every managed object with one explicit lifecycle rule (applier / operator /
+  excluded / historical). `--validate` checks its invariants. A release apply
+  set is the applier objects for the touched components, never a blanket
+  directory apply.
+- `scripts/generate_rollback_package.py` cuts a dated production rollback
+  package from live state (sanitized: no secret material, no server noise)
+  with a guarded restore script that never deletes objects. The canonical
+  package and its runbook are `deploy/rollback/prod-live-20261201/` and
+  `docs/operations/runbooks/rollback.md`.
+
 ## Notes
 - The kubeconfig default is `~/.kube/alain-oicm.conf` via the `ALAIN_KUBECONFIG`
   variable (an exported `KUBECONFIG` still wins at run time).

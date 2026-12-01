@@ -8,10 +8,10 @@ pass 1MB, which drops every in-flight dispatch as a 502 and forces a tunnel
 reconnect. The proxy-body-size: "0" annotation removes the cap for this
 ingress only; removing it reintroduces the failure, so this test fails first.
 
-Run with the controller's test extra:
-
-    cd oicm-litellm && uv run --extra test --python 3.13 \
-        python -m pytest tests/deploy/test_source_link_ingress.py
+The dev tunnel ingress was DELETED on 2026-11-18 (1d59131dae2): it published
+the dev broker's tunnel path on the production hostname. The tunnel is
+published only by the prod ingress for the prod broker; these tests pin the
+prod object and the continued absence of the dev one.
 """
 
 from __future__ import annotations
@@ -23,6 +23,10 @@ import pytest
 import yaml
 
 _INGRESS: Final = (
+    Path(__file__).resolve().parents[2] / "deploy" / "prod" / "mcp-tunnel-ingress.yaml"
+)
+
+_DELETED_DEV_INGRESS: Final = (
     Path(__file__).resolve().parents[2] / "deploy" / "overlays" / "dev" / "mcp-source-broker" / "tunnel-ingress.yaml"
 )
 
@@ -47,6 +51,22 @@ def test_reverse_tunnel_body_size_is_unlimited(ingress: dict) -> None:
         "the reverse tunnel is one unbounded client-streaming POST; without"
         " proxy-body-size 0, nginx kills it at the 1m default once the pushed"
         " RPC bytes accumulate past 1MB"
+    )
+
+
+def test_tunnel_is_a_separate_ingress_from_the_gateway(ingress: dict) -> None:
+    """backend-protocol is per-Ingress: the GRPC annotation must never land on
+    the gateway's ingress, or the gateway's own HTTP traffic is forced to
+    gRPC. The tunnel therefore stays its own object targeting only the broker
+    service path."""
+    assert ingress["metadata"]["name"] == "litellm-mcp-tunnel"
+    backends = {
+        p["backend"]["service"]["name"]
+        for rule in ingress["spec"]["rules"]
+        for p in rule["http"]["paths"]
+    }
+    assert backends == {"litellm-mcp-broker"}, (
+        f"the tunnel ingress must target only the broker service, found {backends}"
     )
 
 
@@ -77,6 +97,17 @@ def test_tunnel_paths_exclude_the_deleted_reverse_h2_routes(ingress: dict) -> No
     )
 
 
+def test_the_deleted_dev_tunnel_ingress_stays_deleted() -> None:
+    """The dev tunnel ingress published a development broker through
+    production nginx on the shared hostname; it was deliberately removed and
+    must not come back. A dev tunnel, if ever needed, needs its own hostname
+    review first."""
+    assert not _DELETED_DEV_INGRESS.exists(), (
+        "deploy/overlays/dev/mcp-source-broker/tunnel-ingress.yaml is back; it"
+        " must not be re-applied (see 1d59131dae2)"
+    )
+
+
 def test_sidecar_patch_carries_no_transport_variable(patch: list[dict]) -> None:
     """The worker has one plane, so the transport variable would only mislead.
 
@@ -96,14 +127,14 @@ def test_sidecar_patch_carries_no_transport_variable(patch: list[dict]) -> None:
 
 
 def test_names_describe_the_tunnel_not_the_deleted_plane(ingress: dict, patch: list[dict]) -> None:
-    """Nothing this overlay publishes should still be named after reverse-h2.
+    """Nothing published should still be named after reverse-h2.
 
     The ingress resource, its file, and the Service port are the three things a
     reader or an operator types by hand. Leaving any of them named for a deleted
     protocol makes the surviving name look like a leftover that is safe to drop.
     """
-    assert ingress["metadata"]["name"] == "litellm-mcp-tunnel-dev"
-    assert _INGRESS.name == "tunnel-ingress.yaml"
+    assert ingress["metadata"]["name"] == "litellm-mcp-tunnel"
+    assert _INGRESS.name == "mcp-tunnel-ingress.yaml"
     paths = ingress["spec"]["rules"][0]["http"]["paths"]
     assert {p["backend"]["service"]["port"]["name"] for p in paths} == {"link-tunnel"}
     services = [doc for doc in patch if doc.get("kind") == "Service"]

@@ -71,14 +71,27 @@ def test_bootstrap_chowns_detached_partitions(env: str):
 
 
 @pytest.mark.parametrize("env", sorted(_JANITORS))
-def test_bootstrap_grants_default_privileges_to_every_partition_creating_role(env: str):
+def test_bootstrap_covers_the_postgres_role_and_no_other(env: str):
     """Partitions created by a role with no default privileges are owned by that
     role alone, which is exactly how prod accumulated 64 postgres-owned
-    partitions the janitor could not read."""
+    partitions the janitor could not read. The postgres line stays.
+
+    The broad litellm default-privileges line was deliberately removed
+    2026-11-24 (a37a3a0cfac): it handed oicm full admin rights on every
+    future view, which is how the repaired DailyTagSpend came back carrying
+    oicm=arwdDxtm. litellm-created partitions are reached through GRANT
+    litellm TO oicm membership instead, so this test must assert the postgres
+    line exists AND that no litellm default-privileges line came back."""
     sql = _bootstrap(env)
-    for role in ("litellm", "postgres"):
-        assert re.search(rf"ALTER DEFAULT PRIVILEGES FOR ROLE {role}\b", sql), (
-            f"{env}: missing default privileges for role {role}"
+    assert re.search(r"ALTER DEFAULT PRIVILEGES FOR ROLE postgres\b", sql), (
+        f"{env}: missing default privileges for the postgres role (conversion-runbook-created partitions)"
+    )
+    assert not re.search(r"ALTER DEFAULT PRIVILEGES FOR ROLE litellm\b", sql), (
+        f"{env}: the broad litellm default-privileges line is back; it granted oicm admin on future views"
+    )
+    if env == "prod":
+        assert "GRANT litellm TO oicm" in sql, (
+            f"{env}: janitor membership in the litellm role is the supported access path and must stay"
         )
 
 

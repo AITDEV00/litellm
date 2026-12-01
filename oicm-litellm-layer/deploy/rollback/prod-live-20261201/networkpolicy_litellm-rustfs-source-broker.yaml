@@ -1,0 +1,23 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: litellm-rustfs-source-broker
+  namespace: adeo-litellm
+spec:
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: litellm-proxy
+    - podSelector:
+        matchLabels:
+          app: litellm-mcp-broker
+    ports:
+    - port: 9000
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app: rustfs
+  policyTypes:
+  - Ingress

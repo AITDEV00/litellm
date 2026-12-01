@@ -58,32 +58,45 @@ they diverge in any way those patches do not declare.
 
 ## Configuration rollback
 
-`deploy/rollback/` contains a flat 31-resource snapshot of the **live production
-configuration before the v1.108.5 gateway rollout**. This includes the image
-digests, ConfigMaps, RBAC and supporting resources. Credential Secrets are
-stubs that preserve existing contents when applied to the same cluster. This
-is a configuration restore, not a data or fresh-cluster restoration.
+**Canonical: `deploy/rollback/prod-live-20261201/`**, captured read-only from
+live production on 2026-12-01 (before the v1.108.21 rollout) by
+`scripts/generate_rollback_package.py`. It pins the healthy v1.108.5 baseline
+gateway, controller, broker and sidecar at their exact running digests, plus
+every supporting object a gateway release can change. Credential Secrets are
+metadata-only stubs: restoring preserves live credentials and the restore
+script proves that before applying. This is a configuration restore, not a data
+or fresh-cluster restoration.
 
 ```bash
 export KUBECONFIG="$HOME/.kube/alain-oicm.conf"
 kubectl config current-context
-kubectl diff -f deploy/rollback/
-kubectl apply -f deploy/rollback/
-kubectl -n adeo-litellm rollout status deployment/litellm-proxy --timeout=300s
-kubectl -n adeo-litellm rollout status deployment/oicm-discovery-controller --timeout=300s
+bash deploy/rollback/prod-live-20261201/rollback.sh
 ```
 
-Review the complete diff first. Do not add `--prune`. Later-created resources
-need explicit review and deletion. Database records, persistent volumes,
-object-store contents and completed Jobs are not restored. The full
-[rollback runbook](runbooks/rollback.md) has the inventory, limitations, and commands.
+The restore script dry-runs server-side, proves credential preservation,
+prints the full diff, requires confirmation, applies without pruning, and
+waits for the rollouts. Review the complete diff first. Later-created
+resources surface in the diff and need explicit review; nothing is deleted
+automatically. Database records, persistent volumes, object-store contents
+and completed Jobs are not restored. The full
+[rollback runbook](runbooks/rollback.md) has the inventory, limitations,
+deliberate exclusions and the migration-compatibility rule.
+
+The older flat 2026-11-12 snapshot (v1.106.6) and the 2026-11-19 dated package
+(whose script deletes the broker) are immutable history, never the rollback.
 
 ## Apply
 
 The Makefile composes deployments from per-object-group primitives, so you never
-have to apply a whole environment when only one piece changed. Each of these
-takes the usual variables (`TAG`, `BUILD`, `NAMESPACE`, `ROLLOUT_TIMEOUT`), see
-[Makefile reference](Makefile-reference.md).
+have to apply a whole environment when only one piece changed. The authoritative
+object-by-object apply inventory, with an explicit lifecycle rule per object
+(applier / operator / excluded / historical), is
+`scripts/release_apply_inventory.py`; run `python3 scripts/release_apply_inventory.py`
+to print it or `--validate` to check its invariants. Its tests live in
+`tests/deploy/test_release_apply_inventory.py`.
+
+Each Makefile target takes the usual variables (`TAG`, `BUILD`, `NAMESPACE`,
+`ROLLOUT_TIMEOUT`), see [Makefile reference](Makefile-reference.md).
 
 ```bash
 make controller-deploy-prod     # build, push, pin, apply, roll out the controller

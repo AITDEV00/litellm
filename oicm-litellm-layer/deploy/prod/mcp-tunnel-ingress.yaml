@@ -8,6 +8,12 @@ metadata:
     # gateway's Ingress carries every path to port 4000 over HTTP, and marking it
     # GRPC would force the gateway's own traffic to gRPC as well.
     nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
+    # The reverse tunnel is one unbounded client-streaming POST whose body
+    # accumulates every pushed RPC request for the tunnel's whole lifetime.
+    # nginx's default client_max_body_size (1m) kills the stream once the
+    # cumulative bytes pass 1MB, dropping in-flight dispatches as 502s and
+    # forcing reconnect loops, so the cap is removed for this ingress only.
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
     # The tunnel is a long-lived bidirectional stream. nginx defaults to cutting
     # an idle upstream at 60s, which the agent would see as a silent reconnect
     # loop; match the gateway's 3600s so a quiet tunnel stays up.

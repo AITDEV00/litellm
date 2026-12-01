@@ -254,20 +254,27 @@ Peer authentication fails for `litellm` over the unix socket; connect over
 
 ## Rollback
 
-`deploy/rollback/prod-live-20261119/` holds a cleaned snapshot of the running prod
-state and `rollback.sh`:
+**Canonical: `deploy/rollback/prod-live-20261201/`**, generated from live prod
+on 2026-12-01 by `scripts/generate_rollback_package.py` before the
+jya0-v1.108.21 rollout. It pins the healthy v1.108.5 baseline (gateway,
+controller, broker and sidecar at their exact running digests) and restores
+through a guarded script that never deletes objects, never prunes, and
+proves credential preservation before applying anything:
 
 ```bash
-bash deploy/rollback/prod-live-20261119/rollback.sh
+bash deploy/rollback/prod-live-20261201/rollback.sh
 ```
 
-It deletes the four broker objects (they did not exist at snapshot time), applies
-the snapshot, waits for rollouts, and prints the resulting image IDs. It has been
-executed once and converged the gateway onto its previous digest.
+See `docs/operations/runbooks/rollback.md` for the full contract,
+deliberate exclusions and the migration-compatibility rule.
 
-`deploy/rollback/gateway.yaml` is **stale**: it pins
-`litellm-src:jya0-v1.106.6`, several versions behind. Do not reach for it; use the
-dated directory instead.
+The older packages are immutable history, never the rollback:
+
+- `deploy/rollback/prod-live-20261119/rollback.sh` deletes the four broker
+  objects, which is destructive against the current live broker. Do not run
+  it as a rollback.
+- `deploy/rollback/gateway.yaml` and the flat set beside it pin
+  `litellm-src:jya0-v1.106.6`, several versions behind the healthy baseline.
 
 ## Dev overlay notes
 
@@ -290,13 +297,11 @@ python -m pytest tests/deploy/ -q
 
 - The discovery controller and the ingress are outside the overlay, so a
   `kubectl apply -k` deploy is incomplete (see above).
-- `mc:latest` is unpinned in the rustfs bootstrap Job. A bootstrap re-run pulls
-  whatever `latest` is that day.
+- `mc:latest` is unpinned in the rustfs bootstrap Job. The Job is not part of
+  any apply list (`scripts/release_apply_inventory.py` declares it excluded
+  pending approval); a bootstrap re-run pulls whatever `latest` is that day.
 - The base gateway image tag is mutable; only the prod overlay pins a digest.
 - Several Secrets are committed in plaintext (see "Secrets in git").
-- `tests/deploy/test_source_link_ingress.py` is 1 passed, 5 errors: the erroring
-  tests reference `deploy/overlays/dev/mcp-source-broker/tunnel-ingress.yaml`,
-  which does not exist. They describe a tunnel ingress that was deleted, so they
-  either need the feature back or need removing. Run the suite with
-  `python -m pytest tests/deploy/ -q` and expect these five errors until that is
-  settled.
+- `tests/deploy/test_source_link_ingress.py` now pins the PROD tunnel ingress
+  and asserts the deleted dev tunnel ingress stays deleted; the earlier five
+  errors were that test reading the deleted dev file.

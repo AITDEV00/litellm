@@ -1,0 +1,14 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oicm-discovery-controller
+  namespace: adeo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oicm-discovery-controller
+subjects:
+- kind: ServiceAccount
+  name: oicm-discovery-controller
+  namespace: adeo-litellm
