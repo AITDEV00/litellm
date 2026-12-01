@@ -514,10 +514,34 @@ prod-controller: prod-config
 dev-gateway:
 	$(KUBECTL) apply -k $(OVERLAY_DEV)
 
+## Apply the dev gateway overlay WITHOUT the excluded rustfs bootstrap Job.
+## The overlay renders litellm-rustfs-bootstrap-dev, but the apply inventory
+## (scripts/release_apply_inventory.py) declares bootstrap Jobs excluded: their
+## mc:latest pin is unpinned and running bucket setup is a separate operator
+## decision, never a side effect of a gateway release. This target renders the
+## overlay, strips the Job document, and applies everything else.
+dev-gateway-scoped:
+	dir=$$(mktemp -d); \
+	trap 'rm -rf "$$dir"' EXIT; \
+	$(KUBECTL) kustomize $(OVERLAY_DEV) > "$$dir/rendered.yaml"; \
+	python3 scripts/strip_excluded_objects.py "$$dir/rendered.yaml" "$$dir/scoped.yaml"; \
+	$(KUBECTL) apply -f "$$dir/scoped.yaml"
+
 ## Apply the prod gateway overlay plus its ServiceMonitor. Does NOT restart the
 ## gateway; use litellm-src-deploy-prod when the image should move too.
 prod-gateway:
 	$(KUBECTL) apply -k $(OVERLAY_PROD)
+	$(KUBECTL) apply -f $(SERVICEMONITOR_PROD)
+
+## Same contract as dev-gateway-scoped for prod: the prod overlay renders the
+## rustfs bootstrap Job, and the apply inventory excludes it. Applies the
+## rendered overlay minus excluded objects, then the ServiceMonitor.
+prod-gateway-scoped:
+	dir=$$(mktemp -d); \
+	trap 'rm -rf "$$dir"' EXIT; \
+	$(KUBECTL) kustomize $(OVERLAY_PROD) > "$$dir/rendered.yaml"; \
+	python3 scripts/strip_excluded_objects.py "$$dir/rendered.yaml" "$$dir/scoped.yaml"; \
+	$(KUBECTL) apply -f "$$dir/scoped.yaml"
 	$(KUBECTL) apply -f $(SERVICEMONITOR_PROD)
 
 ## Everything prod: config, controller, gateway overlay, ServiceMonitor.
@@ -662,7 +686,7 @@ litellm-src-release-prod-image: litellm-src-build-push-prod litellm-src-pin-prod
 
 ## Apply the prod gateway overlay plus ServiceMonitor, then restart the prod
 ## Deployment so it pulls the pinned image.
-litellm-src-deploy-prod: prod-gateway
+litellm-src-deploy-prod: prod-gateway-scoped
 	@echo "Restarting $(GATEWAY_DEPLOYMENT_PROD) to pull the pinned image"
 	$(call rollout,$(GATEWAY_DEPLOYMENT_PROD))
 	@echo "Deployed $(LITELLM_SRC_HARBOR_IMG):$(LITELLM_SRC_PROD_CHANNEL_TAG) to prod."
@@ -672,7 +696,7 @@ litellm-src-deploy-prod: prod-gateway
 litellm-src-release-prod: litellm-src-build-push-prod litellm-src-pin-prod litellm-src-deploy-prod
 
 ## Apply the dev gateway overlay, then move it to the pinned image.
-litellm-src-deploy-dev: litellm-src-pin-dev dev-gateway
+litellm-src-deploy-dev: litellm-src-pin-dev dev-gateway-scoped
 	@echo "Restarting $(GATEWAY_DEPLOYMENT_DEV) to pull the freshly tagged image"
 	$(call rollout,$(GATEWAY_DEPLOYMENT_DEV))
 	@echo "Deployed $(LITELLM_SRC_HARBOR_IMG):$(LITELLM_SRC_DEV_CHANNEL_TAG) to dev. Prod overlay untouched."
