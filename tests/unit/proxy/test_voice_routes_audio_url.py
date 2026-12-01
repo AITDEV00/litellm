@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import copy
 from collections.abc import AsyncIterator
-from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,7 +24,9 @@ from starlette.responses import JSONResponse
 
 from litellm import Router
 from litellm.proxy import proxy_server, voice_routes
+from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.voice_routes import (
     _audio_speech_chunk_generator,
     _join_audio_url,
@@ -1488,12 +1489,52 @@ _MIXED_GROUP_MODELS: Final = [
     },
 ]
 
+_TEAM_PUBLIC_MODELS: Final = [
+    {
+        "model_name": "internal-omni-name",
+        "litellm_params": {"model": "omnivoice/omnivoice", "api_key": "t"},
+        "model_info": {"id": "team-omni-1", "team_id": "team-1", "team_public_model_name": "team-voice"},
+    },
+    {
+        "model_name": "internal-hamsa-name",
+        "litellm_params": {"model": "hamsa/hamsa-tts-new", "api_key": "t"},
+        "model_info": {"id": "team-hamsa-1", "team_id": "team-2", "team_public_model_name": "team-hamsa-voice"},
+    },
+]
+
+
+def _admin_key() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(user_role="proxy_admin")
+
+
+def _team_key(team_id: str) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(user_role="internal_user", team_id=team_id)
+
+
+def _teamless_key() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(user_role="internal_user")
+
+
+def _admin_request_kwargs() -> dict[str, object]:
+    """The request kwargs the guard builds for _admin_key(), for asserting the
+    router's own behavior on the same context the guard passes."""
+    request_kwargs: dict[str, object] = {"metadata": {}}
+    LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data=request_kwargs,
+        user_api_key_dict=_admin_key(),
+        _metadata_variable_name="metadata",
+    )
+    return request_kwargs
+
 
 class TestRealRouterExplicitSelection:
     """The explicit-selection guard on a real Router, not a stand-in: the
     candidate set must come from the router's own expansion, so a deployment
     UUID resolves to exactly that deployment and a mixed-provider group never
-    rejects a request the router is allowed to serve."""
+    rejects a request the router is allowed to serve. The caller's typed
+    UserAPIKeyAuth rides the same request-metadata helper the ordinary route
+    path uses, so the teamless-admin across-teams arm resolves through the
+    guard itself, not just around it."""
 
     @staticmethod
     def _router() -> Router:
@@ -1505,7 +1546,7 @@ class TestRealRouterExplicitSelection:
         Hamsa, and real routing keeps selecting the requested deployment."""
         router: Final = self._router()
 
-        _reject_unsupported_explicit_action(router, "omni-uuid-1", "get_profile", None)
+        _reject_unsupported_explicit_action(router, "omni-uuid-1", "get_profile", _teamless_key())
 
         picked: Final = router.get_available_deployment(model="omni-uuid-1")
         assert picked["model_info"]["id"] == "omni-uuid-1"
@@ -1514,7 +1555,7 @@ class TestRealRouterExplicitSelection:
         router: Final = self._router()
 
         with pytest.raises(HTTPException) as raised:
-            _reject_unsupported_explicit_action(router, "hamsa-uuid-2", "get_profile", None)
+            _reject_unsupported_explicit_action(router, "hamsa-uuid-2", "get_profile", _teamless_key())
 
         assert raised.value.status_code == 400
         assert "(provider 'hamsa')" in str(raised.value.detail)
@@ -1529,10 +1570,10 @@ class TestRealRouterExplicitSelection:
         converts an explicit selection into a register transformation."""
         router: Final = self._router()
 
-        _reject_unsupported_explicit_action(router, "omni-hamsa-group", "get_profile", None)
+        _reject_unsupported_explicit_action(router, "omni-hamsa-group", "get_profile", _teamless_key())
 
         with pytest.raises(HTTPException) as raised:
-            _reject_unsupported_explicit_action(router, "hamsa-uuid-2", "get_profile", None)
+            _reject_unsupported_explicit_action(router, "hamsa-uuid-2", "get_profile", _teamless_key())
         assert raised.value.status_code == 400
 
     def test_model_group_alias_redirects_relative_to_exact_names_with_team_id(self) -> None:
@@ -1554,54 +1595,53 @@ class TestRealRouterExplicitSelection:
         assert tuple(d["model_info"]["id"] for d in routable) == ("alias-target-1",)
 
         with pytest.raises(HTTPException) as raised:
-            _reject_unsupported_explicit_action(router, "drama-alias", "get_profile", "team-1")
+            _reject_unsupported_explicit_action(router, "drama-alias", "get_profile", _team_key("team-1"))
         assert "(provider 'drama3')" in str(raised.value.detail)
 
-        _reject_unsupported_explicit_action(router, "drama-alias", "register", "team-1")
+        _reject_unsupported_explicit_action(router, "drama-alias", "register", _team_key("team-1"))
 
     def test_team_public_name_resolves_for_member_team(self) -> None:
-        models: Final = [
-            {
-                "model_name": "internal-omni-name",
-                "litellm_params": {"model": "omnivoice/omnivoice", "api_key": "t"},
-                "model_info": {
-                    "id": "team-omni-1",
-                    "team_id": "team-1",
-                    "team_public_model_name": "team-voice",
-                },
-            },
-        ]
-        router: Final = Router(model_list=models, routing_strategy="simple-shuffle")
+        router: Final = Router(
+            model_list=copy.deepcopy(_TEAM_PUBLIC_MODELS), routing_strategy="simple-shuffle"
+        )
 
         routable: Final = router.get_routable_deployments(
             "team-voice", {"metadata": {"user_api_key_team_id": "team-1"}}
         )
         assert tuple(d["model_info"]["id"] for d in routable) == ("team-omni-1",)
 
-        _reject_unsupported_explicit_action(router, "team-voice", "get_profile", "team-1")
+        _reject_unsupported_explicit_action(router, "team-voice", "get_profile", _team_key("team-1"))
 
-    def test_admin_without_team_expands_the_public_name_across_teams(self) -> None:
-        """A teamless caller is not assumed unknown: proxy admins expand through
-        the established admin arm. A public name owned by one team resolves for
-        the admin, and one owned by several teams keeps the router's own
-        ambiguity error rather than a voice 400."""
-        models: Final = [
-            {
-                "model_name": "internal-a",
-                "litellm_params": {"model": "omnivoice/omnivoice", "api_key": "t"},
-                "model_info": {"id": "team-a-1", "team_id": "team-a", "team_public_model_name": "team-voice"},
-            },
-        ]
-        router: Final = Router(model_list=models, routing_strategy="simple-shuffle")
-        admin_kwargs: Final[dict[str, object]] = {
-            "metadata": {"user_api_key_team_id": None},
-            "litellm_metadata": {"user_api_key_auth": SimpleNamespace(user_role="proxy_admin")},
-        }
+    def test_admin_public_name_unsupported_provider_rejects_with_400(self) -> None:
+        """A teamless proxy admin expands the public name through the guard's
+        own metadata (the auth object rides the helper), and when the
+        admin-selected public model is an unsupported Hamsa deployment the
+        guard must emit the 400, not step aside as unknown and not let a
+        register transformation attempt anything."""
+        router: Final = Router(
+            model_list=copy.deepcopy(_TEAM_PUBLIC_MODELS), routing_strategy="simple-shuffle"
+        )
 
-        routable: Final = router.get_routable_deployments("team-voice", admin_kwargs)
-        assert tuple(d["model_info"]["id"] for d in routable) == ("team-a-1",)
+        with pytest.raises(HTTPException) as raised:
+            _reject_unsupported_explicit_action(router, "team-hamsa-voice", "get_profile", _admin_key())
 
-        _reject_unsupported_explicit_action(router, "team-voice", "get_profile", None)
+        assert raised.value.status_code == 400
+        assert "(provider 'hamsa')" in str(raised.value.detail)
+        assert "'get_profile'" in str(raised.value.detail)
+        assert "register" in str(raised.value.detail)
+
+    def test_admin_public_name_supported_provider_stays_allowed(self) -> None:
+        router: Final = Router(
+            model_list=copy.deepcopy(_TEAM_PUBLIC_MODELS), routing_strategy="simple-shuffle"
+        )
+
+        assert (
+            _reject_unsupported_explicit_action(router, "team-voice", "get_profile", _admin_key())
+            is None
+        )
+        assert "team-voice" in router.get_routable_deployments(
+            "team-voice", _admin_request_kwargs()
+        )[0]["model_info"]["team_public_model_name"]
 
     def test_admin_public_name_from_multiple_teams_keeps_the_router_ambiguity_error(self) -> None:
         models: Final = [
@@ -1617,22 +1657,20 @@ class TestRealRouterExplicitSelection:
             },
         ]
         router: Final = Router(model_list=models, routing_strategy="simple-shuffle")
-        admin_kwargs: Final[dict[str, object]] = {
-            "metadata": {"user_api_key_team_id": None},
-            "litellm_metadata": {"user_api_key_auth": SimpleNamespace(user_role="proxy_admin")},
-        }
 
-        assert router.get_routable_deployments("team-voice", admin_kwargs) == ()
+        # The router's own ambiguity error is the contract: the expansion
+        # returns no candidates and the real routing call raises.
+        assert router.get_routable_deployments("team-voice", _admin_request_kwargs()) == ()
 
-        _reject_unsupported_explicit_action(router, "team-voice", "get_profile", None)
+        _reject_unsupported_explicit_action(router, "team-voice", "get_profile", _admin_key())
 
         with pytest.raises(litellm.BadRequestError):
-            router._common_checks_available_deployment(model="team-voice", request_kwargs=admin_kwargs)
+            router._common_checks_available_deployment(model="team-voice", request_kwargs=_admin_request_kwargs())
 
     def test_unknown_model_keeps_the_ordinary_router_error(self) -> None:
         router: Final = self._router()
 
-        _reject_unsupported_explicit_action(router, "no-such-model-anywhere", "get_profile", None)
+        _reject_unsupported_explicit_action(router, "no-such-model-anywhere", "get_profile", _teamless_key())
 
         with pytest.raises(litellm.BadRequestError):
             router.get_available_deployment(model="no-such-model-anywhere")
@@ -1643,8 +1681,211 @@ class TestRealRouterExplicitSelection:
         deployment passes, and an action the deployment lacks still 400s."""
         router: Final = self._router()
 
-        _reject_unsupported_explicit_action(router, "drama-uuid-3", "register", None)
-        _reject_unsupported_explicit_action(router, "omni-uuid-1", "register", None)
+        _reject_unsupported_explicit_action(router, "drama-uuid-3", "register", _teamless_key())
+        _reject_unsupported_explicit_action(router, "omni-uuid-1", "register", _teamless_key())
 
         with pytest.raises(HTTPException):
-            _reject_unsupported_explicit_action(router, "omni-uuid-1", "no_such_voice_action", None)
+            _reject_unsupported_explicit_action(router, "omni-uuid-1", "no_such_voice_action", _teamless_key())
+
+
+class TestRealRouterVoiceExecution:
+    """The downstream action check in endpoints/voice/main.py, driven through a
+    real Router.acreate_voice call. The pre-route guard admits a mixed group
+    whenever one candidate supports the action, so the guard alone cannot stop
+    a call that routing lands on an incompatible sibling: the SDK boundary must
+    reject it before any provider transformation or vendor HTTP. The Hamsa
+    deployment carries weight 1.0 and the OmniVoice sibling none, so
+    simple-shuffle deterministically selects Hamsa for every call."""
+
+    @staticmethod
+    def _mixed_group() -> Router:
+        """One group with an OmniVoice candidate (supports get_profile) and a
+        Hamsa candidate (only register/load), pinned by weight to Hamsa."""
+        return Router(
+            model_list=[
+                {
+                    "model_name": "omni-hamsa-group",
+                    "litellm_params": {
+                        "model": "omnivoice/omnivoice",
+                        "api_key": "t",
+                    },
+                    "model_info": {"id": "mixed-omni-1"},
+                },
+                {
+                    "model_name": "omni-hamsa-group",
+                    "litellm_params": {
+                        "model": "hamsa/hamsa-tts-new",
+                        "api_key": "t",
+                        "api_base": "https://hamsa.internal.example",
+                        "weight": 1.0,
+                    },
+                    "model_info": {"id": "mixed-hamsa-1"},
+                },
+            ],
+            routing_strategy="simple-shuffle",
+        )
+
+    @pytest.mark.asyncio
+    async def test_incompatible_selection_fails_before_transformation_or_http(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        router: Final = self._mixed_group()
+
+        # The pre-route guard admits this mixed group: one candidate supports
+        # get_profile. Passing the guard is what makes the downstream check
+        # the only thing standing between this call and the wrong provider.
+        _reject_unsupported_explicit_action(router, "omni-hamsa-group", "get_profile", _teamless_key())
+
+        transform_attempts: list[str] = []
+
+        def fail_transform(**_kwargs: object) -> dict[str, Any]:
+            transform_attempts.append("hamsa transform ran")
+            return {}
+
+        monkeypatch.setattr(
+            "litellm.llms.hamsa.voice.transformation.HamsaVoiceConfig.transform_create_voice_request",
+            fail_transform,
+        )
+
+        with pytest.raises(litellm.BadRequestError) as raised:
+            await router.acreate_voice(
+                model="omni-hamsa-group",
+                voice_data={"action": "get_profile", "profile_id": "x"},
+            )
+
+        message: Final = str(raised.value)
+        assert "(provider 'hamsa')" in message
+        assert "'get_profile'" in message
+        assert "Supported actions:" in message
+        assert "register" in message
+        assert transform_attempts == []
+
+    @pytest.mark.asyncio
+    async def test_supported_action_reaches_the_provider_transform(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """register is in Hamsa's SUPPORTED_VOICE_ACTIONS, so the same pinned
+        Hamsa selection passes the SDK check and reaches the real Hamsa
+        transform. The HTTP send seam is stubbed, so the request build is the
+        real code: reaching vendor HTTP with the real Hamsa register body
+        proves the check is selective, not a blanket rejection."""
+        router: Final = self._mixed_group()
+        http_attempts: list[dict[str, Any]] = []
+
+        async def record_http(
+            client: object, url: str, headers: dict, request_data: dict[str, Any], timeout: object
+        ) -> httpx.Response:
+            http_attempts.append(
+                {"url": url, "headers": headers, "request_data": request_data}
+            )
+            return httpx.Response(
+                200,
+                json={"voice_id": "v", "status": "registered"},
+            )
+
+        monkeypatch.setattr(
+            "litellm.llms.custom_httpx.llm_http_handler._send_voice_request_async",
+            record_http,
+        )
+
+        response: Final = await router.acreate_voice(
+            model="omni-hamsa-group",
+            voice_data={
+                "action": "register",
+                "voice_id": "v",
+                "audio_url": "https://example.com/a.wav",
+                "prompt_text": "hello",
+            },
+        )
+
+        assert response["voice_id"] == "v"
+        assert len(http_attempts) == 1
+        sent_body: Final = http_attempts[0]["request_data"]["dict_body"]
+        assert sent_body["audio_url"] == "https://example.com/a.wav"
+        assert sent_body["prompt_text"] == "hello"
+        assert sent_body["speaker"] == "v"
+
+    @pytest.mark.asyncio
+    async def test_no_provider_config_error_is_preserved(self) -> None:
+        """A provider with no voice config at all keeps the existing
+        no-config error, not the new action wording."""
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "plain-group",
+                    "litellm_params": {"model": "hosted_vllm/fishaudio/drama-3", "api_key": "t"},
+                    "model_info": {"id": "hosted-1"},
+                },
+            ],
+            routing_strategy="simple-shuffle",
+        )
+
+        with pytest.raises(litellm.BadRequestError) as raised:
+            await router.acreate_voice(
+                model="plain-group",
+                voice_data={"action": "register", "voice_id": "v"},
+            )
+
+        assert "Voice management is not supported for provider=hosted_vllm" in str(raised.value)
+
+
+class TestSdkBoundaryActionCheck:
+    """The create_voice seam in endpoints/voice/main.py must reject an action
+    the selected deployment's provider cannot serve before voice_handler runs.
+    These tests drive the real create_voice with a stub config, so a pass
+    proves the ordering, not just the guard's verdict."""
+
+    @staticmethod
+    def _stub_config(supported: tuple[str, ...]) -> MagicMock:
+        config: Final = MagicMock()
+        config.SUPPORTED_VOICE_ACTIONS = supported
+        return config
+
+    def test_unsupported_action_never_reaches_voice_handler(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stub_config: Final = self._stub_config(supported=("register", "load"))
+        monkeypatch.setattr(
+            "litellm.endpoints.voice.main.get_provider_voice_config",
+            lambda provider: stub_config if provider == litellm.LlmProviders.HAMSA else None,
+        )
+        handler_calls: Final = []
+        monkeypatch.setattr(
+            "litellm.endpoints.voice.main.BaseLLMHTTPHandler.voice_handler",
+            lambda self, **kwargs: handler_calls.append(kwargs) or {},
+        )
+
+        with pytest.raises(litellm.BadRequestError) as raised:
+            litellm.create_voice(
+                model="hamsa/hamsa-tts-new",
+                voice_data={"action": "get_profile", "profile_id": "x"},
+            )
+
+        assert "(provider 'hamsa')" in str(raised.value)
+        assert "does not support the 'get_profile' voice action" in str(raised.value)
+        assert "Supported actions: load, register." in str(raised.value)
+        assert handler_calls == []
+
+    def test_supported_action_passes_the_check_to_voice_handler(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stub_config: Final = self._stub_config(supported=("register", "load"))
+        monkeypatch.setattr(
+            "litellm.endpoints.voice.main.get_provider_voice_config",
+            lambda provider: stub_config if provider == litellm.LlmProviders.HAMSA else None,
+        )
+        handler_calls: Final = []
+        monkeypatch.setattr(
+            "litellm.endpoints.voice.main.BaseLLMHTTPHandler.voice_handler",
+            lambda self, **kwargs: handler_calls.append(kwargs) or {},
+        )
+
+        response: Final = litellm.create_voice(
+            model="hamsa/hamsa-tts-new",
+            voice_data={"action": "register", "voice_id": "v", "name": "n"},
+        )
+
+        assert response == {}
+        assert len(handler_calls) == 1
+        assert handler_calls[0]["voice_provider_config"] is stub_config
+        assert handler_calls[0]["voice_data"]["action"] == "register"

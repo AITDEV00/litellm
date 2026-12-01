@@ -26,7 +26,7 @@ from litellm.proxy._types import ProxyException
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import _is_form_content_type, get_form_data
-from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.proxy.route_llm_request import route_request
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 
@@ -186,22 +186,29 @@ def _resolve_voice_model(router_instance: Any, action: str) -> str | None:
 def _explicit_voice_deployments(
     router_instance: _RouterLike,
     model: str,
-    team_id: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
 ) -> tuple[DeploymentTypedDict, ...]:
     """The concrete deployments the router itself would pick for this explicit selection.
 
     Delegates to Router.get_routable_deployments with the same request metadata routing
-    reads (`user_api_key_team_id`, `user_api_key_auth`), so a deployment UUID resolves
-    to exactly that deployment the way a routed call does, a model_group_alias expands to
-    its target group, and a team-public name resolves for the caller's team (or across
-    teams for a teamless proxy admin, through the established admin arm). An empty tuple
-    means the router does not recognize the name, and its ordinary unknown-model error is
-    the correct answer; this seam must not invent one.
+    reads, built the way add_user_api_key_auth_to_request_metadata builds it for an
+    ordinary route: `user_api_key_team_id` for the caller's team, and the sanitized
+    `user_api_key_auth` object whose user_role drives the teamless-admin
+    across-teams arm. A deployment UUID thus resolves to exactly that deployment the
+    way a routed call does, a model_group_alias expands to its target group, and a
+    team-public name resolves for the caller's team (or across teams for a teamless
+    proxy admin, through the established admin arm). An empty tuple means the router
+    does not recognize the name, and its ordinary unknown-model error is the correct
+    answer; this seam must not invent one.
     """
-    request_kwargs: Final[Mapping[str, object]] = MappingProxyType(
-        {"model": model, "metadata": {"user_api_key_team_id": team_id}}
+    request_kwargs: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: add_user_api_key_auth_to_request_metadata writes the metadata bucket in place
+    LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data=request_kwargs,
+        user_api_key_dict=user_api_key_dict,
+        _metadata_variable_name="metadata",
     )
-    return tuple(router_instance.get_routable_deployments(model, request_kwargs))
+    routed_kwargs: Final = MappingProxyType({**request_kwargs, "model": model})
+    return tuple(router_instance.get_routable_deployments(model, routed_kwargs))
 
 
 def _deployment_voice_provider(deployment: DeploymentTypedDict) -> str | None:
@@ -236,7 +243,7 @@ def _reject_unsupported_explicit_action(
     router_instance: _RouterLike,
     model: str,
     action: str,
-    team_id: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
     """Refuse an explicitly scoped action no candidate the router may pick can serve.
 
@@ -255,7 +262,7 @@ def _reject_unsupported_explicit_action(
     the router does not recognize at all is left to routing, which answers with
     the ordinary unknown-model error.
     """
-    deployments: Final = _explicit_voice_deployments(router_instance, model, team_id)
+    deployments: Final = _explicit_voice_deployments(router_instance, model, user_api_key_dict)
     if not deployments:
         return
     import litellm  # noqa: PLC0415  # deferred like every other import in this router
@@ -578,7 +585,7 @@ async def create_voice(
                 proxy_server_mod.llm_router,
                 str(explicit_model),  # pyright: ignore[reportUnknownArgumentType]  # explicit_model is str | Unknown from add_litellm_data_to_request's dict merge
                 "register",
-                user_api_key_dict.team_id,
+                user_api_key_dict,
             )
 
         voice_data = {k: data.pop(k) for k in list(data.keys()) if k in _VOICE_DATA_KEYS}
@@ -709,7 +716,7 @@ async def _route_voice_management(
                 proxy_server_mod.llm_router,
                 str(explicit_model),  # pyright: ignore[reportUnknownArgumentType]  # explicit_model is str | Unknown from add_litellm_data_to_request's dict merge
                 action,
-                user_api_key_dict.team_id,
+                user_api_key_dict,
             )
 
         voice_data = {k: data.pop(k) for k in list(data.keys()) if k in _VOICE_DATA_KEYS}

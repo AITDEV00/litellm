@@ -23,6 +23,7 @@ from litellm import client
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.oicm_providers.registry import get_provider_voice_config
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.utils import ProviderConfigManager, exception_type, get_llm_provider
 
@@ -108,13 +109,34 @@ def create_voice(
     if voice_data.get("profile_id") is not None:
         litellm_params_dict["profile_id"] = voice_data["profile_id"]
 
-    voice_provider_config = ProviderConfigManager.get_provider_voice_config(
+    voice_provider_config = get_provider_voice_config(
         provider=litellm.LlmProviders(resolved_custom_llm_provider),
     )
 
     if voice_provider_config is None:
         raise litellm.BadRequestError(
             message="Voice management is not supported for provider={}".format(resolved_custom_llm_provider),
+            model=model,
+            llm_provider=resolved_custom_llm_provider,
+        )
+
+    # The routing layer allows an explicitly named group through when any one of
+    # its candidates supports the action; the deployment actually picked here
+    # decides whether this call can serve it. Reject before the transformation
+    # or any vendor HTTP is attempted, naming the resolved provider the same way
+    # the proxy guard does.
+    voice_action: Final[str] = cast(str, voice_data.get("action", "register"))  # cast-ok: voice_data values are Any at this seam; the action key holds the literal action string
+    if voice_action not in voice_provider_config.SUPPORTED_VOICE_ACTIONS:
+        raise litellm.BadRequestError(
+            message=(
+                "Model '{}' (provider '{}') does not support the '{}' voice action. "
+                "Supported actions: {}.".format(
+                    model,
+                    resolved_custom_llm_provider,
+                    voice_action,
+                    ", ".join(sorted(voice_provider_config.SUPPORTED_VOICE_ACTIONS)),
+                )
+            ),
             model=model,
             llm_provider=resolved_custom_llm_provider,
         )
