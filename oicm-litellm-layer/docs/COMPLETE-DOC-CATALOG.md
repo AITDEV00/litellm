@@ -149,6 +149,8 @@ Click a path to open the page. Paths are relative to `oicm-litellm-layer/docs/`.
 | engineering/dashboard | [MODEL-PERFORMANCE-DISCOVERY.md](engineering/dashboard/MODEL-PERFORMANCE-DISCOVERY.md) | `engineering/dashboard/MODEL-PERFORMANCE-DISCOVERY.md` |
 | engineering/dashboard | [OBSERVABILITY-IMPLEMENTATION-PLAN.md](engineering/dashboard/OBSERVABILITY-IMPLEMENTATION-PLAN.md) | `engineering/dashboard/OBSERVABILITY-IMPLEMENTATION-PLAN.md` |
 | engineering/dashboard | [UI-LINT-AND-CHANGE-PROCESS.md](engineering/dashboard/UI-LINT-AND-CHANGE-PROCESS.md) | `engineering/dashboard/UI-LINT-AND-CHANGE-PROCESS.md` |
+| engineering/compaction | [README.md](engineering/compaction/README.md) | `engineering/compaction/README.md` |
+| engineering/compaction | [context-compaction-guide.md](engineering/compaction/context-compaction-guide.md) | `engineering/compaction/context-compaction-guide.md` |
 | engineering/persona-drift | [SPIKE.md](engineering/persona-drift/SPIKE.md) | `engineering/persona-drift/SPIKE.md` |
 | engineering/session-identity | [IMPLEMENTATION-PLAN.md](engineering/session-identity/IMPLEMENTATION-PLAN.md) | `engineering/session-identity/IMPLEMENTATION-PLAN.md` |
 | engineering/techniques | [code_smell_detection_technique.md](engineering/techniques/code_smell_detection_technique.md) | `engineering/techniques/code_smell_detection_technique.md` |

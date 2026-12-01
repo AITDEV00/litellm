@@ -288,6 +288,8 @@ plugins:
         performance/spend-logs-ram-and-model-performance-LOGIC-MAP.md: operations/performance/spend-logs-ram-and-model-performance-LOGIC-MAP.md
         performance/spend-logs-ui-enrichment-window-fix-LOGIC-MAP.md: operations/performance/spend-logs-ui-enrichment-window-fix-LOGIC-MAP.md
         performance/spend-view-repair-plan.md: operations/performance/spend-view-repair-plan.md
+        compaction/README.md: engineering/compaction/README.md
+        compaction/context-compaction-guide.md: engineering/compaction/context-compaction-guide.md
         persona-drift/SPIKE.md: engineering/persona-drift/SPIKE.md
         reports/ADEOGPT-MODEL-PERFORMANCE.md: operations/reports/ADEOGPT-MODEL-PERFORMANCE.md
         reports/jya0-v1.108.21-release.md: operations/reports/jya0-v1.108.21-release.md
@@ -441,6 +443,9 @@ nav:
       - jya0-v1.108.21 Prod Release (2026-12-01): operations/reports/jya0-v1.108.21-release.md
   - Persona Drift:
       - Spike Note: engineering/persona-drift/SPIKE.md
+  - Context Compaction:
+      - Overview: engineering/compaction/README.md
+      - Guide: engineering/compaction/context-compaction-guide.md
   - Client Distribution:
       - Design Plan: distribution/client-distribution/PLAN.md
       - Implementation Plan: distribution/client-distribution/implementation.md

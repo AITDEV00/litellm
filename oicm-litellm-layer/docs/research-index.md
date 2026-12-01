@@ -67,6 +67,8 @@ The OICM status folder mixes a documented implementation path with a live compon
 
 [Integration-layer implementation plan](engineering/architecture/IMPLEMENTATION_PLAN.md), [edge-mirror design exploration](engineering/architecture/EDGE-MIRROR-DESIGN.md), [agent-platform fit assessment](engineering/architecture/AGENT-PLATFORM-FIT-ASSESSMENT.md), and [session identity plan](engineering/session-identity/IMPLEMENTATION-PLAN.md) are early or subject-specific plans. Their headings and status at the document location govern; do not assume an implementation plan has been completed because it has a detailed checklist
 
+[Coding-agent context compaction](engineering/compaction/context-compaction-guide.md) is forward-looking research for a feature that is not implemented in the gateway. It surveys how nine agent harnesses compact history, the per-provider request contracts that constrain what survives, the documented failure modes of recursive summarization, and a paired-replay evaluation protocol. Treat its model facts as dated 2026-12-01 evidence and its mission-card control plane as a design proposal, not a supported configuration
+
 ## Providers and routes
 
 Provider behavior is current-user-facing reference in [Custom-provider reference](providers/custom-providers/README.md) and the [usage guides](docs-map.md#usage-guides) in the docs map. Treat detailed logic maps, audits, and capability plans as research evidence; link them with their owning guide rather than treating them as endpoint contracts

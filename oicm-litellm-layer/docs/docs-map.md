@@ -29,7 +29,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | `docs/distribution/` | Client and source-agent artifact delivery, storage, publisher API, release safety, and plans |
 | `docs/guides/` | User-facing model/voice guides and MCP client operation; implementation research stays with the provider or MCP component |
 | `docs/operations/` | Deployment, credentials, TLS assets, runbooks, incidents, rate limiting, performance, reports, and evidence artifacts |
-| `docs/engineering/` | Architecture, dashboard workflows, session identity, persona drift, and reusable analysis techniques |
+| `docs/engineering/` | Architecture, dashboard workflows, session identity, persona drift, context compaction research, and reusable analysis techniques |
 
 ## This site (mkdocs)
 
@@ -229,6 +229,13 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Doc | Location |
 |-----|----------|
 | Persona / language-confusion drift spike note | `docs/engineering/persona-drift/SPIKE.md` |
+
+## Context compaction
+
+| Doc | Location |
+|-----|----------|
+| Context compaction guide (harness architecture, provider contracts, failure modes, evaluation protocol) | `docs/engineering/compaction/context-compaction-guide.md` |
+| Context compaction research family index | `docs/engineering/compaction/README.md` |
 
 ## Client distribution (same-origin LiteLLM CLI install)
 
