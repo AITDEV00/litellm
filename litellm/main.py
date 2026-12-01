@@ -3254,6 +3254,43 @@ def _complete_maritalk(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     )
 
 
+def _complete_openai_like(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    """OpenAI-compatible chat completions through the shared openai_like handler.
+
+    Unlike ``custom_openai``, this route keeps any caller-supplied
+    ``Authorization`` header instead of overwriting it with a configured key, and
+    accepts a call with no key at all when that header is present. That is the
+    contract a gateway-served route needs when the caller's own credential is the
+    only credential: the header is restored upstream by a deployment hook and the
+    deployment carries no static provider key.
+    """
+    api_base: Final = ctx.api_base or litellm.api_base or get_secret_str("OPENAI_LIKE_API_BASE")
+    api_key: Final = ctx.api_key
+    if api_key is None:
+        api_key = litellm.api_key or litellm.openai_like_key or get_secret_str("OPENAI_LIKE_API_KEY")
+
+    return openai_like_chat_completion.completion(
+        model=ctx.model,
+        messages=ctx.messages,
+        api_base=api_base,  # pyright: ignore[reportArgumentType]  # handler raises the documented 400 when it is still unset
+        model_response=ctx.model_response,
+        print_verbose=print_verbose,
+        optional_params=ctx.optional_params,
+        litellm_params=ctx.litellm_params,
+        logger_fn=ctx.logger_fn,
+        encoding=_get_encoding(),
+        api_key=api_key,
+        logging_obj=ctx.logging,
+        headers=ctx.headers,
+        timeout=ctx.timeout,
+        acompletion=ctx.acompletion,
+        client=ctx.client if isinstance(ctx.client, (HTTPHandler, AsyncHTTPHandler)) else None,
+        custom_llm_provider=ctx.custom_llm_provider,
+        custom_prompt_dict=ctx.custom_prompt_dict,
+        custom_endpoint=ctx.optional_params.get("custom_endpoint"),  # pyright: ignore[reportArgumentType]  # optional user override, validated by the handler
+    )
+
+
 def _complete_amazon_nova(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -6392,6 +6429,8 @@ def completion(
             response = _complete_cohere_chat(_dispatch_ctx)
         elif custom_llm_provider == "maritalk":
             response = _complete_maritalk(_dispatch_ctx)
+        elif custom_llm_provider == "openai_like":
+            response = _complete_openai_like(_dispatch_ctx)
         elif custom_llm_provider == "amazon_nova":
             response = _complete_amazon_nova(_dispatch_ctx)
         elif custom_llm_provider == "huggingface":

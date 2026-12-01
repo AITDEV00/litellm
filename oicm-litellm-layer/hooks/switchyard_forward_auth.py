@@ -1,0 +1,190 @@
+"""Restore the caller's own gateway credential onto Switchyard-bound requests.
+
+The `adeo/auto` model is a normal LiteLLM deployment pointing at an in-cluster
+Switchyard. Switchyard's `auto` route answers by calling back into this same
+gateway for a concrete child model, and its `llm_client` sets
+`forward_auth = true`, so it replays whatever credential arrived on the request
+it was given. That is what keeps the child call billed to the originating caller
+instead of a router service identity.
+
+LiteLLM does not put the caller's raw bearer on the outbound request. It
+authenticates the caller and then substitutes nothing: the outbound headers come
+from the deployment's `extra_headers`, and the deployment deliberately has no
+`api_key` and no static `Authorization`, so it cannot substitute a service key.
+This hook is the one place that supplies the credential, and it copies the header
+the caller actually sent.
+
+Scope is narrow on purpose. It acts only when the selected deployment's model
+group is `adeo/auto`; every other model group passes through untouched, so no
+other provider ever receives a forwarded header it did not ask for.
+
+The hook never writes a token into metadata, the request body, tags, cache keys,
+or model selection. It only rewrites the outbound header map, which LiteLLM
+already treats as secret and redacts in logs.
+"""
+
+from typing import Final
+
+from litellm.integrations.custom_logger import CustomLogger
+
+_ROUTE_MODEL_GROUP: Final = "adeo/auto"
+
+_AUTHORIZATION: Final = "authorization"
+_CONTENT_TYPE: Final = "content-type"
+_JSON_CONTENT_TYPE: Final = "application/json"
+_STREAM_SESSION: Final = "x-litellm-session-id"
+_LITELLM_TRACE: Final = "x-litellm-trace-id"
+_SWITCHYARD_SESSION: Final = "x-switchyard-session-id"
+_SWITCHYARD_TURN: Final = "x-switchyard-turn-id"
+_SWITCHYARD_REQUEST: Final = "x-switchyard-request-id"
+
+_CORRELATION: Final = frozenset(
+    {
+        "traceparent",
+        "tracestate",
+        "baggage",
+        "x-request-id",
+        _STREAM_SESSION,
+        _LITELLM_TRACE,
+        _SWITCHYARD_SESSION,
+        _SWITCHYARD_TURN,
+        _SWITCHYARD_REQUEST,
+    }
+)
+
+_HOP_BY_HOP: Final = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+_GATEWAY_OWNED: Final = frozenset(
+    {
+        "host",
+        "content-length",
+        "cookie",
+        "x-litellm-api-key",
+        "x-litellm-api-key-header",
+        "proxy-authorization",
+    }
+)
+
+_BEARER_PREFIX: Final = "bearer "
+
+
+class SwitchyardForwardAuth(CustomLogger):
+    """Copies the caller bearer onto `adeo/auto` requests and nothing else."""
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: object
+    ) -> dict[str, object] | None:
+        if _model_group(kwargs) != _ROUTE_MODEL_GROUP:
+            return None
+
+        inbound = _inbound_headers(kwargs)
+        credential = _bearer(inbound)
+        if credential is None:
+            raise ValueError(
+                "adeo/auto requires an authenticated caller: no bearer credential "
+                "was available to forward to the router"
+            )
+
+        forwarded = {
+            name: value for name, value in inbound.items() if name in _CORRELATION
+        }
+        session = forwarded.get(_STREAM_SESSION)
+        if session and _SWITCHYARD_SESSION not in forwarded:
+            forwarded[_SWITCHYARD_SESSION] = session
+        trace = forwarded.get(_LITELLM_TRACE)
+        if trace and _SWITCHYARD_REQUEST not in forwarded:
+            forwarded[_SWITCHYARD_REQUEST] = trace
+
+        keep = {
+            name: value
+            for name, value in _without_credentials(_outbound_extra_headers(kwargs)).items()
+            if name not in _HOP_BY_HOP and name not in _GATEWAY_OWNED
+        }
+        # The outbound header map is replaced wholesale, so the body's content
+        # type has to be restated or the upstream rejects the request as not JSON.
+        outbound = {
+            _CONTENT_TYPE: _JSON_CONTENT_TYPE,
+            **keep,
+            **forwarded,
+            _AUTHORIZATION: credential,
+        }
+
+        return {
+            key: value for key, value in kwargs.items() if key != "secret_fields"
+        } | {"extra_headers": outbound}
+
+
+def _model_group(kwargs: dict[str, object]) -> str | None:
+    for metadata_key in ("metadata", "litellm_metadata"):
+        metadata = kwargs.get(metadata_key)
+        if not isinstance(metadata, dict):
+            continue
+        model_group = metadata.get("model_group")
+        if isinstance(model_group, str) and model_group:
+            return model_group
+    return None
+
+
+def _inbound_headers(kwargs: dict[str, object]) -> dict[str, str]:
+    """Lower-cased caller headers, so lookups and comparisons are case-insensitive."""
+    secret_fields = kwargs.get("secret_fields")
+    if not isinstance(secret_fields, dict):
+        return {}
+    raw = secret_fields.get("raw_headers")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(name).lower(): value
+        for name, value in raw.items()
+        if isinstance(value, str) and value
+    }
+
+
+def _outbound_extra_headers(kwargs: dict[str, object]) -> dict[str, str]:
+    extra_headers = kwargs.get("extra_headers")
+    if not isinstance(extra_headers, dict):
+        return {}
+    return {str(name): str(value) for name, value in extra_headers.items() if isinstance(value, str)}
+
+
+def _without_credentials(headers: dict[str, str]) -> dict[str, str]:
+    """Drop any static Authorization the deployment may carry.
+
+    `extra_headers` is deployment config, so a stale `Authorization` or gateway
+    key there would compete with the caller's own credential. Neither may
+    survive into the merged map.
+    """
+    return {
+        name.lower(): value
+        for name, value in headers.items()
+        if name.lower()
+        not in {_AUTHORIZATION, "x-litellm-api-key", "x-litellm-api-key-header"}
+    }
+
+
+def _bearer(inbound: dict[str, str]) -> str | None:
+    """Normalise the caller's header into exactly one `Bearer <token>` value.
+
+    A header that is present but carries no token (`Bearer` alone, or whitespace)
+    is malformed, not authenticated, and returns None so the caller fails closed.
+    """
+    credential = inbound.get(_AUTHORIZATION, "").strip()
+    if not credential:
+        return None
+    scheme, _, token = credential.partition(" ")
+    if scheme.lower() != _BEARER_PREFIX.strip():
+        return f"Bearer {credential}"
+    return f"Bearer {token.strip()}" if token.strip() else None
+
+
+switchyard_forward_auth = SwitchyardForwardAuth()

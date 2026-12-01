@@ -1,0 +1,22 @@
+schema_version = 1
+
+[llm_clients.litellm_dev]
+format = "openai_chat"
+base_url = "http://litellm-proxy-dev.adeo-litellm.svc.cluster.local:4000/v1"
+forward_auth = true
+timeout_ms = 600000
+max_retries = 2
+
+[targets.efficient]
+id = "zai-org/GLM-5.3-Flash"
+llm_client = "litellm_dev"
+
+[targets.capable]
+id = "zai-org/GLM-5.3"
+llm_client = "litellm_dev"
+
+[routes.adeo_auto]
+id = "adeo/auto"
+type = "auto"
+capable_target = "capable"
+efficient_target = "efficient"

@@ -1,0 +1,145 @@
+---
+# Dev-only Deployment: switchyard-dev
+#
+# PURPOSE
+#   NVIDIA NeMo Switchyard serving the `adeo/auto` route over real dev child
+#   models. It is the routing layer behind the ordinary `adeo/auto` model that
+#   the dev gateway registers; it is not itself a client-facing entrypoint.
+#
+# WHERE TRAFFIC COMES FROM AND GOES TO
+#   Callers never reach this Service. The dev gateway calls it as the upstream
+#   of the `adeo/auto` model registration, and Switchyard calls back to the
+#   same gateway (`litellm-proxy-dev:4000`) for the concrete child models. Both
+#   legs are in-cluster. There is no Ingress and no public Service.
+#
+# AUTH
+#   Switchyard holds no credential. Its llm_client sets `forward_auth = true`,
+#   so it relays whatever Authorization header the gateway put on the request,
+#   which is the caller's restored gateway key. The gateway's zero-cost
+#   `adeo/auto` deployment hook is what restores that header; see
+#   `litellm_hooks.switchyard_forward_auth` in the shared hooks ConfigMap.
+#
+# IMAGE
+#   Built from the pinned upstream Dockerfile at vendor/switchyard (v0.4.0,
+#   5386e20657a9a5e43bf6e4ba1895c1db5b68ea23). Tag carries that source SHA so
+#   the running binary is traceable without a manifest lookup.
+#
+# ROLLBACK
+#   kubectl --kubeconfig=$KUBECONFIG -n adeo-litellm delete -f deploy/dev/switchyard/
+#   and remove the `adeo/auto` model registration; see the dev Switchyard page
+#   in docs/engineering/ for the full sequence.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: switchyard-dev
+  namespace: adeo-litellm
+  labels:
+    app: switchyard-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: switchyard-dev
+  template:
+    metadata:
+      labels:
+        app: switchyard-dev
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: switchyard
+          # Tag names the source commit; the digest pins the exact bytes the
+          # registry serves for it, so a rebuilt tag cannot silently change what
+          # runs here.
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/switchyard:v0.4.0-5386e20@sha256:69533f8c76da2c1eda4fd39fdcd589034900685a9d19263d62b172c6b6b17c45
+          imagePullPolicy: IfNotPresent
+          # The upstream image ENTRYPOINT is `switchyard-server --host 0.0.0.0`,
+          # and a later --host overrides it. Repeat both here so the intended
+          # listen address and port are explicit in the manifest rather than
+          # inherited from the image.
+          #
+          # --routing-log-file is what enables `GET /v1/routing/session-stats`,
+          # the per-session aggregate used to prove session continuity. It also
+          # writes one JSONL record per call, so a routing decision can be
+          # joined to the gateway's child spend row. /tmp is the writable
+          # emptyDir the read-only root filesystem needs anyway.
+          args:
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8800"
+            - "--config"
+            - "/etc/switchyard/switchyard.toml"
+            - "--routing-log-file"
+            - "/tmp/routing.jsonl"
+          ports:
+            - name: http
+              containerPort: 8800
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/switchyard
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: switchyard-config-dev
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: switchyard-dev
+  namespace: adeo-litellm
+  labels:
+    app: switchyard-dev
+spec:
+  type: ClusterIP
+  selector:
+    app: switchyard-dev
+  ports:
+    - name: http
+      port: 8800
+      targetPort: http
+      protocol: TCP

@@ -387,6 +387,7 @@ nav:
       - Implementation Plan: engineering/architecture/IMPLEMENTATION_PLAN.md
       - Secondary Gateway (Edge Mirror) Design: engineering/architecture/EDGE-MIRROR-DESIGN.md
       - Agent Platform Fit Assessment: engineering/architecture/AGENT-PLATFORM-FIT-ASSESSMENT.md
+      - Switchyard dev deployment (adeo/auto): engineering/architecture/switchyard-dev-deployment.md
       - Session Identity Resolver — Implementation Plan: engineering/session-identity/IMPLEMENTATION-PLAN.md
       - MCP Source Broker (index): mcp/source-broker/README.md
       - "MCP Source Broker - Running System": mcp/source-broker/running-system/README.md

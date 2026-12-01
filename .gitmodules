@@ -7,3 +7,6 @@
 [submodule "oicm-litellm-layer/downloaded_sources/openrouter-python-sdk"]
 	path = oicm-litellm-layer/downloaded_sources/openrouter-python-sdk
 	url = https://github.com/OpenRouterTeam/python-sdk.git
+[submodule "vendor/switchyard"]
+	path = vendor/switchyard
+	url = https://github.com/NVIDIA-NeMo/Switchyard.git

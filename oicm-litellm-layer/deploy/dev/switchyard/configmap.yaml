@@ -1,0 +1,45 @@
+---
+# Dev-only ConfigMap: Switchyard routing config for `adeo/auto`.
+#
+# This is the whole of Switchyard's behaviour. It declares one `openai_chat`
+# client pointed back at the dev gateway, two concrete child models that exist
+# in dev, and one `auto` route whose public id is `adeo/auto`.
+#
+# The source of truth for this file is deploy/dev/switchyard/switchyard.toml;
+# keep the two identical. Switchyard validates it on load, and both the
+# ConfigMap and a local `--dry-run` are exercised before rollout.
+#
+# Auth: `forward_auth = true` and no `api_key_env`, so every child call carries
+# the caller's own gateway credential. Switchyard never holds a key of its own,
+# and there is nothing here to leak.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: switchyard-config-dev
+  namespace: adeo-litellm
+  labels:
+    app: switchyard-dev
+data:
+  switchyard.toml: |
+    schema_version = 1
+
+    [llm_clients.litellm_dev]
+    format = "openai_chat"
+    base_url = "http://litellm-proxy-dev.adeo-litellm.svc.cluster.local:4000/v1"
+    forward_auth = true
+    timeout_ms = 600000
+    max_retries = 2
+
+    [targets.efficient]
+    id = "zai-org/GLM-5.3-Flash"
+    llm_client = "litellm_dev"
+
+    [targets.capable]
+    id = "zai-org/GLM-5.3"
+    llm_client = "litellm_dev"
+
+    [routes.adeo_auto]
+    id = "adeo/auto"
+    type = "auto"
+    capable_target = "capable"
+    efficient_target = "efficient"
