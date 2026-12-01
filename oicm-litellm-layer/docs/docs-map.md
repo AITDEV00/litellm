@@ -208,6 +208,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Dev PgBouncer A/B measurement result | `docs/operations/performance/dev-pgbouncer-ab-result.md` |
 | Option 1 prod rollout result (lifecycle image, recycle pending) | `docs/operations/performance/prod-rollout-option1-lifecycle-result.md` |
 | Option 2 prod rollout result (PgBouncer enablement on the frozen lifecycle image) | `docs/operations/performance/prod-rollout-option2-pgbouncer-result.md` |
+| jya0-v1.108.21 prod release record (voice SDK-seam guard release, two-stage dev-then-prod) | `docs/operations/reports/jya0-v1.108.21-release.md` |
 | Dev DeepSeek unique-prefix one-token PgBouncer load result | `docs/operations/performance/dev-deepseek-one-token-pooler-load-result.md` |
 
 ## Custom routes

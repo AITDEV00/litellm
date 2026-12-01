@@ -290,6 +290,7 @@ plugins:
         performance/spend-view-repair-plan.md: operations/performance/spend-view-repair-plan.md
         persona-drift/SPIKE.md: engineering/persona-drift/SPIKE.md
         reports/ADEOGPT-MODEL-PERFORMANCE.md: operations/reports/ADEOGPT-MODEL-PERFORMANCE.md
+        reports/jya0-v1.108.21-release.md: operations/reports/jya0-v1.108.21-release.md
         runbooks/DATASOURCE-LOCAL-VALIDATION.md: operations/runbooks/DATASOURCE-LOCAL-VALIDATION.md
         runbooks/MKDOCS-SETUP.md: operations/runbooks/MKDOCS-SETUP.md
         runbooks/postgres-backup-and-recovery.md: operations/runbooks/postgres-backup-and-recovery.md
@@ -437,6 +438,7 @@ nav:
       - Before/After Correct Configuration: operations/performance/before-after-correct-configuration.md
   - Reports:
       - ADEOGPT Model Performance (7d): operations/reports/ADEOGPT-MODEL-PERFORMANCE.md
+      - jya0-v1.108.21 Prod Release (2026-12-01): operations/reports/jya0-v1.108.21-release.md
   - Persona Drift:
       - Spike Note: engineering/persona-drift/SPIKE.md
   - Client Distribution:
