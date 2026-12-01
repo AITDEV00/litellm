@@ -114,7 +114,7 @@ oicm-litellm-layer/
 │   ├── guides/             ← models-and-voice/, mcp/ consumer invocation guides
 │   ├── operations/         ← deployment, credentials, ssl/, runbooks/, incidents/,
 │   │                         performance/, rate-limiting/, reports/, supporting evidence
-│   └── engineering/        ← architecture/, dashboard/, session-identity/,
+│   └── engineering/        ← architecture/, compaction/, dashboard/, session-identity/,
 │                             persona-drift/, techniques/; Model Performance diagnostics
 │                             stay under operations/performance/
 │
