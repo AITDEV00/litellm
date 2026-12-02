@@ -31,13 +31,14 @@
 #   the Secret value is the bare token.
 #
 # IMAGE
-#   Built from the pinned upstream Dockerfile at vendor/switchyard (v0.4.0,
-#   5386e20657a9a5e43bf6e4ba1895c1db5b68ea23). Tag carries that source SHA so
-#   the running binary is traceable without a manifest lookup.
+#   Built from the pinned Dockerfile at vendor/switchyard (v0.4.0 plus the
+#   fork's stage_review work; the pinned commit is on AITDEV00/Switchyard,
+#   never on the NVIDIA upstream). Tag carries that source SHA so the
+#   running binary is traceable without a manifest lookup.
 #
 # ROLLBACK
 #   kubectl --kubeconfig=$KUBECONFIG -n adeo-litellm delete -f deploy/dev/switchyard/
-#   and remove the `adeo/auto` model registration; see the dev Switchyard page
+#   and remove the model registrations; see the dev Switchyard page
 #   in docs/engineering/ for the full sequence.
 ---
 apiVersion: apps/v1
@@ -71,7 +72,7 @@ spec:
           # Tag names the source commit; the digest pins the exact bytes the
           # registry serves for it, so a rebuilt tag cannot silently change what
           # runs here.
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/switchyard:v0.4.0-f4d3362@sha256:5135b6f37c15bd5cc044bf289aee24ff7c5980dc75a365342016e33571024ad4
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/switchyard:v0.4.0-9fb9b15@sha256:c727ecab6bef012689caac78720a9efc84dac6610ce55056b1ef154de40d42f2
           imagePullPolicy: IfNotPresent
           # The upstream image ENTRYPOINT is `switchyard-server --host 0.0.0.0`,
           # and a later --host overrides it. Repeat both here so the intended

@@ -621,7 +621,7 @@ switchyard-dev-rollback:
 		switchyard=$(SWITCHYARD_DEV_IMAGE):$(SWITCHYARD_DEV_ROLLBACK_TAG)
 	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_DEV_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
 
-## Remove the dev router objects. The registered `adeo/auto` model is separate so
+## Remove the dev router objects. The registered model rows are separate so
 ## the two can be reversed independently; see switchyard-dev-model-unregister.
 switchyard-dev-uninstall:
 	-$(KUBECTL) delete -f $(SWITCHYARD_DEV_MANIFESTS) --ignore-not-found
@@ -631,7 +631,8 @@ switchyard-dev-status:
 	$(KUBECTL) -n $(NAMESPACE) get deployment,service,configmap,networkpolicy \
 		-l app=$(SWITCHYARD_DEV_DEPLOYMENT) -o wide
 
-## Register `adeo/auto` on the dev gateway. Idempotent: the gateway matches on
+## Register both Switchyard route groups (`adeo/auto`, `adeo/auto-kimi-review`)
+## on the dev gateway. Idempotent: the gateway matches on
 ## model_name, so a second call updates the existing deployment instead of
 ## adding a duplicate route.
 switchyard-dev-model-register:
@@ -640,7 +641,7 @@ switchyard-dev-model-register:
 	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --base http://localhost:14002 \
 		$(if $(SWITCHYARD_DEV_MODEL_REPLACE),--replace,)
 
-## Remove the `adeo/auto` model registration, leaving the router running.
+## Remove both Switchyard model registrations, leaving the router running.
 switchyard-dev-model-unregister:
 	$(KUBECTL) -n $(NAMESPACE) port-forward svc/litellm-proxy-dev 14002:4000 >/dev/null 2>&1 & \
 	PF=$$!; trap 'kill $$PF 2>/dev/null' EXIT; sleep 3; \

@@ -1,8 +1,9 @@
 # Phase 2 design — conditional Kimi deep review on the Stage cascade
 
-Decision date: 2026-12-01. Status: implemented on the `adeo-stage-review`
+Decision date: 2026-12-01. Status: implemented and **live on dev since 2026-12-02** on the `adeo-stage-review`
 branch of [AITDEV00/Switchyard](https://github.com/AITDEV00/Switchyard)
-(commit `f4d336258`, pushed; the parent pins that gitlink), as a native
+(commit `9fb9b15787`, which adds the consult-recovery fix described in the
+deployment page; the parent pins that gitlink), as a native
 `stage_review` route type. This page
 records the source-verified design for the follow-up to the
 [Phase 1 deployment](switchyard-dev-deployment.md), including what v0.4.0

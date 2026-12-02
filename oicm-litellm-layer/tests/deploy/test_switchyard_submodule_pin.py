@@ -66,19 +66,16 @@ def test_the_stage_review_route_type_forces_the_fork_requirement() -> None:
 
 
 def test_fork_url_serves_the_branch_that_carries_the_pin() -> None:
-    """The fork must advertise the pinned commit on the reviewed branch.
+    """The fork must carry the pinned commit on the reviewed branch.
+
+    The pin does not have to be the branch tip (a fix may land on top of it),
+    but it must be reachable from `adeo-stage-review`, or a fresh checkout
+    cannot fetch the commit the committed config requires.
 
     This is the one network-dependent check in the layer suite. It is skipped
     rather than failed when the fork is unreachable, because an offline CI box
     cannot prove a fetch either way, and a skip is honest about that.
     """
-    pinned = subprocess.run(
-        ["git", "ls-tree", "HEAD", _SUBMODULE],
-        capture_output=True,
-        text=True,
-        check=True,
-        cwd=_REPO_ROOT,
-    ).stdout.split()[2]
     remote = subprocess.run(
         ["git", "ls-remote", _FORK_URL, "refs/heads/adeo-stage-review"],
         capture_output=True,
@@ -88,10 +85,17 @@ def test_fork_url_serves_the_branch_that_carries_the_pin() -> None:
     if remote.returncode != 0:
         pytest.skip(f"fork unreachable: {remote.stderr.strip()}")
 
-    branch_sha = remote.stdout.split()[0]
-
-    assert branch_sha.startswith(pinned), (
-        f"pinned {_SUBMODULE} commit {pinned} is not the tip of "
-        f"AITDEV00/Switchyard adeo-stage-review ({branch_sha}); a fresh checkout "
-        "could not fetch the commit the config requires"
+    tip_sha = remote.stdout.split()[0]
+    # The local submodule checkout is at the pinned commit, so the pin is
+    # fetchable exactly when the advertised branch tip descends from it.
+    ancestry = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", "HEAD", tip_sha],
+        capture_output=True,
+        text=True,
+        cwd=_REPO_ROOT / "vendor" / "switchyard",
+    )
+    assert ancestry.returncode == 0, (
+        f"pinned {_SUBMODULE} commit is not reachable from the fork's "
+        f"adeo-stage-review tip {tip_sha}; a fresh checkout could not fetch "
+        "the commit the committed config requires"
     )
