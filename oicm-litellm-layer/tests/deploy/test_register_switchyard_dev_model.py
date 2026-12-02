@@ -208,3 +208,38 @@ def test_delete_is_idempotent_when_the_group_is_absent() -> None:
 def test_each_group_is_managed(name: str) -> None:
     """Guard the list itself: dropping a group from MODELS must fail here."""
     assert name in {model.model_name for model in reg.MODELS}
+
+
+def test_main_registers_both_groups_in_one_run() -> None:
+    """The CLI entry point is what `make deploy` calls; it must cover both rows."""
+    gateway = FakeGateway()
+
+    code = reg.main(["--base", "http://gateway.test", "--key", "master"], transport=gateway.transport)
+
+    assert code == 0
+    assert gateway.names() == [_AUTO, _CANARY]
+
+
+def test_main_flags_a_stale_group_without_replace_and_still_attempts_the_other() -> None:
+    """One bad row must not hide the other; the run reports the worst outcome."""
+    gateway = FakeGateway([_stale_row("http://old", "stale-1")])
+
+    code = reg.main(["--base", "http://gateway.test", "--key", "master"], transport=gateway.transport)
+
+    assert code == 1
+    # The healthy row is still created rather than skipped because of the stale one.
+    assert _AUTO in gateway.names()
+
+
+def test_main_delete_removes_both_groups() -> None:
+    """Uninstall must clear both registrations, not only the first one."""
+    gateway = FakeGateway()
+    _create_both(gateway.admin())
+
+    code = reg.main(
+        ["--base", "http://gateway.test", "--key", "master", "--delete"],
+        transport=gateway.transport,
+    )
+
+    assert code == 0
+    assert gateway.names() == []

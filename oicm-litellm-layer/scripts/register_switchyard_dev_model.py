@@ -207,7 +207,11 @@ def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool) ->
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    transport: Callable[..., dict] = _http_json,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True, help="dev gateway base URL")
     parser.add_argument(
@@ -227,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    admin = GatewayAdmin(base=args.base, key=args.key or _master_key(), send=_http_json)
+    admin = GatewayAdmin(base=args.base, key=args.key or _master_key(), send=transport)
 
     if args.delete:
         for model in MODELS:
