@@ -281,12 +281,12 @@ data:
   switchyard_forward_auth.py: |
     """Restore the caller's own gateway credential onto Switchyard-bound requests.
 
-    `adeo/auto` and `adeo/auto-kimi-review` are normal LiteLLM deployments pointing
-    at an in-cluster Switchyard. Switchyard's routes answer by calling back into this
-    same gateway for a concrete child model, and its `llm_client` sets
-    `forward_auth = true`, so it replays whatever credential arrived on the request
-    it was given. That is what keeps the child call billed to the originating caller
-    instead of a router service identity.
+    `adeo/auto` is a normal LiteLLM deployment pointing at an in-cluster Switchyard.
+    Switchyard's routes answer by calling back into this same gateway for a
+    concrete child model, and its `llm_client` sets `forward_auth = true`, so it
+    replays whatever credential arrived on the request it was given. That is what
+    keeps the child call billed to the originating caller instead of a router
+    service identity.
 
     LiteLLM does not put the caller's raw bearer on the outbound request. It
     authenticates the caller and then substitutes nothing: the outbound headers come
@@ -314,7 +314,6 @@ data:
     _ROUTE_MODEL_GROUPS: Final = frozenset(
         {
             "adeo/auto",
-            "adeo/auto-kimi-review",
         }
     )
 

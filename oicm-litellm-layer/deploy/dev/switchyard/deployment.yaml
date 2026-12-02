@@ -72,7 +72,7 @@ spec:
           # Tag names the source commit; the digest pins the exact bytes the
           # registry serves for it, so a rebuilt tag cannot silently change what
           # runs here.
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/switchyard:v0.4.0-9fb9b15@sha256:c727ecab6bef012689caac78720a9efc84dac6610ce55056b1ef154de40d42f2
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/switchyard:v0.4.0-f57e973@sha256:1d41215f76450bda023195c83976f47e57358f724a39171ec697f9ce8422cf33
           imagePullPolicy: IfNotPresent
           # The upstream image ENTRYPOINT is `switchyard-server --host 0.0.0.0`,
           # and a later --host overrides it. Repeat both here so the intended

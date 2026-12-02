@@ -1,12 +1,12 @@
 """The pinned Switchyard commit must be fetchable, so the submodule URL is a rule.
 
-`vendor/switchyard` is pinned to a commit that only exists on the AITDEV00 fork's
-`adeo-stage-review` branch: NVIDIA upstream has no `stage_review` algorithm at
-all. The dev deployment configures `adeo/auto-kimi-review` as `type =
-"stage_review"`, so a checkout that resolves the submodule from upstream can
-build a router that refuses to load its own config. That failure is delayed and
-confusing (a failed `--dry-run` or a CrashLoop after deploy), which is exactly why
-it is checked here instead.
+`vendor/switchyard` is pinned to a commit that only exists on the AITDEV00
+fork's `jya0-switchyard-v1.108.21` branch: NVIDIA upstream has no
+`stage_cascade` algorithm at all. The dev deployment configures `adeo/auto` as
+`type = "stage_cascade"`, so a checkout that resolves the submodule from
+upstream can build a router that refuses to load its own config. That failure is
+delayed and confusing (a failed `--dry-run` or a CrashLoop after deploy), which
+is exactly why it is checked here instead.
 
 The check is derived, not a hardcoded digest: it reads what the committed config
 requires and fails if the submodule URL cannot supply it. Changing the route type
@@ -30,6 +30,7 @@ _SWITCHYARD_TOML: Final = _LAYER_ROOT / "deploy" / "dev" / "switchyard" / "switc
 _SUBMODULE: Final = "vendor/switchyard"
 _FORK_URL: Final = "https://github.com/AITDEV00/Switchyard.git"
 _UPSTREAM_URL: Final = "https://github.com/NVIDIA-NeMo/Switchyard.git"
+_FORK_BRANCH: Final = "jya0-switchyard-v1.108.21"
 
 _ROUTE_TYPE: Final = re.compile(r"^\s*type\s*=\s*\"(\w+)\"\s*$", re.MULTILINE)
 
@@ -55,13 +56,14 @@ def test_submodule_points_at_the_fork_not_upstream() -> None:
     assert _submodule_url() != _UPSTREAM_URL
 
 
-def test_the_stage_review_route_type_forces_the_fork_requirement() -> None:
+def test_the_stage_cascade_route_type_forces_the_fork_requirement() -> None:
     """Guard the premise: if this route type ever leaves, the URL rule may relax."""
     route_types = _configured_route_types()
 
-    assert "stage_review" in route_types, (
-        "deploy/dev/switchyard/switchyard.toml no longer configures a stage_review "
-        "route; the fork-only submodule URL rule and its rationale need revisiting"
+    assert "stage_cascade" in route_types, (
+        "deploy/dev/switchyard/switchyard.toml no longer configures a "
+        "stage_cascade route; the fork-only submodule URL rule and its "
+        "rationale need revisiting"
     )
 
 
@@ -69,15 +71,15 @@ def test_fork_url_serves_the_branch_that_carries_the_pin() -> None:
     """The fork must carry the pinned commit on the reviewed branch.
 
     The pin does not have to be the branch tip (a fix may land on top of it),
-    but it must be reachable from `adeo-stage-review`, or a fresh checkout
-    cannot fetch the commit the committed config requires.
+    but it must be reachable from `jya0-switchyard-v1.108.21`, or a fresh
+    checkout cannot fetch the commit the committed config requires.
 
     This is the one network-dependent check in the layer suite. It is skipped
     rather than failed when the fork is unreachable, because an offline CI box
     cannot prove a fetch either way, and a skip is honest about that.
     """
     remote = subprocess.run(
-        ["git", "ls-remote", _FORK_URL, "refs/heads/adeo-stage-review"],
+        ["git", "ls-remote", _FORK_URL, f"refs/heads/{_FORK_BRANCH}"],
         capture_output=True,
         text=True,
         timeout=30,
@@ -96,6 +98,6 @@ def test_fork_url_serves_the_branch_that_carries_the_pin() -> None:
     )
     assert ancestry.returncode == 0, (
         f"pinned {_SUBMODULE} commit is not reachable from the fork's "
-        f"adeo-stage-review tip {tip_sha}; a fresh checkout could not fetch "
+        f"{_FORK_BRANCH} tip {tip_sha}; a fresh checkout could not fetch "
         "the commit the committed config requires"
     )

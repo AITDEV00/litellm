@@ -1,10 +1,21 @@
 # Phase 2 design — conditional Kimi deep review on the Stage cascade
 
-Decision date: 2026-12-01. Status: implemented and **live on dev since 2026-12-02** on the `adeo-stage-review`
-branch of [AITDEV00/Switchyard](https://github.com/AITDEV00/Switchyard)
-(commit `9fb9b15787`, which adds the consult-recovery fix described in the
-deployment page; the parent pins that gitlink), as a native
-`stage_review` route type. This page
+Decision date: 2026-12-01. Status: **superseded 2026-12-02; retained as a
+historical experiment record.** The post-answer review shape this page designs
+was rejected by the user after it ran on dev: Kimi now serves as a direct
+per-turn answer destination (the reasoner tier of the `stage_cascade` route on
+`adeo/auto`), not as a reviewer of a finished DeepSeek answer. The
+`adeo/auto-kimi-review` route, its gateway row, and its hook allowlist entry
+no longer exist. What stays current from this page is its source-verified
+constraint survey (advisor/direct/composite cannot express a gate over Stage)
+and the consult-recovery bug fix it forced on the fork, whose host-contract
+tests still run in the fork suite. The implemented-but-retired `stage_review`
+composition is preserved on the fork's `adeo-stage-review` branch (commit
+`9fb9b15787`), which remains the legacy pin anchor; current work lives on
+`jya0-switchyard-v1.108.21`. Read the
+[deployment page](switchyard-dev-deployment.md) for what runs today.
+
+This page
 records the source-verified design for the follow-up to the
 [Phase 1 deployment](switchyard-dev-deployment.md), including what v0.4.0
 cannot do, so the next implementation does not rediscover the constraints by

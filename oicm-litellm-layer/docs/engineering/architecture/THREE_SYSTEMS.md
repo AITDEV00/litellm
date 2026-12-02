@@ -152,6 +152,12 @@ flowchart TD
 
 Promotion to Fusion is a **new internal request**, not conversion of an answer already being generated. Don't implement it as streaming halfway through one response. Mark an original single-turn batch job as `batch` explicitly; multi-turn *history* does not imply a long-running background batch.
 
+### Switchyard's live dev surface (supplement, 2026-12-02)
+
+The Switchyard side of this diagram is live on dev as one public name: `adeo/auto`, a three-tier stage cascade. Each turn resolves into exactly one concrete leaf: `deepseek-ai/DeepSeek-V4.1-Flash` (default), `zai-org/GLM-5.3` (coding/complex escalation), or `moonshotai/Kimi-K3.1-Pro` (genuinely reasoning-heavy turns). The selected leaf owns the final answer; no second model reviews it afterward. The former `adeo/auto-kimi-review` canary, where Kimi judged a finished DeepSeek answer, was rejected and retired.
+
+That per-turn Kimi role is distinct from `adeo/deepthink`: `adeo/deepthink` remains vLLM SR Fusion, multi-model panel synthesis with its own judges, invoked explicitly and unchanged by this rollout. Kimi inside `adeo/auto` is a single direct answer destination selected per turn, not a panel and not a judge of another model's output. The full live record is in [switchyard-dev-deployment.md](switchyard-dev-deployment.md).
+
 | Entry / tier | Objective | Engine selected by coordinator |
 | ------------ | --------- | ------------------------------ |
 | `adeo/auto`, simple | Pick one eligible model cheaply | vLLM SR routing mode |

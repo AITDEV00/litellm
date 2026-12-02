@@ -2,8 +2,6 @@ import pytest
 from litellm_hooks.switchyard_forward_auth import SwitchyardForwardAuth
 
 _ROUTE_GROUP = "adeo/auto"
-_CANARY_GROUP = "adeo/auto-kimi-review"
-_ALLOWED_GROUPS = pytest.mark.parametrize("model_group", [_ROUTE_GROUP, _CANARY_GROUP])
 
 
 def _kwargs(
@@ -44,18 +42,14 @@ async def test_two_callers_keep_their_own_credential(hook: SwitchyardForwardAuth
 
 
 @pytest.mark.asyncio
-@_ALLOWED_GROUPS
-async def test_each_allowed_route_group_receives_the_caller_bearer(
-    hook: SwitchyardForwardAuth, model_group: str
-):
-    """Both Switchyard route groups forward the caller credential, and only them.
+async def test_the_route_group_receives_the_caller_bearer(hook: SwitchyardForwardAuth):
+    """The Switchyard route group forwards the caller credential.
 
-    The canary is a separate route id beside `adeo/auto`, so it has to reach the
-    same child-call identity path. Membership is exact: each group forwards on
-    its own merit rather than inheriting a prefix of another group's name.
+    Membership is exact: the group forwards on its own literal name rather
+    than inheriting a prefix of another group's name.
     """
     out = await hook.async_pre_call_deployment_hook(
-        _kwargs(model_group=model_group, headers={"authorization": "Bearer caller-key"}),
+        _kwargs(model_group=_ROUTE_GROUP, headers={"authorization": "Bearer caller-key"}),
         "acompletion",
     )
 
@@ -66,6 +60,7 @@ async def test_each_allowed_route_group_receives_the_caller_bearer(
 @pytest.mark.parametrize(
     "model_group",
     [
+        "adeo/auto-kimi-review",
         "adeo/auto-kimi-review-v2",
         "adeo/auto-kimi",
         "adeo/autofix",
@@ -73,6 +68,7 @@ async def test_each_allowed_route_group_receives_the_caller_bearer(
         "ado/auto",
         "deepseek-ai/DeepSeek-V4.1-Flash",
         "moonshotai/Kimi-K3.1-Pro",
+        "zai-org/GLM-5.3",
     ],
 )
 async def test_groups_that_merely_resemble_a_route_are_untouched(
@@ -80,9 +76,9 @@ async def test_groups_that_merely_resemble_a_route_are_untouched(
 ):
     """A near-miss must never receive a forwarded credential.
 
-    Prefix or substring matching would leak the caller bearer to a future model
-    nobody vetted for this behaviour. Only the two literal route ids may be
-    rewritten.
+    Prefix or substring matching would leak the caller bearer to a future
+    model nobody vetted for this behaviour. The retired canary name now
+    behaves like any other non-member: the public surface is one name.
     """
     kwargs = _kwargs(model_group=model_group, headers={"authorization": "Bearer caller-key"})
 
@@ -145,40 +141,36 @@ async def test_missing_or_malformed_caller_credential_fails_closed(
 
 
 @pytest.mark.asyncio
-@_ALLOWED_GROUPS
-async def test_canary_route_fails_closed_on_missing_or_malformed_credential(
-    hook: SwitchyardForwardAuth, model_group: str
+async def test_the_route_fails_closed_on_missing_or_malformed_credential(
+    hook: SwitchyardForwardAuth,
 ):
-    """The canary must not fall back to a service key when the caller is unproven."""
+    """The route must not fall back to a service key when the caller is unproven."""
     for headers in ({}, {"authorization": "Basic dXNlcjpwYXNz"}, {"authorization": "Bearer "}):
         with pytest.raises(ValueError, match="authenticated caller"):
-            await hook.async_pre_call_deployment_hook(
-                _kwargs(model_group=model_group, headers=headers), "acompletion"
-            )
+            await hook.async_pre_call_deployment_hook(_kwargs(headers=headers), "acompletion")
 
 
 @pytest.mark.asyncio
-@_ALLOWED_GROUPS
-async def test_canary_route_gets_the_same_session_and_correlation_mapping(
-    hook: SwitchyardForwardAuth, model_group: str
+async def test_the_route_gets_the_session_and_correlation_mapping(
+    hook: SwitchyardForwardAuth,
 ):
-    """Review needs session identity, so the canary must map headers identically."""
+    """Per-turn selection needs session identity, so headers must map identically."""
     out = await hook.async_pre_call_deployment_hook(
         _kwargs(
-            model_group=model_group,
+            model_group=_ROUTE_GROUP,
             headers={
                 "authorization": "Bearer caller-token",
-                "x-litellm-session-id": "session-canary",
-                "x-litellm-trace-id": "trace-canary",
+                "x-litellm-session-id": "session-cascade",
+                "x-litellm-trace-id": "trace-cascade",
             },
         ),
         "acompletion",
     )
 
     headers = out["extra_headers"]
-    assert headers["x-switchyard-session-id"] == "session-canary"
-    assert headers["x-switchyard-request-id"] == "trace-canary"
-    assert headers["x-litellm-session-id"] == "session-canary"
+    assert headers["x-switchyard-session-id"] == "session-cascade"
+    assert headers["x-switchyard-request-id"] == "trace-cascade"
+    assert headers["x-litellm-session-id"] == "session-cascade"
 
 
 @pytest.mark.asyncio

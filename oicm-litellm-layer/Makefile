@@ -631,8 +631,8 @@ switchyard-dev-status:
 	$(KUBECTL) -n $(NAMESPACE) get deployment,service,configmap,networkpolicy \
 		-l app=$(SWITCHYARD_DEV_DEPLOYMENT) -o wide
 
-## Register both Switchyard route groups (`adeo/auto`, `adeo/auto-kimi-review`)
-## on the dev gateway. Idempotent: the gateway matches on
+## Register the Switchyard route group (`adeo/auto`) on the dev gateway.
+## Idempotent: the gateway matches on
 ## model_name, so a second call updates the existing deployment instead of
 ## adding a duplicate route.
 switchyard-dev-model-register:
@@ -641,7 +641,7 @@ switchyard-dev-model-register:
 	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --base http://localhost:14002 \
 		$(if $(SWITCHYARD_DEV_MODEL_REPLACE),--replace,)
 
-## Remove both Switchyard model registrations, leaving the router running.
+## Remove the Switchyard model registration, leaving the router running.
 switchyard-dev-model-unregister:
 	$(KUBECTL) -n $(NAMESPACE) port-forward svc/litellm-proxy-dev 14002:4000 >/dev/null 2>&1 & \
 	PF=$$!; trap 'kill $$PF 2>/dev/null' EXIT; sleep 3; \

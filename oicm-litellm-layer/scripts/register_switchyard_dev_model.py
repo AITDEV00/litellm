@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
 # ruff: noqa: T201  -- CLI: reports the registrations it created or removed
-"""Register or remove the dev Switchyard model groups on the gateway.
+"""Register or remove the dev Switchyard model group on the gateway.
 
-Two model rows make the router reachable: `adeo/auto` (the Phase 1 stage route)
-and `adeo/auto-kimi-review` (the Phase 2 review canary). They live in the
-database rather than in a manifest, which makes them the easiest part of the
-deployment to forget during a rebuild or a rollback, so both are scripted
-against the admin API instead of being clicked in the UI.
+One model row makes the router reachable: `adeo/auto`, the three-tier stage
+cascade. It lives in the database rather than in a manifest, which makes it
+the easiest part of the deployment to forget during a rebuild or a rollback,
+so it is scripted against the admin API instead of being clicked in the UI.
 
-Three deliberate properties, applied identically to both rows:
+Three deliberate properties:
 
-* each parent is priced at exactly zero, because the child inference calls it
+* the parent is priced at exactly zero, because the child inference calls it
   causes are the real charge. Switchyard returns a provider cost header, and
   LiteLLM only ignores it when an explicit custom price is configured, which is
   what the zero rates below are for.
-* each deployment is `openai_like`, because that handler keeps an existing
+* the deployment is `openai_like`, because that handler keeps an existing
   canonical `Authorization` instead of overwriting it. `openai` would replace the
   caller's credential with its own, which would re-key every child call away from
   the caller.
-* each row points at the same in-cluster Switchyard Service. Switchyard selects
-  the route by the model id in the request path, so the Service is shared while
-  the gateway-facing model names stay separate.
+* the row points at the in-cluster Switchyard Service. Switchyard selects the
+  route by the model id in the request path.
 
 Usage:
     python3 scripts/register_switchyard_dev_model.py --base http://localhost:14001
@@ -61,15 +59,8 @@ MODELS: Final = (
     SwitchyardModel(
         model_name="adeo/auto",
         description=(
-            "Dev-only Switchyard stage router. Zero-priced orchestration facade: "
+            "Dev-only Switchyard stage cascade. Zero-priced orchestration facade: "
             "the concrete child completion is what costs money."
-        ),
-    ),
-    SwitchyardModel(
-        model_name="adeo/auto-kimi-review",
-        description=(
-            "Dev-only Switchyard stage_review canary. Zero-priced orchestration "
-            "facade: child completions and the bounded Kimi review are what cost money."
         ),
     ),
 )
@@ -158,20 +149,29 @@ class GatewayAdmin:
 
 
 def _find_existing(admin: GatewayAdmin, model: SwitchyardModel) -> list[dict]:
-    return [entry for entry in admin.list_models() if entry.get("model_name") == model.model_name]
+    matches = [entry for entry in admin.list_models() if entry.get("model_name") == model.model_name]
+    for entry in matches:
+        if not (entry.get("model_info") or {}).get("id"):
+            # A matching row without an id can neither be deleted through the
+            # admin API nor verified afterward, whatever its other fields say,
+            # so it is an error rather than a silently skipped or accepted row:
+            # the operator must fix the row directly.
+            raise ValueError(
+                f"{model.model_name} has a matching registration without a model_info.id; "
+                "delete it through the admin API before re-registering"
+            )
+    return matches
 
 
 def _delete_all(admin: GatewayAdmin, model: SwitchyardModel) -> int:
     removed = 0
     for entry in _find_existing(admin, model):
         model_id = (entry.get("model_info") or {}).get("id")
-        if not model_id:
-            continue
         try:
             admin.delete(model_id)
         except urllib.error.HTTPError as error:
             print(f"failed to delete {model_id}: {error}", file=sys.stderr)
-            continue
+            raise
         removed += 1
     return removed
 
@@ -199,7 +199,15 @@ def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool) ->
         )
         return 1
     if existing:
-        removed = _delete_all(admin, model)
+        try:
+            removed = _delete_all(admin, model)
+        except urllib.error.HTTPError as error:
+            print(
+                f"{model.model_name} could not be cleared for replacement ({error}); "
+                "the stale registration is still in place",
+                file=sys.stderr,
+            )
+            return 1
         print(f"removed {removed} stale {model.model_name} registration(s)")
 
     model_id = admin.create(model)
