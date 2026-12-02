@@ -2,6 +2,8 @@ import pytest
 from litellm_hooks.switchyard_forward_auth import SwitchyardForwardAuth
 
 _ROUTE_GROUP = "adeo/auto"
+_CANARY_GROUP = "adeo/auto-kimi-review"
+_ALLOWED_GROUPS = pytest.mark.parametrize("model_group", [_ROUTE_GROUP, _CANARY_GROUP])
 
 
 def _kwargs(
@@ -11,7 +13,7 @@ def _kwargs(
     extra_headers: dict[str, str] | None = None,
 ) -> dict[str, object]:
     return {
-        "model": "adeo/auto",
+        "model": model_group,
         "messages": [{"role": "user", "content": "hi"}],
         "metadata": {"model_group": model_group},
         "secret_fields": {"raw_headers": headers if headers is not None else {}},
@@ -39,6 +41,52 @@ async def test_two_callers_keep_their_own_credential(hook: SwitchyardForwardAuth
 
     assert _authorization(first["extra_headers"]) == ["Bearer key-alice"]
     assert _authorization(second["extra_headers"]) == ["Bearer key-bob"]
+
+
+@pytest.mark.asyncio
+@_ALLOWED_GROUPS
+async def test_each_allowed_route_group_receives_the_caller_bearer(
+    hook: SwitchyardForwardAuth, model_group: str
+):
+    """Both Switchyard route groups forward the caller credential, and only them.
+
+    The canary is a separate route id beside `adeo/auto`, so it has to reach the
+    same child-call identity path. Membership is exact: each group forwards on
+    its own merit rather than inheriting a prefix of another group's name.
+    """
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(model_group=model_group, headers={"authorization": "Bearer caller-key"}),
+        "acompletion",
+    )
+
+    assert _authorization(out["extra_headers"]) == ["Bearer caller-key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_group",
+    [
+        "adeo/auto-kimi-review-v2",
+        "adeo/auto-kimi",
+        "adeo/autofix",
+        "adeo/auto/",
+        "ado/auto",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "moonshotai/Kimi-K3.1-Pro",
+    ],
+)
+async def test_groups_that_merely_resemble_a_route_are_untouched(
+    hook: SwitchyardForwardAuth, model_group: str
+):
+    """A near-miss must never receive a forwarded credential.
+
+    Prefix or substring matching would leak the caller bearer to a future model
+    nobody vetted for this behaviour. Only the two literal route ids may be
+    rewritten.
+    """
+    kwargs = _kwargs(model_group=model_group, headers={"authorization": "Bearer caller-key"})
+
+    assert await hook.async_pre_call_deployment_hook(kwargs, "acompletion") is None
 
 
 @pytest.mark.asyncio
@@ -94,6 +142,43 @@ async def test_missing_or_malformed_caller_credential_fails_closed(
     """
     with pytest.raises(ValueError, match="authenticated caller"):
         await hook.async_pre_call_deployment_hook(_kwargs(headers=headers), "acompletion")
+
+
+@pytest.mark.asyncio
+@_ALLOWED_GROUPS
+async def test_canary_route_fails_closed_on_missing_or_malformed_credential(
+    hook: SwitchyardForwardAuth, model_group: str
+):
+    """The canary must not fall back to a service key when the caller is unproven."""
+    for headers in ({}, {"authorization": "Basic dXNlcjpwYXNz"}, {"authorization": "Bearer "}):
+        with pytest.raises(ValueError, match="authenticated caller"):
+            await hook.async_pre_call_deployment_hook(
+                _kwargs(model_group=model_group, headers=headers), "acompletion"
+            )
+
+
+@pytest.mark.asyncio
+@_ALLOWED_GROUPS
+async def test_canary_route_gets_the_same_session_and_correlation_mapping(
+    hook: SwitchyardForwardAuth, model_group: str
+):
+    """Review needs session identity, so the canary must map headers identically."""
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(
+            model_group=model_group,
+            headers={
+                "authorization": "Bearer caller-token",
+                "x-litellm-session-id": "session-canary",
+                "x-litellm-trace-id": "trace-canary",
+            },
+        ),
+        "acompletion",
+    )
+
+    headers = out["extra_headers"]
+    assert headers["x-switchyard-session-id"] == "session-canary"
+    assert headers["x-switchyard-request-id"] == "trace-canary"
+    assert headers["x-litellm-session-id"] == "session-canary"
 
 
 @pytest.mark.asyncio

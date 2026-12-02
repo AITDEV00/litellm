@@ -1,8 +1,8 @@
 """Restore the caller's own gateway credential onto Switchyard-bound requests.
 
-The `adeo/auto` model is a normal LiteLLM deployment pointing at an in-cluster
-Switchyard. Switchyard's `auto` route answers by calling back into this same
-gateway for a concrete child model, and its `llm_client` sets
+`adeo/auto` and `adeo/auto-kimi-review` are normal LiteLLM deployments pointing
+at an in-cluster Switchyard. Switchyard's routes answer by calling back into this
+same gateway for a concrete child model, and its `llm_client` sets
 `forward_auth = true`, so it replays whatever credential arrived on the request
 it was given. That is what keeps the child call billed to the originating caller
 instead of a router service identity.
@@ -14,9 +14,12 @@ from the deployment's `extra_headers`, and the deployment deliberately has no
 This hook is the one place that supplies the credential, and it copies the header
 the caller actually sent.
 
-Scope is narrow on purpose. It acts only when the selected deployment's model
-group is `adeo/auto`; every other model group passes through untouched, so no
-other provider ever receives a forwarded header it did not ask for.
+Scope is an exact allowlist, not a prefix. A prefix match on `adeo/auto` would
+silently also cover future groups such as `adeo/auto-expensive`, forwarding a
+caller credential to a model nobody vetted for that behaviour. Literal set
+membership means a new route has to be added here deliberately and reviewed.
+Every other model group passes through untouched, so no other provider ever
+receives a forwarded header it did not ask for.
 
 The hook never writes a token into metadata, the request body, tags, cache keys,
 or model selection. It only rewrites the outbound header map, which LiteLLM
@@ -27,7 +30,12 @@ from typing import Final
 
 from litellm.integrations.custom_logger import CustomLogger
 
-_ROUTE_MODEL_GROUP: Final = "adeo/auto"
+_ROUTE_MODEL_GROUPS: Final = frozenset(
+    {
+        "adeo/auto",
+        "adeo/auto-kimi-review",
+    }
+)
 
 _AUTHORIZATION: Final = "authorization"
 _CONTENT_TYPE: Final = "content-type"
@@ -79,20 +87,21 @@ _BEARER_PREFIX: Final = "bearer "
 
 
 class SwitchyardForwardAuth(CustomLogger):
-    """Copies the caller bearer onto `adeo/auto` requests and nothing else."""
+    """Copies the caller bearer onto the Switchyard route groups and nothing else."""
 
     async def async_pre_call_deployment_hook(
         self, kwargs: dict[str, object], call_type: object
     ) -> dict[str, object] | None:
-        if _model_group(kwargs) != _ROUTE_MODEL_GROUP:
+        model_group = _model_group(kwargs)
+        if model_group not in _ROUTE_MODEL_GROUPS:
             return None
 
         inbound = _inbound_headers(kwargs)
         credential = _bearer(inbound)
         if credential is None:
             raise ValueError(
-                "adeo/auto requires an authenticated caller: no bearer credential "
-                "was available to forward to the router"
+                f"{model_group} requires an authenticated caller: no bearer "
+                "credential was available to forward to the router"
             )
 
         forwarded = {

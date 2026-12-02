@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-# ruff: noqa: T201  -- CLI: reports the registration it created or removed
-"""Register or remove the dev `adeo/auto` model that fronts Switchyard.
+# ruff: noqa: T201  -- CLI: reports the registrations it created or removed
+"""Register or remove the dev Switchyard model groups on the gateway.
 
-The gateway model row is the only thing that makes the router reachable, and it
-lives in the database rather than in a manifest. That makes it the easiest part
-of the deployment to forget during a rebuild or a rollback, so it is scripted
+Two model rows make the router reachable: `adeo/auto` (the Phase 1 stage route)
+and `adeo/auto-kimi-review` (the Phase 2 review canary). They live in the
+database rather than in a manifest, which makes them the easiest part of the
+deployment to forget during a rebuild or a rollback, so both are scripted
 against the admin API instead of being clicked in the UI.
 
-Two deliberate properties:
+Three deliberate properties, applied identically to both rows:
 
-* the parent is priced at exactly zero, because the child inference calls it
+* each parent is priced at exactly zero, because the child inference calls it
   causes are the real charge. Switchyard returns a provider cost header, and
   LiteLLM only ignores it when an explicit custom price is configured, which is
   what the zero rates below are for.
-* the deployment is `openai_like`, because that handler keeps an existing
+* each deployment is `openai_like`, because that handler keeps an existing
   canonical `Authorization` instead of overwriting it. `openai` would replace the
   caller's credential with its own, which would re-key every child call away from
   the caller.
+* each row points at the same in-cluster Switchyard Service. Switchyard selects
+  the route by the model id in the request path, so the Service is shared while
+  the gateway-facing model names stay separate.
 
 Usage:
     python3 scripts/register_switchyard_dev_model.py --base http://localhost:14001
@@ -26,22 +30,77 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import subprocess
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Final
 
-MODEL_NAME: Final = "adeo/auto"
-UPSTREAM_MODEL: Final = "openai_like/adeo/auto"
 SWITCHYARD_SERVICE: Final = "switchyard-dev"
 SWITCHYARD_NAMESPACE: Final = "adeo-litellm"
 SWITCHYARD_PORT: Final = 8800
 
 _MASTER_KEY_SECRET: Final = "litellm-master-key-dev"
 _MASTER_KEY_DATA_KEY: Final = "master-key"
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchyardModel:
+    """One gateway model row that fronts Switchyard."""
+
+    model_name: str
+    description: str
+
+
+MODELS: Final = (
+    SwitchyardModel(
+        model_name="adeo/auto",
+        description=(
+            "Dev-only Switchyard stage router. Zero-priced orchestration facade: "
+            "the concrete child completion is what costs money."
+        ),
+    ),
+    SwitchyardModel(
+        model_name="adeo/auto-kimi-review",
+        description=(
+            "Dev-only Switchyard stage_review canary. Zero-priced orchestration "
+            "facade: child completions and the bounded Kimi review are what cost money."
+        ),
+    ),
+)
+
+
+def _api_base() -> str:
+    return (
+        f"http://{SWITCHYARD_SERVICE}.{SWITCHYARD_NAMESPACE}.svc.cluster.local"
+        f":{SWITCHYARD_PORT}/v1"
+    )
+
+
+def model_payload(model: SwitchyardModel) -> dict:
+    """The exact `/model/new` body for one route group.
+
+    Zero custom prices are load-bearing, not cosmetic: they are what makes
+    LiteLLM ignore the provider cost header Switchyard attaches, so the parent
+    row cannot invent a charge that double-bills the child call.
+    """
+    return {
+        "model_name": model.model_name,
+        "litellm_params": {
+            "model": f"openai_like/{model.model_name}",
+            "api_base": _api_base(),
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "stream_timeout": 600,
+            "timeout": 600,
+        },
+        "model_info": {"description": model.description},
+    }
 
 
 def _master_key() -> str:
@@ -61,66 +120,55 @@ def _master_key() -> str:
         text=True,
         check=True,
     )
-    import base64
-
     return base64.b64decode(result.stdout.strip()).decode()
 
 
-def _request(base: str, path: str, key: str, *, method: str, body: dict | None) -> dict:
+def _http_json(base: str, key: str, path: str, *, method: str, body: dict | None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(
         f"{base}{path}",
         data=data,
         method=method,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-        },
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read().decode())
 
 
-def _model_payload() -> dict:
-    return {
-        "model_name": MODEL_NAME,
-        "litellm_params": {
-            "model": UPSTREAM_MODEL,
-            "api_base": (
-                f"http://{SWITCHYARD_SERVICE}.{SWITCHYARD_NAMESPACE}.svc.cluster.local"
-                f":{SWITCHYARD_PORT}/v1"
-            ),
-            "input_cost_per_token": 0.0,
-            "output_cost_per_token": 0.0,
-            "stream_timeout": 600,
-            "timeout": 600,
-        },
-        "model_info": {
-            "description": (
-                "Dev-only Switchyard router. Zero-priced orchestration facade: the "
-                "concrete child completion is what costs money."
-            ),
-        },
-    }
+@dataclass(frozen=True, slots=True)
+class GatewayAdmin:
+    """Admin-API client, injectable so tests never reach a real gateway."""
+
+    base: str
+    key: str
+    send: Callable[..., dict]
+
+    def list_models(self) -> list[dict]:
+        info = self.send(self.base, self.key, "/model/info", method="GET", body=None)
+        return list(info.get("data") or [])
+
+    def create(self, model: SwitchyardModel) -> str | None:
+        created = self.send(
+            self.base, self.key, "/model/new", method="POST", body=model_payload(model)
+        )
+        return (created.get("model_info") or {}).get("id") or created.get("model_id")
+
+    def delete(self, model_id: str) -> None:
+        self.send(self.base, self.key, "/model/delete", method="POST", body={"id": model_id})
 
 
-def _find_existing(base: str, key: str) -> list[dict]:
-    info = _request(base, "/model/info", key, method="GET", body=None)
-    return [
-        entry
-        for entry in info.get("data", [])
-        if entry.get("model_name") == MODEL_NAME
-    ]
+def _find_existing(admin: GatewayAdmin, model: SwitchyardModel) -> list[dict]:
+    return [entry for entry in admin.list_models() if entry.get("model_name") == model.model_name]
 
 
-def _delete_all(base: str, key: str) -> int:
+def _delete_all(admin: GatewayAdmin, model: SwitchyardModel) -> int:
     removed = 0
-    for entry in _find_existing(base, key):
+    for entry in _find_existing(admin, model):
         model_id = (entry.get("model_info") or {}).get("id")
         if not model_id:
             continue
         try:
-            _request(base, "/model/delete", key, method="POST", body={"id": model_id})
+            admin.delete(model_id)
         except urllib.error.HTTPError as error:
             print(f"failed to delete {model_id}: {error}", file=sys.stderr)
             continue
@@ -128,16 +176,35 @@ def _delete_all(base: str, key: str) -> int:
     return removed
 
 
-def _create(base: str, key: str) -> str | None:
-    created = _request(base, "/model/new", key, method="POST", body=_model_payload())
-    return (created.get("model_info") or {}).get("id") or created.get("model_id")
-
-
-def _matches_wanted(entry: dict) -> bool:
+def _matches_wanted(entry: dict, model: SwitchyardModel) -> bool:
     """Whether an existing row already declares the params this script would write."""
     params = entry.get("litellm_params") or {}
-    wanted = _model_payload()["litellm_params"]
+    wanted = model_payload(model)["litellm_params"]
     return all(params.get(name) == value for name, value in wanted.items())
+
+
+def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool) -> int:
+    """Create, keep, or replace one row; returns the process exit code for it."""
+    existing = _find_existing(admin, model)
+    if len(existing) == 1 and _matches_wanted(existing[0], model):
+        model_id = (existing[0].get("model_info") or {}).get("id")
+        print(f"{model.model_name} already registered as wanted (model_id={model_id})")
+        return 0
+    if existing and not replace:
+        model_ids = [(entry.get("model_info") or {}).get("id") for entry in existing]
+        print(
+            f"{model.model_name} is registered {len(existing)} time(s) with different params "
+            f"(model_id={model_ids}); re-run with --replace to rewrite it",
+            file=sys.stderr,
+        )
+        return 1
+    if existing:
+        removed = _delete_all(admin, model)
+        print(f"removed {removed} stale {model.model_name} registration(s)")
+
+    model_id = admin.create(model)
+    print(f"created {model.model_name} (model_id={model_id})")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -146,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--delete",
         action="store_true",
-        help="remove the registration instead of creating it",
+        help="remove the registrations instead of creating them",
     )
     parser.add_argument(
         "--replace",
@@ -160,33 +227,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    key = args.key or _master_key()
+    admin = GatewayAdmin(base=args.base, key=args.key or _master_key(), send=_http_json)
 
     if args.delete:
-        removed = _delete_all(args.base, key)
-        print(f"removed {removed} {MODEL_NAME} registration(s)")
+        for model in MODELS:
+            removed = _delete_all(admin, model)
+            print(f"removed {removed} {model.model_name} registration(s)")
         return 0
 
-    existing = _find_existing(args.base, key)
-    if len(existing) == 1 and _matches_wanted(existing[0]):
-        model_id = (existing[0].get("model_info") or {}).get("id")
-        print(f"{MODEL_NAME} already registered as wanted (model_id={model_id})")
-        return 0
-    if existing and not args.replace:
-        model_ids = [(e.get("model_info") or {}).get("id") for e in existing]
-        print(
-            f"{MODEL_NAME} is registered {len(existing)} time(s) with different params "
-            f"(model_id={model_ids}); re-run with --replace to rewrite it",
-            file=sys.stderr,
-        )
-        return 1
-    if existing:
-        removed = _delete_all(args.base, key)
-        print(f"removed {removed} stale {MODEL_NAME} registration(s)")
-
-    model_id = _create(args.base, key)
-    print(f"created {MODEL_NAME} (model_id={model_id})")
-    return 0
+    # Every row is attempted: a failure on one route must not silently leave the
+    # other half-registered and reported as success, so the worst code wins.
+    return max((sync_model(admin, model, replace=args.replace) for model in MODELS), default=0)
 
 
 if __name__ == "__main__":
