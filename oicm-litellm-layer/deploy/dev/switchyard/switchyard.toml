@@ -20,14 +20,17 @@ decision_client = "clef_dev"
 [targets.efficient]
 id = "deepseek-ai/DeepSeek-V4.1-Flash"
 llm_client = "litellm_dev"
+supports_images = true
 
 [targets.capable]
 id = "zai-org/GLM-5.3"
 llm_client = "litellm_dev"
+supports_images = false
 
 [targets.reasoner]
 id = "moonshotai/Kimi-K3.1-Pro"
 llm_client = "litellm_dev"
+supports_images = true
 
 [routes.adeo_auto]
 id = "adeo/auto"

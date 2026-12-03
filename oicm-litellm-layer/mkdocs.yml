@@ -306,6 +306,7 @@ plugins:
         techniques/smell-audit-prisma-shutdown-pgbouncer.md: engineering/techniques/smell-audit-prisma-shutdown-pgbouncer.md
         techniques/upstream_merge_technique.md: engineering/techniques/upstream_merge_technique.md
         techniques/vertical_slice_technique.md: engineering/techniques/vertical_slice_technique.md
+        usage-guides/ADEO_AUTO_GUIDE.md: guides/models-and-voice/ADEO_AUTO_GUIDE.md
         usage-guides/CLEF_FLASH_SYSTEMONE_GUIDE.md: guides/models-and-voice/CLEF_FLASH_SYSTEMONE_GUIDE.md
         usage-guides/FISHAUDIO_DRAMA3_TTS_GUIDE.md: guides/models-and-voice/FISHAUDIO_DRAMA3_TTS_GUIDE.md
         usage-guides/GATEWAY_GUIDE.md: guides/models-and-voice/GATEWAY_GUIDE.md
@@ -612,6 +613,7 @@ nav:
       - pyannote Speaker Embeddings Plan: providers/custom-providers/PYANNOTE_SPEAKER_EMBEDDINGS_PLAN.md
       - Nemotron Native Audio Implementation Plan: providers/custom-providers/NEMOTRON_NATIVE_AUDIO_IMPLEMENTATION_PLAN.md
   - Usage Guides:
+      - adeo/auto Cascade Guide: guides/models-and-voice/ADEO_AUTO_GUIDE.md
       - Gateway Guide: guides/models-and-voice/GATEWAY_GUIDE.md
       - Reasoning Control Guide: guides/models-and-voice/REASONING_CONTROL_GUIDE.md
       - Hamsa STT Guide: guides/models-and-voice/HAMSA_STT_GUIDE.md

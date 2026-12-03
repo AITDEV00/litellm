@@ -17,17 +17,68 @@
 `adeo/auto` is a routed name, not a deployment. The router behind it is a
 `stage_cascade` with three concrete leaf models:
 
-| Tier | Leaf model | Serves turns that are |
-|---|---|---|
-| efficient (default) | `deepseek-ai/DeepSeek-V4.1-Flash` | ordinary coding, explanation, small edits, routine tests |
-| capable | `zai-org/GLM-5.3` | difficult coding, detailed debugging, error diagnosis, recovery after repeated failures |
-| reasoner | `moonshotai/Kimi-K3.1-Pro` | genuinely reasoning-heavy turns: multi-step mathematics, deep logical analysis, tight interacting constraints |
+| Tier | Leaf model | Serves turns that are | Images |
+|---|---|---|---|
+| efficient (default) | `deepseek-ai/DeepSeek-V4.1-Flash` | ordinary coding, explanation, small edits, routine tests | yes |
+| capable | `zai-org/GLM-5.3` | difficult coding, detailed debugging, error diagnosis, recovery after repeated failures | no |
+| reasoner | `moonshotai/Kimi-K3.1-Pro` | genuinely reasoning-heavy turns: multi-step mathematics, deep logical analysis, tight interacting constraints | yes |
 
 A tier judge scores each turn and picks one tier; exactly one leaf answers.
 Escalation from tool-result signals (repeated failures, critical errors) lands
 on GLM directly and never reaches the reasoner tier. When the judge is
 unavailable the turn falls open to the efficient default, which is the safe
 direction.
+
+## Image requests route only to vision-capable leaves
+
+The leaves are mixed: DeepSeek and Kimi accept images, GLM does not. Any turn
+whose messages carry image content (in the current turn, in conversation
+history, or inside a tool result) is routed only to the vision-eligible
+leaves. GLM never sees it, even when the judge, a signal escalation, or a
+hold would otherwise have selected the capable tier. When the turn escalates
+off the efficient tier while carrying images, it goes to Kimi, not GLM.
+
+```bash
+# One-pixel fixture is enough: the router inspects content shape, not pixels
+B64=$(printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')
+
+curl -s https://litellm.ecouncil.ae/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "adeo/auto",
+    "messages": [{"role": "user", "content": [
+      {"type": "text", "text": "Describe this image in one sentence."},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,'"$B64"'"}}
+    ]}]
+  }'
+```
+
+A turn that sends images when no leaf can serve them fails before any model
+call, with an error naming the modality, rather than landing on a leaf that
+would misread it.
+
+## Reasoning effort is forwarded unchanged
+
+`adeo/auto` accepts `reasoning_effort` and passes it through to whichever
+leaf serves the turn. The advertised set is the intersection every leaf
+accepts: `low`, `medium`, `high`. Send an effort outside that set and the
+gateway rejects it before routing.
+
+```bash
+curl -s https://litellm.ecouncil.ae/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "adeo/auto",
+    "messages": [{"role": "user", "content": "Prove that the sum of two odd numbers is even."}],
+    "reasoning_effort": "high"
+  }'
+```
+
+The effort value reaches the selected leaf exactly as sent. An operator can
+still pin one effort for a target in the router's TOML; without that pin the
+caller's value wins.
 
 ## Calling it
 
@@ -60,7 +111,8 @@ The `adeo/auto` row is priced at exactly zero; the concrete leaf completion is
 the only charge, at that leaf's normal price, under your own key. In
 `/spend/logs` each successful turn appears as two rows: the zero-priced
 `openai_like/adeo/auto` parent and the concrete leaf (for example
-`hosted_vllm/zai-org/GLM-5.3`). Join them by session id.
+`hosted_vllm/zai-org/GLM-5.3`). Join them by session id. Image turns bill the
+same way, on whichever vision leaf served them.
 
 ## What you will never see in a response
 

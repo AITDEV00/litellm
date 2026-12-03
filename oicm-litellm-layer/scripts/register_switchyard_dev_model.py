@@ -48,6 +48,61 @@ _MASTER_KEY_SECRET: Final = "litellm-master-key-dev"
 _PROD_MASTER_KEY_SECRET: Final = "litellm-master-key"
 _MASTER_KEY_DATA_KEY: Final = "master-key"
 
+#: The three leaves the cascade routes between, in tier order. The aggregate
+#: metadata is derived from these rows through the same admin API transport
+#: the registration uses, so a leaf change surfaces at the next registration
+#: run instead of surviving as a stale stamp on the parent row.
+CASCADE_LEAVES: Final = (
+    "deepseek-ai/DeepSeek-V4.1-Flash",
+    "zai-org/GLM-5.3",
+    "moonshotai/Kimi-K3.1-Pro",
+)
+
+#: Which leaves may serve image-carrying requests, mirroring the
+#: `supports_images` declarations in the deployed switchyard.toml. The parent
+#: advertises vision only when routing keeps such requests off every
+#: image-disabled leaf, so this tuple is the eligibility contract, not a
+#: capability guess: it must match the TOML or the stamp is a lie.
+VISION_ELIGIBLE_LEAVES: Final = frozenset(
+    {
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "moonshotai/Kimi-K3.1-Pro",
+    }
+)
+
+#: Efforts every cascade leaf accepts. Values outside this set stay out of the
+#: public contract until live validation proves all three leaves take them.
+SHARED_REASONING_EFFORTS: Final = ("low", "medium", "high")
+
+#: model_info fields the gateway owns, so the stamp neither writes nor flags
+#: them. Rows read back from the gateway carry all of these plus the cost-map
+#: schema's nullable pricing fields, which only ever hold None on this
+#: zero-priced facade: an absent value is not a stale capability claim, so
+#: only a non-None value outside the stamp counts as an orphaned field.
+_GATEWAY_MANAGED_INFO_FIELDS: Final = frozenset(
+    {
+        "id",
+        "db_model",
+        "created_at",
+        "created_by",
+        "updated_at",
+        "updated_by",
+        "key",
+        "litellm_provider",
+        "member_auto_router",
+        "blocked",
+        "input_cost_per_token",
+        "output_cost_per_token",
+        "pricing_overrides",
+        "direct_access",
+        "access_via_team_ids",
+    }
+)
+
+
+class AggregateConflict(ValueError):
+    """Leaves disagree on a value the aggregate cannot truthfully combine."""
+
 
 @dataclass(frozen=True, slots=True)
 class SwitchyardModel:
@@ -62,7 +117,8 @@ MODELS: Final = (
         model_name="adeo/auto",
         description=(
             "Switchyard stage cascade. Zero-priced orchestration facade: "
-            "the concrete child completion is what costs money."
+            "the concrete child completion is what costs money. "
+            "Free router; billed per selected child model."
         ),
     ),
 )
@@ -73,13 +129,102 @@ def _api_base(prod: bool = False) -> str:
     return f"http://{service}.{SWITCHYARD_NAMESPACE}.svc.cluster.local:{SWITCHYARD_PORT}/v1"
 
 
-def model_payload(model: SwitchyardModel, *, prod: bool = False) -> dict:
+def _leaf_facts(rows: list[dict]) -> dict:
+    """Derive the cascade's public metadata from the live leaf rows.
+
+    Scalars are combined by exact agreement: a minimum over disagreeing
+    leaves would advertise a window no leaf actually serves, so a conflict
+    refuses registration rather than manufacturing a number. Vision is the one
+    availability rule: the cascade routes image-carrying requests only among
+    the leaves declared eligible, so the parent advertises it as soon as one
+    eligible leaf accepts images. Efforts are the shared vocabulary every
+    leaf must accept for the picker to be honest.
+    """
+    leaves: dict[str, dict] = {}
+    for row in rows:
+        name = row.get("model_name")
+        if name in CASCADE_LEAVES:
+            leaves[name] = row.get("model_info") or {}
+    missing = [name for name in CASCADE_LEAVES if name not in leaves]
+    if missing:
+        raise AggregateConflict(
+            f"cannot derive {', '.join(missing)} capabilities: leaf rows are missing "
+            "from /model/info; register or restore the leaves first"
+        )
+
+    def agreeing(field: str) -> object:
+        values = {name: leaves[name].get(field) for name in CASCADE_LEAVES}
+        distinct = set(values.values())
+        if len(distinct) != 1:
+            shown = ", ".join(f"{name}={value!r}" for name, value in values.items())
+            raise AggregateConflict(
+                f"cascade leaves disagree on {field}: {shown}; refusing to stamp a "
+                "misleading aggregate onto the parent row"
+            )
+        return next(iter(distinct))
+
+    limits = {
+        "max_input_tokens": agreeing("max_input_tokens"),
+        "max_output_tokens": agreeing("max_output_tokens"),
+        "context_length": agreeing("context_length"),
+        "mode": agreeing("mode"),
+    }
+    for name in CASCADE_LEAVES:
+        if leaves[name].get("supports_function_calling") is False:
+            raise AggregateConflict(
+                f"leaf {name} disables function calling, which the cascade advertises "
+                "on every turn; refusing to stamp tools support on the parent row"
+            )
+    if any(leaves[name].get("supports_reasoning") is False for name in CASCADE_LEAVES):
+        raise AggregateConflict(
+            "a cascade leaf disables reasoning, which the parent row advertises; refusing to stamp reasoning support"
+        )
+    for name in CASCADE_LEAVES:
+        params = leaves[name].get("supported_openai_params") or []
+        if "reasoning_effort" not in params:
+            raise AggregateConflict(
+                f"leaf {name} does not list reasoning_effort among its supported "
+                "params, so the parent cannot forward the caller's effort to it"
+            )
+    vision = any(leaves[name].get("supports_vision") is True for name in VISION_ELIGIBLE_LEAVES)
+    return {
+        **limits,
+        "supports_vision": vision,
+        "supports_function_calling": True,
+        "supports_reasoning": True,
+        "reasoning_effort_levels": list(SHARED_REASONING_EFFORTS),
+        "supported_openai_params": sorted(
+            {
+                "reasoning_effort",
+                "thinking",
+                *(param for name in CASCADE_LEAVES for param in (leaves[name].get("supported_openai_params") or [])),
+            }
+        ),
+    }
+
+
+def model_payload(
+    model: SwitchyardModel,
+    leaf_facts: dict | None = None,
+    *,
+    prod: bool = False,
+) -> dict:
     """The exact `/model/new` body for one route group.
 
     Zero custom prices are load-bearing, not cosmetic: they are what makes
     LiteLLM ignore the provider cost header Switchyard attaches, so the parent
     row cannot invent a charge that double-bills the child call.
+
+    `leaf_facts` derives the aggregate metadata block from the live leaf rows
+    through the caller's transport; `None` builds the payload without it for
+    tests of the static fields. The `allowed_openai_params` litellm param is
+    the documented per-deployment admission for `reasoning_effort`, which the
+    openai_like handler otherwise rejects before the request leaves the
+    gateway.
     """
+    model_info: dict = {"description": model.description}
+    if leaf_facts is not None:
+        model_info.update(leaf_facts)
     return {
         "model_name": model.model_name,
         "litellm_params": {
@@ -89,8 +234,9 @@ def model_payload(model: SwitchyardModel, *, prod: bool = False) -> dict:
             "output_cost_per_token": 0.0,
             "stream_timeout": 600,
             "timeout": 600,
+            "allowed_openai_params": ["reasoning_effort"],
         },
-        "model_info": {"description": model.description},
+        "model_info": model_info,
     }
 
 
@@ -138,16 +284,28 @@ class GatewayAdmin:
         info = self.send(self.base, self.key, "/model/info", method="GET", body=None)
         return list(info.get("data") or [])
 
-    def create(self, model: SwitchyardModel, *, prod: bool = False) -> str | None:
-        created = self.send(self.base, self.key, "/model/new", method="POST", body=model_payload(model, prod=prod))
+    def create(
+        self,
+        model: SwitchyardModel,
+        leaf_facts: dict | None,
+        *,
+        prod: bool = False,
+    ) -> str | None:
+        created = self.send(
+            self.base,
+            self.key,
+            "/model/new",
+            method="POST",
+            body=model_payload(model, leaf_facts, prod=prod),
+        )
         return (created.get("model_info") or {}).get("id") or created.get("model_id")
 
     def delete(self, model_id: str) -> None:
         self.send(self.base, self.key, "/model/delete", method="POST", body={"id": model_id})
 
 
-def _find_existing(admin: GatewayAdmin, model: SwitchyardModel) -> list[dict]:
-    matches = [entry for entry in admin.list_models() if entry.get("model_name") == model.model_name]
+def _managed_rows(admin: GatewayAdmin, model_name: str) -> list[dict]:
+    matches = [entry for entry in admin.list_models() if entry.get("model_name") == model_name]
     for entry in matches:
         if not (entry.get("model_info") or {}).get("id"):
             # A matching row without an id can neither be deleted through the
@@ -155,15 +313,19 @@ def _find_existing(admin: GatewayAdmin, model: SwitchyardModel) -> list[dict]:
             # so it is an error rather than a silently skipped or accepted row:
             # the operator must fix the row directly.
             raise ValueError(
-                f"{model.model_name} has a matching registration without a model_info.id; "
+                f"{model_name} has a matching registration without a model_info.id; "
                 "delete it through the admin API before re-registering"
             )
     return matches
 
 
 def _delete_all(admin: GatewayAdmin, model: SwitchyardModel) -> int:
+    return _delete_all_rows(admin, _managed_rows(admin, model.model_name))
+
+
+def _delete_all_rows(admin: GatewayAdmin, rows: list[dict]) -> int:
     removed = 0
-    for entry in _find_existing(admin, model):
+    for entry in rows:
         model_id = (entry.get("model_info") or {}).get("id")
         try:
             admin.delete(model_id)
@@ -174,17 +336,54 @@ def _delete_all(admin: GatewayAdmin, model: SwitchyardModel) -> int:
     return removed
 
 
-def _matches_wanted(entry: dict, model: SwitchyardModel, *, prod: bool = False) -> bool:
-    """Whether an existing row already declares the params this script would write."""
+def _matches_wanted(
+    entry: dict,
+    model: SwitchyardModel,
+    leaf_facts: dict,
+    *,
+    prod: bool = False,
+) -> bool:
+    """Whether an existing row already declares what this script would write.
+
+    The full metadata stamp is compared alongside litellm_params so a
+    removed or changed capability cannot survive `--replace` as an orphaned
+    value on an otherwise matching row: what the stamp no longer carries must
+    be gone from the row too.
+    """
+    payload = model_payload(model, leaf_facts, prod=prod)
     params = entry.get("litellm_params") or {}
-    wanted = model_payload(model, prod=prod)["litellm_params"]
-    return all(params.get(name) == value for name, value in wanted.items())
+    if not all(params.get(name) == value for name, value in payload["litellm_params"].items()):
+        return False
+    stored_info = entry.get("model_info") or {}
+    for field, value in payload["model_info"].items():
+        if stored_info.get(field) != value:
+            return False
+    stale = (
+        field
+        for field, value in stored_info.items()
+        if value is not None and field not in payload["model_info"] and field not in _GATEWAY_MANAGED_INFO_FIELDS
+    )
+    return next(iter(stale), None) is None
 
 
-def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool, prod: bool = False) -> int:
+def sync_model(
+    admin: GatewayAdmin,
+    model: SwitchyardModel,
+    *,
+    replace: bool,
+    prod: bool = False,
+) -> int:
     """Create, keep, or replace one row; returns the process exit code for it."""
-    existing = _find_existing(admin, model)
-    if len(existing) == 1 and _matches_wanted(existing[0], model, prod=prod):
+    rows = admin.list_models()
+    leaf_facts = _leaf_facts(rows)
+    existing = [entry for entry in rows if entry.get("model_name") == model.model_name]
+    for entry in existing:
+        if not (entry.get("model_info") or {}).get("id"):
+            raise ValueError(
+                f"{model.model_name} has a matching registration without a model_info.id; "
+                "delete it through the admin API before re-registering"
+            )
+    if len(existing) == 1 and _matches_wanted(existing[0], model, leaf_facts, prod=prod):
         model_id = (existing[0].get("model_info") or {}).get("id")
         print(f"{model.model_name} already registered as wanted (model_id={model_id})")
         return 0
@@ -198,7 +397,7 @@ def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool, pr
         return 1
     if existing:
         try:
-            removed = _delete_all(admin, model)
+            removed = _delete_all_rows(admin, existing)
         except urllib.error.HTTPError as error:
             print(
                 f"{model.model_name} could not be cleared for replacement ({error}); "
@@ -208,7 +407,7 @@ def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool, pr
             return 1
         print(f"removed {removed} stale {model.model_name} registration(s)")
 
-    model_id = admin.create(model, prod=prod)
+    model_id = admin.create(model, leaf_facts, prod=prod)
     print(f"created {model.model_name} (model_id={model_id})")
     return 0
 

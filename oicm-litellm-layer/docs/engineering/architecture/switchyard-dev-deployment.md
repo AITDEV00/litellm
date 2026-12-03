@@ -153,6 +153,74 @@ key's alias. For a simple request, child row
 token counts. Attribution of classifier spend back to a tenant is not
 implemented; v0.4.0 records it under the service identity only.
 
+## Capability turn: modality eligibility and reasoning effort
+
+Image `v0.4.0-73497fa@sha256:5686fa60cad88340adc28d05681699c18ce8b2ae61b0c27c800bc160b7afec5b`
+(fork commit `73497fa2e8`) adds two behaviors to the cascade. The TOML now
+declares `supports_images` per target: `true` on DeepSeek, `false` on GLM,
+`true` on Kimi. A leading `ModalityGate` classifier runs before every other
+classifier: a text-only turn abstains and the cascade behaves exactly as
+before; a turn carrying images in the current messages, conversation
+history, or a tool result is routed only along the vision-eligible chain
+(efficient -> capable -> reasoner minus GLM), so GLM can never serve it, not
+when the judge suggests it, not via a signal escalation or a hold. When the
+signals would have escalated off the efficient tier, the gate escalates to
+the reasoner instead. A turn whose images no tier accepts fails before any
+model call with a routing error.
+
+Reasoning effort passes through unchanged: `reasoning_effort` is accepted on
+`adeo/auto` (the row declares `allowed_openai_params: ["reasoning_effort"]`),
+decoded by the router, and re-emitted to whichever leaf serves the turn. A
+target's TOML `reasoning_effort` pin still overrides, per operator intent;
+without a pin the caller's value wins.
+
+### Dev verification (2026-12-03)
+
+Through the port-forwarded dev gateway with a temporary key scoped to
+`adeo/auto` plus all three leaves:
+
+| Case | Result |
+| --- | --- |
+| Text-only turn | 200; DeepSeek (efficient), behavior unchanged from before the gate |
+| Image in the current turn | 200; DeepSeek served, answered "Red" |
+| Image only in history | 200; DeepSeek served |
+| Image inside a `tool` result | 200; DeepSeek served, answered "Red" |
+| Image + `reasoning_effort: high` | 200; DeepSeek with 30 reasoning tokens on the leaf call |
+| Streamed image turn | 200; DeepSeek served |
+| Effort matrix (low/medium/high x all three leaves) | 9/9 200; judge-forced prompts landed DeepSeek/GLM/Kimi respectively, each with nonzero reasoning tokens on the leaf |
+| GLM image spend | none: zero GLM rows in the routing log or `/spend/logs` for image turns; every image turn billed DeepSeek |
+
+Normalized `/model_group/info` after a fresh gateway restart (the stamp
+survives boot): `max_input_tokens` 460224, `max_output_tokens` 64000,
+`supports_vision` true (backed by the eligibility gate), `supports_reasoning`
+true, `supported_reasoning_efforts` `[low, medium, high]` (the set every leaf
+accepted live), 33 `supported_openai_params` including `reasoning_effort`,
+parent prices 0.0. `scripts/register_switchyard_dev_model.py` derives the
+whole stamp from the live leaf rows: equal limits across leaves or it
+refuses, vision true only when an eligible leaf declares it, efforts only
+what every leaf lists as a supported param. Its dry run reconciles without
+`--replace` once the row matches, and `tests/deploy/` holds 171 passing
+tests over it. The dev gateway overlay had lost the forward-auth hook
+callback during a regeneration (a ConfigMap `data` patch replaces the whole
+file, so the base entry does not inherit); it is restored with a comment
+explaining why the overlay must restate it.
+
+`make check` on the fork workspace passed before this image was built (54
+suites green there). On the layer tree this turn: the deploy suite is 171
+passing, the touched Python files are ruff-strict and format clean, and the
+Go `mcp-sidecar-check` leg passes again after restoring the user-local
+toolchain (`/tmp/sa-build/bin/go`, go1.27.4 verified against the official
+checksum API, plus the Makefile-pinned `staticcheck@2026.2.2`; both had been
+wiped from `/tmp`). The full parent `make check` still fails on five
+ceiling gates (strict-ruff ANN/B008/BLE001/C901, LIT001, TQ001/TQ002,
+OA001, basedpyright rule totals) that compare the whole long-lived branch
+against `origin/main`; those overruns come from the branch's earlier
+voice/diarization/audio/openrouter_compat commits, are identical with this
+turn's diff stashed, and are recorded as pre-existing branch debt, same as
+the previous rollout noted in
+`docs/operations/performance/spend-view-repair-plan.md`. This turn's own
+diff adds zero new violations to any of those rules.
+
 ## Prod deployment
 
 The same design runs in prod as `switchyard-prod`, registered once as
@@ -211,6 +279,67 @@ including the two `adeo/auto` checks) passes 30+2 on prod. The two failures
 are `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4` and `moonshotai/Kimi-K3`, names that do
 not exist in this prod's `/v1/models` at all (they 400 with the master key
 too); they are stale guide entries predating this rollout, not a regression.
+
+### Prod capability turn (2026-12-03)
+
+The capability image (`v0.4.0-73497fa@sha256:5686fa60...`, the same digest
+dev validated) rolled out with the `supports_images` TOML and a
+`--replace` re-registration (model_id `71f3bd49-91a3-4f19-8890-68843748a7c4`),
+whose dry run then reports the row as already wanted. Normalized
+`/model_group/info` on `https://litellm.ecouncil.ae` matches dev exactly:
+`max_input_tokens` 460224, `max_output_tokens` 64000, `supports_vision` true,
+`supports_function_calling` true, `supports_reasoning` true,
+`supported_reasoning_efforts` `[low, medium, high]`, 33
+`supported_openai_params` including `reasoning_effort`, parent prices 0.0.
+
+Live checks with fresh, uncached bodies (the gateway serves repeated
+identical bodies from cache without reaching the router, so validation runs
+must vary prompt text or session ids) through temporary `llm_api` keys:
+
+| Case | Result |
+| --- | --- |
+| Text-only turn | 200; DeepSeek (efficient), judge verdict `efficient` |
+| Image in current turn | 200; DeepSeek, answered "Red"; no judge consult (the modality gate decides before it) |
+| Image only in history | 200; DeepSeek |
+| Image inside a tool result | 200; DeepSeek, answered "Red" |
+| Image + `reasoning_effort: high` | 200; DeepSeek with 800 reasoning tokens on the child call |
+| Text debugging prompt + `reasoning_effort: low` | 200; GLM (capable), judge verdict `capable`, reasoning tokens on the child |
+| Text reasoning prompt + `reasoning_effort: high` | 200; Kimi (reasoner), judge verdict `reasoner` |
+| GLM image spend | none: every image turn's routing row and child spend row name DeepSeek; no GLM row exists for an image-carrying turn |
+| Parent billing | every `prod-cap-*` parent row 0.0; only leaf rows carry cost |
+
+Two incidents from this rollout window, recorded so they are not repeated:
+
+The judge credential in Secret `switchyard-prod-systemone-key` had gone
+stale (its virtual key was gone from the DB, so every consult 401'd and the
+cascade fail-opened to the efficient tier, silently, from before the
+capability rollout until the fix). The routing log tells this apart from
+healthy routing: consult rows with `source: fail_open, reason_code:
+upstream_non_5xx` and pod logs' `judge verdict unavailable`. The fix was to
+delete the orphaned alias row, mint a fresh key scoped to
+`Cloudflare/clef-flash` under the same alias
+(`switchyard-prod-systemone-v2`), patch the Secret, and restart
+`switchyard-prod`. A future tool deleting "all proof keys" must query by
+alias first: `key/list?key_alias=...&return_all_keys=true` (service keys
+like this one do not surface without `return_all_keys`).
+
+And validation runs that reuse identical request bodies can be answered by
+the gateway cache without reaching the router, so a routing log that lacks a
+request is not proof of misrouting; the fresh-body rerun is the evidence
+that counts.
+
+One reproducible gateway quirk, not introduced by this change but visible
+through it: a gateway pod that has been serving for hours can flip the
+normalized `/model_group/info` for `adeo/auto` from the stamped 33-param
+list (with `reasoning_effort`) to the 31-param provider-computed list, while
+`max_input_tokens`, `supports_vision`, `supported_reasoning_efforts`, and
+prices stay correct. Two prod replicas were observed disagreeing this way
+until a `rollout restart`, after which all replicas serve the stamp
+consistently; dev showed the same flip hours after boot. The registration
+row is not wrong, `reasoning_effort` still routes and bills, and a gateway
+restart restores the full stamp, so the operational rule is: after any
+`adeo/auto` re-registration, `kubectl rollout restart` the gateway
+deployment so every replica serves the stamped metadata from a clean boot.
 
 ### Prod rollback
 

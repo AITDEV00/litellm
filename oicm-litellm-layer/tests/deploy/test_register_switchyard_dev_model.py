@@ -60,7 +60,7 @@ class FakeGateway:
                 {
                     "model_name": body["model_name"],
                     "litellm_params": body["litellm_params"],
-                    "model_info": {"id": model_id},
+                    "model_info": {"id": model_id, **body["model_info"]},
                 }
             )
             return {"model_info": {"id": model_id}}
@@ -76,7 +76,7 @@ class FakeGateway:
         return reg.GatewayAdmin(base="http://gateway.test", key="master", send=self.transport)
 
     def names(self) -> list[str]:
-        return sorted(row["model_name"] for row in self.rows)
+        return sorted(row["model_name"] for row in self.rows if row["model_name"] not in reg.CASCADE_LEAVES)
 
     def row_for(self, name: str) -> dict:
         matches = [row for row in self.rows if row["model_name"] == name]
@@ -91,6 +91,48 @@ def _model(name: str) -> reg.SwitchyardModel:
     matches = [model for model in reg.MODELS if model.model_name == name]
     assert len(matches) == 1, f"{name} is not a managed route group"
     return matches[0]
+
+
+def _leaf_rows() -> list[dict]:
+    """The three cascade leaves with the fields the aggregate derives from.
+
+    Limits and mode agree exactly, the two vision leaves declare images,
+    GLM does not, and every leaf advertises tools and reasoning effort.
+    Nothing here pins a vendor number: the values are synthetic agreement,
+    not copied limits.
+    """
+
+    def leaf(name: str, vision: bool) -> dict:
+        return {
+            "model_name": name,
+            "litellm_params": {"model": f"hosted_vllm/{name}"},
+            "model_info": {
+                "id": f"leaf-{name}",
+                "supports_vision": vision,
+                "supports_function_calling": None,
+                "supports_reasoning": None,
+                "max_input_tokens": 4096,
+                "max_output_tokens": 1024,
+                "context_length": 5120,
+                "mode": "chat",
+                "supported_openai_params": [
+                    "tools",
+                    "tool_choice",
+                    "reasoning_effort",
+                    "thinking",
+                ],
+            },
+        }
+
+    return [
+        leaf("deepseek-ai/DeepSeek-V4.1-Flash", True),
+        leaf("zai-org/GLM-5.3", False),
+        leaf("moonshotai/Kimi-K3.1-Pro", True),
+    ]
+
+
+def _gateway(rows: list[dict] | None = None) -> FakeGateway:
+    return FakeGateway([*_leaf_rows(), *(rows or [])])
 
 
 def _create_managed(admin: reg.GatewayAdmin) -> None:
@@ -139,6 +181,7 @@ def test_the_managed_group_is_priced_at_zero_and_points_at_switchyard() -> None:
         assert params["api_base"] == (
             f"http://{reg.SWITCHYARD_DEV_SERVICE}.{reg.SWITCHYARD_NAMESPACE}.svc.cluster.local:{reg.SWITCHYARD_PORT}/v1"
         )
+        assert params["allowed_openai_params"] == ["reasoning_effort"]
         prod_params = reg.model_payload(model, prod=True)["litellm_params"]
         assert prod_params["api_base"] == (
             f"http://{reg.SWITCHYARD_PROD_SERVICE}.{reg.SWITCHYARD_NAMESPACE}.svc.cluster.local"
@@ -152,7 +195,7 @@ def test_exactly_one_route_group_is_managed() -> None:
 
 
 def test_the_route_group_is_created() -> None:
-    gateway = FakeGateway()
+    gateway = _gateway()
 
     _create_managed(gateway.admin())
 
@@ -164,7 +207,7 @@ def test_the_route_group_is_created() -> None:
 
 def test_second_run_is_a_no_op() -> None:
     """Idempotency: re-running the register target must not churn the row."""
-    gateway = FakeGateway()
+    gateway = _gateway()
     admin = gateway.admin()
     _create_managed(admin)
     created_after_first_run = gateway.create_count()
@@ -176,7 +219,7 @@ def test_second_run_is_a_no_op() -> None:
 
 def test_a_differing_row_is_refused_without_replace() -> None:
     """A stale registration must fail loudly rather than be silently duplicated."""
-    gateway = FakeGateway([_stale_row("http://old", "stale-1")])
+    gateway = _gateway([_stale_row("http://old", "stale-1")])
 
     assert reg.sync_model(gateway.admin(), _model(_AUTO), replace=False) == 1
 
@@ -186,7 +229,7 @@ def test_a_differing_row_is_refused_without_replace() -> None:
 
 
 def test_replace_rewrites_a_differing_row() -> None:
-    gateway = FakeGateway([_stale_row("http://old", "stale-1")])
+    gateway = _gateway([_stale_row("http://old", "stale-1")])
 
     assert reg.sync_model(gateway.admin(), _model(_AUTO), replace=True) == 0
 
@@ -196,7 +239,7 @@ def test_replace_rewrites_a_differing_row() -> None:
 
 
 def test_duplicate_rows_for_one_group_are_replaced_with_a_single_row() -> None:
-    gateway = FakeGateway([_stale_row("http://a", "dup-1"), _stale_row("http://b", "dup-2")])
+    gateway = _gateway([_stale_row("http://a", "dup-1"), _stale_row("http://b", "dup-2")])
 
     assert reg.sync_model(gateway.admin(), _model(_AUTO), replace=True) == 0
 
@@ -205,7 +248,7 @@ def test_duplicate_rows_for_one_group_are_replaced_with_a_single_row() -> None:
 
 def test_an_id_less_matching_row_is_an_error_not_a_silent_skip() -> None:
     """A row without `model_info.id` can neither be deleted nor reported, so it must fail the run."""
-    gateway = FakeGateway([_id_less_row()])
+    gateway = _gateway([_id_less_row()])
 
     with pytest.raises(ValueError, match="without a model_info.id"):
         reg.sync_model(gateway.admin(), _model(_AUTO), replace=True)
@@ -217,7 +260,7 @@ def test_an_id_less_matching_row_is_an_error_not_a_silent_skip() -> None:
 
 def test_a_failed_deletion_fails_the_run() -> None:
     """A delete the gateway refuses must surface, not leave a stale row behind a success code."""
-    gateway = FakeGateway([_stale_row("http://old", "stale-1")])
+    gateway = _gateway([_stale_row("http://old", "stale-1")])
     gateway.fail_deletes = True
 
     assert reg.sync_model(gateway.admin(), _model(_AUTO), replace=True) == 1
@@ -228,7 +271,7 @@ def test_a_failed_deletion_fails_the_run() -> None:
 
 
 def test_delete_removes_the_group() -> None:
-    gateway = FakeGateway()
+    gateway = _gateway()
     admin = gateway.admin()
     _create_managed(admin)
 
@@ -252,7 +295,7 @@ def test_each_group_is_managed() -> None:
 
 def test_main_registers_the_group_in_one_run() -> None:
     """The CLI entry point is what `make deploy` calls; it must cover the row."""
-    gateway = FakeGateway()
+    gateway = _gateway()
 
     code = reg.main(["--base", "http://gateway.test", "--key", "master"], transport=gateway.transport)
 
@@ -262,7 +305,7 @@ def test_main_registers_the_group_in_one_run() -> None:
 
 def test_main_delete_removes_the_group() -> None:
     """Uninstall must clear the registration."""
-    gateway = FakeGateway()
+    gateway = _gateway()
     _create_managed(gateway.admin())
 
     code = reg.main(
@@ -272,3 +315,130 @@ def test_main_delete_removes_the_group() -> None:
 
     assert code == 0
     assert gateway.names() == []
+
+
+# ── Aggregate metadata derives from the live leaf rows ────────────────────────
+
+
+def _stamped_row() -> dict:
+    """A parent row carrying exactly the stamp the current leaf facts imply."""
+    facts = reg._leaf_facts(_leaf_rows())
+    return {
+        "model_name": _AUTO,
+        "litellm_params": reg.model_payload(_model(_AUTO), facts)["litellm_params"],
+        "model_info": {
+            "id": "stamped-1",
+            **reg.model_payload(_model(_AUTO), facts)["model_info"],
+        },
+    }
+
+
+def test_the_stamped_row_carries_the_leaf_derived_metadata() -> None:
+    facts = reg._leaf_facts(_leaf_rows())
+    # Limits are agreement, not a minimum: whatever the synthetic leaves say.
+    assert facts["max_input_tokens"] == 4096
+    assert facts["max_output_tokens"] == 1024
+    assert facts["context_length"] == 5120
+    assert facts["mode"] == "chat"
+    # Vision is availability: one eligible leaf supports it.
+    assert facts["supports_vision"] is True
+    # Tools and reasoning are required on every leaf.
+    assert facts["supports_function_calling"] is True
+    assert facts["supports_reasoning"] is True
+    assert facts["reasoning_effort_levels"] == ["low", "medium", "high"]
+    # The parameter list the parent advertises admits the effort.
+    assert "reasoning_effort" in facts["supported_openai_params"]
+
+
+def test_disagreeing_leaf_limits_refuse_registration() -> None:
+    disagreeing = _leaf_rows()
+    disagreeing[1]["model_info"]["max_input_tokens"] = 8192
+
+    with pytest.raises(reg.AggregateConflict, match="disagree on max_input_tokens"):
+        reg._leaf_facts(disagreeing)
+
+
+def test_a_missing_leaf_refuses_registration() -> None:
+    rows = [row for row in _leaf_rows() if row["model_name"] != "zai-org/GLM-5.3"]
+
+    with pytest.raises(reg.AggregateConflict, match="GLM-5.3"):
+        reg._leaf_facts(rows)
+
+
+def test_a_leaf_without_reasoning_effort_refuses_registration() -> None:
+    rows = _leaf_rows()
+    params = rows[2]["model_info"]["supported_openai_params"]
+    rows[2]["model_info"]["supported_openai_params"] = [name for name in params if name != "reasoning_effort"]
+
+    with pytest.raises(reg.AggregateConflict, match="reasoning_effort"):
+        reg._leaf_facts(rows)
+
+
+def test_vision_is_stamped_false_when_no_eligible_leaf_accepts_images() -> None:
+    rows = _leaf_rows()
+    for row in rows:
+        if row["model_name"] in reg.VISION_ELIGIBLE_LEAVES:
+            row["model_info"]["supports_vision"] = False
+
+    assert reg._leaf_facts(rows)["supports_vision"] is False
+
+
+def test_an_unstamped_row_is_not_a_match_and_replace_rewrites_it() -> None:
+    gateway = _gateway()
+    admin = gateway.admin()
+    _create_managed(admin)
+    stamped_id = gateway.row_for(_AUTO)["model_info"]["id"]
+    # Wipe the stamp's capabilities, keeping the litellm params.
+    row = gateway.row_for(_AUTO)
+    row["model_info"] = {"id": stamped_id, "description": row["model_info"]["description"]}
+
+    assert reg.sync_model(admin, _model(_AUTO), replace=True) == 0
+
+    new_id = gateway.row_for(_AUTO)["model_info"]["id"]
+    assert new_id != stamped_id
+    assert gateway.row_for(_AUTO)["model_info"]["supports_vision"] is True
+
+
+def test_a_changed_leaf_reroutes_the_stamp() -> None:
+    gateway = _gateway()
+    admin = gateway.admin()
+    _create_managed(admin)
+    # A leaf loses vision and is no longer eligible: nothing eligible accepts
+    # images anymore, so the next registration must flip the parent to false
+    # rather than keep advertising a capability routing cannot serve.
+    for row in gateway.rows:
+        if row["model_name"] in reg.VISION_ELIGIBLE_LEAVES:
+            row["model_info"]["supports_vision"] = False
+
+    assert reg.sync_model(admin, _model(_AUTO), replace=True) == 0
+
+    assert gateway.row_for(_AUTO)["model_info"]["supports_vision"] is False
+
+
+def test_a_stale_orphaned_capability_is_removed_by_replace() -> None:
+    gateway = _gateway([_stale_row("http://old", "orphan-1")])
+    gateway.rows[-1]["model_info"]["supports_audio_input"] = True
+
+    assert reg.sync_model(gateway.admin(), _model(_AUTO), replace=True) == 0
+
+    assert "supports_audio_input" not in gateway.row_for(_AUTO)["model_info"]
+
+
+def test_gateway_echoed_none_pricing_fields_do_not_force_a_replace() -> None:
+    gateway = _gateway()
+    admin = gateway.admin()
+    _create_managed(admin)
+    # The gateway reads a stored row back with the whole cost-map schema
+    # present as explicit nulls. Those are absent values, not stale
+    # capability claims, so the row must still match without --replace.
+    for field in (
+        "max_tokens",
+        "cache_read_input_token_cost",
+        "input_cost_per_token_flex",
+        "cache_creation_input_token_cost_above_272k_tokens",
+        "off_peak_pricing",
+    ):
+        gateway.row_for(_AUTO)["model_info"][field] = None
+
+    assert reg.sync_model(admin, _model(_AUTO), replace=False) == 0
+    assert gateway.row_for(_AUTO)["model_info"]["id"] != "rewritten"
