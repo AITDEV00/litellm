@@ -348,6 +348,56 @@ def test_the_stamped_row_carries_the_leaf_derived_metadata() -> None:
     assert facts["reasoning_effort_levels"] == ["low", "medium", "high"]
     # The parameter list the parent advertises admits the effort.
     assert "reasoning_effort" in facts["supported_openai_params"]
+    # Params are the leaves' shared contract, minus what the facade's own
+    # openai_like gate rejects before the router ever sees the request.
+    assert facts["supported_openai_params"] == [
+        "reasoning_effort",
+        "tool_choice",
+        "tools",
+    ]
+
+
+def test_a_param_only_one_leaf_supports_is_not_advertised() -> None:
+    rows = _leaf_rows()
+    rows[0]["model_info"]["supported_openai_params"] = [
+        "tools",
+        "reasoning_effort",
+        "web_search_options",
+    ]
+
+    facts = reg._leaf_facts(rows)
+
+    # The cascade may serve a turn on any leaf, so a param a fallback leaf
+    # rejects cannot be part of the advertised contract.
+    assert "web_search_options" not in facts["supported_openai_params"]
+    assert "thinking" not in facts["supported_openai_params"]
+    assert "tool_choice" not in facts["supported_openai_params"]
+    assert facts["supported_openai_params"] == ["reasoning_effort", "tools"]
+
+
+def test_a_param_the_facade_gate_rejects_is_not_advertised() -> None:
+    rows = _leaf_rows()
+    # Every leaf lists `thinking`, yet the facade's openai_like gate rejects a
+    # caller's `thinking` before the router ever sees it, so the parent row
+    # must not claim it.
+    for row in rows:
+        assert "thinking" in (row["model_info"]["supported_openai_params"] or [])
+
+    facts = reg._leaf_facts(rows)
+
+    assert "thinking" not in facts["supported_openai_params"]
+
+
+def test_an_empty_shared_param_list_still_admits_reasoning_effort() -> None:
+    rows = _leaf_rows()
+    # Only reasoning_effort survives on every leaf, and it is load-bearing:
+    # the parent forwards the caller's effort on every turn.
+    for row in rows:
+        row["model_info"]["supported_openai_params"] = ["reasoning_effort"]
+
+    facts = reg._leaf_facts(rows)
+
+    assert facts["supported_openai_params"] == ["reasoning_effort"]
 
 
 def test_disagreeing_leaf_limits_refuse_registration() -> None:

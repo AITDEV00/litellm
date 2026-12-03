@@ -74,6 +74,15 @@ VISION_ELIGIBLE_LEAVES: Final = frozenset(
 #: public contract until live validation proves all three leaves take them.
 SHARED_REASONING_EFFORTS: Final = ("low", "medium", "high")
 
+#: OpenAI params the openai_like facade itself cannot accept: the gateway's
+#: param gate rejects them before the request ever reaches the router, so
+#: advertising them on the parent row would be a claim no caller can exercise.
+#: `thinking` is in every leaf row because each leaf's provider integration
+#: lists it, but the facade's own gate (OpenAIGPTConfig's base list plus
+#: `allowed_openai_params`) does not include it; the effort field is the
+#: facade's only reasoning control.
+FACADE_REJECTED_PARAMS: Final = frozenset({"thinking"})
+
 #: model_info fields the gateway owns, so the stamp neither writes nor flags
 #: them. Rows read back from the gateway carry all of these plus the cost-map
 #: schema's nullable pricing fields, which only ever hold None on this
@@ -138,7 +147,10 @@ def _leaf_facts(rows: list[dict]) -> dict:
     availability rule: the cascade routes image-carrying requests only among
     the leaves declared eligible, so the parent advertises it as soon as one
     eligible leaf accepts images. Efforts are the shared vocabulary every
-    leaf must accept for the picker to be honest.
+    leaf must accept for the picker to be honest. Supported params are the
+    intersection of the leaves' own lists: the cascade may serve any turn on
+    any leaf, so a param only one leaf takes would be a claim the next
+    fallback turn could violate.
     """
     leaves: dict[str, dict] = {}
     for row in rows:
@@ -187,6 +199,10 @@ def _leaf_facts(rows: list[dict]) -> dict:
                 "params, so the parent cannot forward the caller's effort to it"
             )
     vision = any(leaves[name].get("supports_vision") is True for name in VISION_ELIGIBLE_LEAVES)
+    shared_params = (
+        set.intersection(*(set(leaves[name].get("supported_openai_params") or []) for name in CASCADE_LEAVES))
+        - FACADE_REJECTED_PARAMS
+    )
     return {
         **limits,
         "supports_vision": vision,
@@ -194,11 +210,7 @@ def _leaf_facts(rows: list[dict]) -> dict:
         "supports_reasoning": True,
         "reasoning_effort_levels": list(SHARED_REASONING_EFFORTS),
         "supported_openai_params": sorted(
-            {
-                "reasoning_effort",
-                "thinking",
-                *(param for name in CASCADE_LEAVES for param in (leaves[name].get("supported_openai_params") or [])),
-            }
+            {"reasoning_effort", *(param for param in shared_params if param != "reasoning_effort")}
         ),
     }
 

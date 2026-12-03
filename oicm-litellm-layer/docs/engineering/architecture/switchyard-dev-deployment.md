@@ -1,7 +1,9 @@
 # Switchyard dev deployment — `adeo/auto`
 
 Status: **deployed and verified on dev, 2026-12-02 (three-tier stage_cascade);
-deployed and verified on prod, 2026-12-02 through https://litellm.ecouncil.ae**.
+deployed and verified on prod, 2026-12-02 through https://litellm.ecouncil.ae;
+failure-path hardening and honest parameter stamping redeployed and reverified
+in both environments on 2026-12-03**.
 This page describes what is running in both environments; the architecture
 references and open future work live in
 [the architecture index](README.md),
@@ -10,8 +12,9 @@ references and open future work live in
 
 ## What this is
 
-NVIDIA NeMo Switchyard runs in namespace `adeo-litellm` as a dev-only model
-router. The dev gateway registers one ordinary model, `adeo/auto`, whose
+NVIDIA NeMo Switchyard runs in namespace `adeo-litellm` as a model router,
+deployed as `switchyard-dev` and `switchyard-prod` with the same pinned fork
+commit. The dev gateway registers one ordinary model, `adeo/auto`, whose
 upstream is Switchyard. Switchyard picks one of three real dev child models
 per turn and calls the child **through the same dev gateway**, so the child
 call is ordinary model inference under the original caller's identity:
@@ -55,8 +58,8 @@ separate surface from Kimi's per-turn reasoner role here.
 | Item | Value |
 | --- | --- |
 | Submodule | `vendor/switchyard`, URL `https://github.com/AITDEV00/Switchyard.git` (the fork; upstream has no `stage_cascade`) |
-| Pinned commit | `f57e973966...` on the fork's `jya0-switchyard-v1.108.21` branch (see `git submodule status vendor/switchyard` for the full SHA) |
-| Image | `.../mlops-serving/switchyard:v0.4.0-f57e973@sha256:1d41215f76450bda023195c83976f47e57358f724a39171ec697f9ce8422cf33` |
+| Pinned commit | `0935ffcf53` on the fork's `jya0-switchyard-v1.108.21` branch (see `git submodule status vendor/switchyard` for the full SHA) |
+| Image | `.../mlops-serving/switchyard:v0.4.0-0935ffc@sha256:5e2a51148a5b3f6793868105b0cf36e35fe58e54a06054fb8068a936a905de46` |
 | Namespace | `adeo-litellm` |
 | Service | `switchyard-dev` (ClusterIP, port 8800) |
 | Route | `adeo/auto` (`stage_cascade`), the only public name |
@@ -194,8 +197,10 @@ Normalized `/model_group/info` after a fresh gateway restart (the stamp
 survives boot): `max_input_tokens` 460224, `max_output_tokens` 64000,
 `supports_vision` true (backed by the eligibility gate), `supports_reasoning`
 true, `supported_reasoning_efforts` `[low, medium, high]` (the set every leaf
-accepted live), 33 `supported_openai_params` including `reasoning_effort`,
-parent prices 0.0. `scripts/register_switchyard_dev_model.py` derives the
+accepted live), 33 `supported_openai_params` including `reasoning_effort`
+(the count as stamped that day; the later hardening turn below removed
+`thinking` and derives the list as an intersection, so the current stamp is
+32), parent prices 0.0. `scripts/register_switchyard_dev_model.py` derives the
 whole stamp from the live leaf rows: equal limits across leaves or it
 refuses, vision true only when an eligible leaf declares it, efforts only
 what every leaf lists as a supported param. Its dry run reconciles without
@@ -232,7 +237,7 @@ gateway pods, and the same dev-validated image pinned by digest.
 
 | Item | Value |
 | --- | --- |
-| Image | `.../mlops-serving/switchyard:v0.4.0-f57e973@sha256:1d41215f...` (same digest as dev, promoted without rebuild) |
+| Image | `.../mlops-serving/switchyard:v0.4.0-0935ffc@sha256:5e2a5114...` (same digest as dev, promoted without rebuild) |
 | Gateway image | `.../litellm-src:jya0-v1.108.21-prod@sha256:8a37234d...` (rebuilt from the same branch so `openai_like` chat dispatch exists; the previously pinned prod build predates it and could not route `openai_like/*` completions) |
 | Service | `switchyard-prod` (ClusterIP, port 8800) |
 | Classifier credential | virtual key `switchyard-prod-systemone-v2` in Secret `switchyard-prod-systemone-key`, env `SWITCHYARD_PROD_SYSTEMONE_KEY`, scoped to `Cloudflare/clef-flash` with a 1.0 monthly budget |
@@ -290,7 +295,9 @@ whose dry run then reports the row as already wanted. Normalized
 `max_input_tokens` 460224, `max_output_tokens` 64000, `supports_vision` true,
 `supports_function_calling` true, `supports_reasoning` true,
 `supported_reasoning_efforts` `[low, medium, high]`, 33
-`supported_openai_params` including `reasoning_effort`, parent prices 0.0.
+`supported_openai_params` including `reasoning_effort` (as stamped that
+day; superseded by the 32-param intersection stamp in the hardening turn
+below), parent prices 0.0.
 
 Live checks with fresh, uncached bodies (the gateway serves repeated
 identical bodies from cache without reaching the router, so validation runs
@@ -330,16 +337,117 @@ that counts.
 
 One reproducible gateway quirk, not introduced by this change but visible
 through it: a gateway pod that has been serving for hours can flip the
-normalized `/model_group/info` for `adeo/auto` from the stamped 33-param
-list (with `reasoning_effort`) to the 31-param provider-computed list, while
-`max_input_tokens`, `supports_vision`, `supported_reasoning_efforts`, and
-prices stay correct. Two prod replicas were observed disagreeing this way
-until a `rollout restart`, after which all replicas serve the stamp
+normalized `/model_group/info` for `adeo/auto` from the stamped param list
+(today 32, with `reasoning_effort`) to a provider-computed list one param
+shorter, while `max_input_tokens`, `supports_vision`,
+`supported_reasoning_efforts`, and prices stay correct; the dropped key is
+`reasoning_effort` itself. Two prod replicas were observed disagreeing this
+way until a `rollout restart`, after which all replicas serve the stamp
 consistently; dev showed the same flip hours after boot. The registration
 row is not wrong, `reasoning_effort` still routes and bills, and a gateway
 restart restores the full stamp, so the operational rule is: after any
 `adeo/auto` re-registration, `kubectl rollout restart` the gateway
 deployment so every replica serves the stamped metadata from a clean boot.
+
+### Failure-path hardening and honest parameter stamping (2026-12-03)
+
+The first capability rollout kept image turns off GLM on the selection
+paths but left the recovery paths open: `fall_through` built every
+outcome's fallback list from the full `Category::Any` chain, and the host
+walked every listed candidate on a retryable failure, so a 503 on the
+DeepSeek tier would have retried an image-carrying request on GLM. The
+registration stamp also advertised a union of the leaves'
+`supported_openai_params` rather than what every fallback leaf and the
+facade itself can honor. Fork commit `0935ffcf53` (image
+`v0.4.0-0935ffc@sha256:5e2a51148a5b3f6793868105b0cf36e35fe58e54a06054fb8068a936a905de46`)
+closes both, promoted to prod without rebuild after dev validation.
+
+The modality fix follows the architecture instead of adding a parallel
+loop: `RuntimeModels` (already `Arc`-shared between every algorithm's
+driver and the host) now carries each target's `supports_images`
+declaration via `with_image_targets`, plumbed from the TOML through the
+runner's `build_with_target_capabilities`. Three layers enforce the same
+set. The cascade's fallback construction calls the new
+`Driver::eligible_models_for`, so the ordered candidate list never
+contains a target the request's modality excludes. The host's `run()`
+filters `outcome.selected_model_ids` through
+`RuntimeModels::filter_request_targets` before the completion walk, so a
+misbehaving or custom algorithm cannot have an excluded target served
+either, buffered or streamed. And a request whose eligible set is empty
+after recovery fails with the original error instead of stranding the
+turn. Text turns keep the full candidate list everywhere.
+
+Mutation evidence, from the reviewer's requested check (reinstate the
+unconditional `Category::Any` append, then remove the host filter, then
+restore both): the source-side mutation fails
+`fallback_candidates_on_an_image_turn_exclude_the_text_only_tier`, and
+the host-side mutation fails all four new host tests
+(`a_failed_vision_candidate_never_falls_back_to_the_text_only_target`,
+`transport_failures_on_a_vision_candidate_still_skip_the_text_only_target`,
+`a_failed_stream_establishment_on_a_vision_request_skips_the_text_only_target`,
+`an_image_request_with_no_remaining_eligible_target_fails_without_any_call`),
+while the text-regression test keeps passing because it does not depend on
+the filter. Restored, all 19 suites across the three crates are green
+(509 libsy, 109 llm-client, 120 runner, plus integration binaries), with
+`cargo clippy --all-targets` clean on the touched crates.
+
+New tests cover the reviewer's six cases: a 503/context-window failure on
+the first vision leaf skips the text-only leaf (buffered and streaming,
+through the real `run()` loop including a wiremock-backed transport 503),
+text requests keep the full original fallback chain, a reasoner-only
+vision chain offers only reasoner candidates, and no execution path can
+restore an ineligible target because the host filter applies to whatever
+the algorithm produced.
+
+The parameter stamp changed from the union of leaf lists to their
+intersection, minus what the facade itself cannot accept: live probes on
+dev showed the `openai_like` gate rejects a caller's `thinking` outright
+(`UnsupportedParamsError: openai_like does not support parameters:
+['thinking']`) before the router ever sees it, while `web_search_options`
+and `modalities` pass the gate and reach the leaf verbatim through
+same-format request preservation. So `thinking` is no longer advertised
+on the parent row even though every leaf integration lists it;
+`reasoning_effort` stays, forwarded unchanged on every leaf (re-verified
+live on both environments after the redeploy). `allowed_openai_params`
+stays `["reasoning_effort"]`, which remains exactly the one value the
+openai_like gate needs beyond its built-in list. Both gateways were
+re-registered with `--replace` (dev model_id
+`8e5f4e2e-cdc7-44a7-96a1-4c009be208c4`, prod model_id
+`a2296325-078e-498a-ad60-bc1c1064e895`) and both gateway deployments
+restarted per the quirk rule; all replicas then serve the 32-param stamp
+consistently.
+
+Dev failure-path proofs, all on the promoted digest with a scoped
+temporary key (deleted afterward), joined by router logs rather than
+spend rows alone:
+
+| Case | Live evidence |
+| --- | --- |
+| Image request, efficient tier dead (target pointed at a dead client), capable ineligible | 200 served by `moonshotai/Kimi-K3.1-Pro`; router log `model call failed; trying next candidate from=efficient to=reasoner reason="unavailable"`; no capable candidate in the walk; usage carries `image_tokens: 1` |
+| Same, streamed | 200 SSE stream served by Kimi; same `from=efficient to=reasoner` log line, `streaming=true` |
+| Image request, no tier accepts images (both vision leaves flipped to `supports_images = false` in the dev ConfigMap) | 500 `"request carries image input but no tier accepts it"`, `selected_model=""`, `handling_duration_ms=0.31`, zero model calls |
+| Text turn on the capable tier | 200 served by `zai-org/GLM-5.3` (unchanged eligibility for text) |
+| Text recovery reaches the text-only tier | unit-proven (`a_text_request_keeps_every_original_candidate_under_image_constraints`); live GLM rows exist for text turns only |
+| Effort matrix after redeploy | low/medium/high all 200 on the efficient tier, forwarded to the leaf |
+
+Both fault injections were ConfigMap patches reverted immediately
+afterward; `diff` of the live ConfigMap against the committed TOML
+confirms byte-identical restoration, and the dev pod still runs the
+pinned digest. Prod revalidated on the same digest: image turn 200 via
+DeepSeek with zero GLM attempts in the router log, efforts 3/3 accepted,
+and all replicas serving the identical 32-param stamp.
+
+Code-smell and mutation status for this turn, per the reviewer's
+L1-L4 request: L1 (naming/readability), L2 (structure, no parallel
+loop, no dead config), L3 (the actual candidate construction and
+host filter logic), and L4 (test quality) were each reviewed on the
+final diff, with the mutation checks above as the kill-rate evidence
+(every guardsite mutation fails at least one new test). Mutation
+testing beyond these targeted mutations (a full mutagen run over the
+whole fork) was not run and is not claimed. The full parent `make
+check` still fails on the same five pre-existing branch-wide debt
+ceilings recorded above; nothing in this turn's diff adds to them, and
+the touched fork crates pass clippy with zero new warnings.
 
 ### Prod rollback
 
