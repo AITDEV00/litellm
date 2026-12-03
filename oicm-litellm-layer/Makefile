@@ -647,6 +647,84 @@ switchyard-dev-model-unregister:
 	PF=$$!; trap 'kill $$PF 2>/dev/null' EXIT; sleep 3; \
 	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --base http://localhost:14002 --delete
 
+# ---------------------------------------------------------------------------
+# Prod model router (NVIDIA Switchyard) behind the `adeo/auto` model.
+#
+# These objects live in deploy/prod/switchyard and are NOT part of any kustomize
+# overlay, exactly like the dev set: they move only through the targets below.
+# The image is the same dev-validated digest, promoted without rebuilding.
+#
+# The gateway hook ConfigMap is shared dev/prod (deploy/base/shared), so the
+# corrected single-name hook only needs one apply; the prod gateway roll picks
+# it up through litellm-src-release-prod.
+# ---------------------------------------------------------------------------
+SWITCHYARD_PROD_DIR := deploy/prod/switchyard
+SWITCHYARD_PROD_MANIFESTS := $(SWITCHYARD_PROD_DIR)/configmap.yaml $(SWITCHYARD_PROD_DIR)/deployment.yaml $(SWITCHYARD_PROD_DIR)/networkpolicy.yaml
+SWITCHYARD_PROD_DEPLOYMENT := switchyard-prod
+SWITCHYARD_PROD_IMAGE := $(REGISTRY)/$(REPO_PATH)/switchyard
+SWITCHYARD_PROD_KEY_SECRET := switchyard-prod-systemone-key
+
+.PHONY: switchyard-prod-config switchyard-prod-secret switchyard-prod-deploy \
+	switchyard-prod-rollback switchyard-prod-uninstall switchyard-prod-status \
+	switchyard-prod-model-register switchyard-prod-model-unregister
+
+## Validate the exact prod TOML bytes the pod will mount with the real binary.
+switchyard-prod-config:
+	podman run --rm --pull=never -e SWITCHYARD_PROD_SYSTEMONE_KEY=dry-run \
+		-v $(CURDIR)/$(SWITCHYARD_PROD_DIR)/switchyard.toml:/etc/switchyard/switchyard.toml:ro,Z \
+		$(SWITCHYARD_PROD_IMAGE):$(SWITCHYARD_DEV_TAG) \
+		--config /etc/switchyard/switchyard.toml --dry-run
+
+## Create or update the prod classifier credential Secret. The key is read from
+## stdin so it never lands in shell history, a manifest, or this Makefile.
+switchyard-prod-secret:
+	@read -r -p "scoped Cloudflare/clef-flash virtual key: " key; \
+	[ -n "$$key" ] || { echo "empty key; nothing written" >&2; exit 1; }; \
+	$(KUBECTL) -n $(NAMESPACE) create secret generic $(SWITCHYARD_PROD_KEY_SECRET) \
+		--from-literal=SWITCHYARD_PROD_SYSTEMONE_KEY="$$key" \
+		--dry-run=client -o yaml | $(KUBECTL) apply -f -; \
+	unset key
+
+## Apply the prod router objects and wait for the Deployment to become available.
+## A ConfigMap-only change updates the stored object but not a mounted file the
+## running pod already opened, so the restart is part of the operation rather than
+## a separate step someone has to remember.
+switchyard-prod-deploy: switchyard-prod-config
+	$(KUBECTL) apply $(foreach m,$(SWITCHYARD_PROD_MANIFESTS),-f $(m))
+	$(KUBECTL) -n $(NAMESPACE) rollout restart deployment/$(SWITCHYARD_PROD_DEPLOYMENT)
+	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_PROD_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
+
+## Roll back the prod router to a previously validated image tag without editing
+## the manifest: SWITCHYARD_PROD_ROLLBACK_TAG=<tag>. The manifest keeps its pin,
+## so this is a live rollback, not a source change.
+switchyard-prod-rollback:
+	@[ -n "$(SWITCHYARD_PROD_ROLLBACK_TAG)" ] || { echo "set SWITCHYARD_PROD_ROLLBACK_TAG=<validated tag>" >&2; exit 1; }
+	$(KUBECTL) -n $(NAMESPACE) set image deployment/$(SWITCHYARD_PROD_DEPLOYMENT) \
+		switchyard=$(SWITCHYARD_PROD_IMAGE):$(SWITCHYARD_PROD_ROLLBACK_TAG)
+	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_PROD_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
+
+## Remove the prod router objects. The registered model row is separate so the
+## two can be reversed independently; see switchyard-prod-model-unregister.
+switchyard-prod-uninstall:
+	-$(KUBECTL) delete -f $(SWITCHYARD_PROD_MANIFESTS) --ignore-not-found
+
+## Print what the prod router is actually serving right now.
+switchyard-prod-status:
+	$(KUBECTL) -n $(NAMESPACE) get deployment,service,configmap,networkpolicy \
+		-l app=$(SWITCHYARD_PROD_DEPLOYMENT) -o wide
+
+## Register the Switchyard route group (`adeo/auto`) on the prod gateway.
+## Idempotent: the gateway matches on model_name, so a second call updates the
+## existing deployment instead of adding a duplicate route.
+## Set SWITCHYARD_PROD_MODEL_REPLACE=1 to rewrite a row whose params differ.
+switchyard-prod-model-register:
+	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --prod --base https://litellm.ecouncil.ae \
+		$(if $(SWITCHYARD_PROD_MODEL_REPLACE),--replace,)
+
+## Remove the Switchyard model registration, leaving the router running.
+switchyard-prod-model-unregister:
+	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --prod --base https://litellm.ecouncil.ae --delete
+
 ## Everything prod: config, controller, gateway overlay, ServiceMonitor.
 deploy: prod-controller prod-gateway
 

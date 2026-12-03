@@ -28,6 +28,11 @@ data:
         # module-level singleton whose cache binds per-request. Enabled via
         # SESSION_IDENTITY_ENABLED=true on the Deployment env.
         - litellm.router_utils.session_identity.resolver.proxy_handler_instance
+        # Restores the caller's own gateway bearer onto `adeo/auto` requests so
+        # Switchyard can replay it on the child model call, and restates the
+        # body content type on the outbound header map it rebuilds. Both
+        # environments carry it: dev validated the cascade, prod follows.
+        - litellm_hooks.switchyard_forward_auth.switchyard_forward_auth
       # Require auth on the /metrics scrape endpoint. Prometheus keeps scraping
       # because the ServiceMonitor (litellm-servicemonitor.yaml) presents the
       # master key as a bearer token.

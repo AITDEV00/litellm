@@ -155,6 +155,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 
 | Doc | Location |
 |-----|----------|
+| adeo/auto cascade guide (three-tier route, entitlement, billing) | `docs/guides/models-and-voice/ADEO_AUTO_GUIDE.md` |
 | Gateway guide (Hamsa TTS/LLM/voice/STT) | `docs/guides/models-and-voice/GATEWAY_GUIDE.md` |
 | Reasoning control guide | `docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md` |
 | HAMSA STT guide | `docs/guides/models-and-voice/HAMSA_STT_GUIDE.md` |

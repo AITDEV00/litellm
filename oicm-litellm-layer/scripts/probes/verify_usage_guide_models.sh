@@ -126,6 +126,16 @@ for m in "deepseek-ai/DeepSeek-V4.1-Flash" "moonshotai/Kimi-K3" "zai-org/GLM-5.3
 done
 
 echo
+echo "== ADEO_AUTO_GUIDE.md =="
+# The cascade route: one parent call resolves to exactly one leaf, so the
+# parent answers 200 and the leaf charge appears in the caller's spend. A
+# distinct session id per run keeps the gateway cache from answering before
+# the router is reached.
+AUTO_SESSION="sweep-auto-$(date +%s)"
+check "chat adeo/auto" 200 "$(post_json /v1/chat/completions "{\"model\":\"adeo/auto\",\"messages\":[{\"role\":\"user\",\"content\":\"In one sentence, what does the assert keyword do in Python?\"}]}" "$OUT/auto_chat.json")" "$(head -c 120 "$OUT/auto_chat.json")"
+check "chat adeo/auto session header" 200 "$(curl -s -o "$OUT/auto_chat2.json" -w '%{http_code}' -X POST "$BASE/v1/chat/completions" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -H "x-litellm-session-id: $AUTO_SESSION" -d '{"model":"adeo/auto","messages":[{"role":"user","content":"Name three Python built-in types."}]}')" "$(head -c 120 "$OUT/auto_chat2.json")"
+
+echo
 echo "== auth negatives =="
 check "no auth -> 401" 401 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/v1/diarize" -F "model=pyannote/community-1" -F "file=@$AUDIO")"
 check "bad key -> 401" 401 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/v1/diarize" -H "Authorization: Bearer sk-not-a-key" -F "model=pyannote/community-1" -F "file=@$AUDIO")"

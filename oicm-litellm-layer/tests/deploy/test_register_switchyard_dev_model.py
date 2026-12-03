@@ -67,12 +67,8 @@ class FakeGateway:
         if path == "/model/delete":
             assert body is not None
             if self.fail_deletes:
-                raise urllib.error.HTTPError(
-                    "/model/delete", 500, "gateway refused", hdrs=None, fp=None
-                )
-            self.rows = [
-                row for row in self.rows if (row.get("model_info") or {}).get("id") != body["id"]
-            ]
+                raise urllib.error.HTTPError("/model/delete", 500, "gateway refused", hdrs=None, fp=None)
+            self.rows = [row for row in self.rows if (row.get("model_info") or {}).get("id") != body["id"]]
             return {"deleted": body["id"]}
         raise AssertionError(f"unexpected admin path {path}")
 
@@ -121,7 +117,7 @@ def _id_less_row() -> dict:
         "litellm_params": {
             "model": f"openai_like/{_AUTO}",
             "api_base": (
-                f"http://{reg.SWITCHYARD_SERVICE}.{reg.SWITCHYARD_NAMESPACE}"
+                f"http://{reg.SWITCHYARD_DEV_SERVICE}.{reg.SWITCHYARD_NAMESPACE}"
                 f".svc.cluster.local:{reg.SWITCHYARD_PORT}/v1"
             ),
             "input_cost_per_token": 0.0,
@@ -141,7 +137,11 @@ def test_the_managed_group_is_priced_at_zero_and_points_at_switchyard() -> None:
         assert params["output_cost_per_token"] == 0
         assert params["model"] == f"openai_like/{model.model_name}"
         assert params["api_base"] == (
-            f"http://{reg.SWITCHYARD_SERVICE}.{reg.SWITCHYARD_NAMESPACE}.svc.cluster.local"
+            f"http://{reg.SWITCHYARD_DEV_SERVICE}.{reg.SWITCHYARD_NAMESPACE}.svc.cluster.local:{reg.SWITCHYARD_PORT}/v1"
+        )
+        prod_params = reg.model_payload(model, prod=True)["litellm_params"]
+        assert prod_params["api_base"] == (
+            f"http://{reg.SWITCHYARD_PROD_SERVICE}.{reg.SWITCHYARD_NAMESPACE}.svc.cluster.local"
             f":{reg.SWITCHYARD_PORT}/v1"
         )
 

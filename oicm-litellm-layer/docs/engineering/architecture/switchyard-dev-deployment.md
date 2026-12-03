@@ -1,8 +1,8 @@
 # Switchyard dev deployment — `adeo/auto`
 
-Status: **deployed and verified on dev, 2026-12-02 (three-tier stage_cascade)**.
-Nothing on this page
-applies to prod. This page describes what is running; the architecture
+Status: **deployed and verified on dev, 2026-12-02 (three-tier stage_cascade);
+deployed and verified on prod, 2026-12-02 through https://litellm.ecouncil.ae**.
+This page describes what is running in both environments; the architecture
 references and open future work live in
 [the architecture index](README.md),
 [THREE_SYSTEMS](THREE_SYSTEMS.md), and
@@ -152,6 +152,97 @@ key's alias. For a simple request, child row
 `switchyard-dev-systemone` alias, never the caller's, with the judge's own
 token counts. Attribution of classifier spend back to a tenant is not
 implemented; v0.4.0 records it under the service identity only.
+
+## Prod deployment
+
+The same design runs in prod as `switchyard-prod`, registered once as
+`adeo/auto` on the prod gateway, reachable through
+`https://litellm.ecouncil.ae` (the public hostname never reaches dev). The
+manifests live in `deploy/prod/switchyard/` with prod names, the prod gateway
+`litellm-proxy` in the TOML base URLs, a NetworkPolicy admitting only prod
+gateway pods, and the same dev-validated image pinned by digest.
+
+| Item | Value |
+| --- | --- |
+| Image | `.../mlops-serving/switchyard:v0.4.0-f57e973@sha256:1d41215f...` (same digest as dev, promoted without rebuild) |
+| Gateway image | `.../litellm-src:jya0-v1.108.21-prod@sha256:8a37234d...` (rebuilt from the same branch so `openai_like` chat dispatch exists; the previously pinned prod build predates it and could not route `openai_like/*` completions) |
+| Service | `switchyard-prod` (ClusterIP, port 8800) |
+| Classifier credential | virtual key `switchyard-prod-systemone-v2` in Secret `switchyard-prod-systemone-key`, env `SWITCHYARD_PROD_SYSTEMONE_KEY`, scoped to `Cloudflare/clef-flash` with a 1.0 monthly budget |
+| Registration | one zero-priced `adeo/auto` row at `switchyard-prod.adeo-litellm.svc.cluster.local:8800/v1`, `openai_like` deployment |
+| Hook | `litellm_hooks.switchyard_forward_auth.switchyard_forward_auth` registered in `deploy/overlays/prod/gateway/config.yaml` (dev carried it first; prod followed after dev validation) |
+
+Prod lifecycle targets mirror dev:
+
+```bash
+make switchyard-prod-config           # real-binary --dry-run of the prod TOML
+make switchyard-prod-secret           # create/update the classifier key Secret (stdin)
+make switchyard-prod-deploy           # apply manifests + restart + wait
+make switchyard-prod-model-register    # (re)create the gateway model row (--prod reads the prod master-key Secret)
+make switchyard-prod-rollback SWITCHYARD_PROD_ROLLBACK_TAG=<tag>
+make switchyard-prod-uninstall
+make switchyard-prod-model-unregister
+```
+
+Two credentials traps hit during the rollout and are recorded so they are
+not repeated. `/key/generate` returns the usable `sk-` value under `key` and
+the token hash under `token`; writing `token` anywhere a bearer is expected
+yields 401 `expected to start with 'sk-'`, and the router logs a judge
+`upstream_non_5xx` fail-open. And because gateway pods snapshot env at
+creation, a rotated classifier Secret requires `kubectl rollout restart` of
+`switchyard-prod` to take effect.
+
+### Prod verification (2026-12-02)
+
+All through the public hostname with temporary `llm_api` virtual keys,
+joined by `x-litellm-session-id` in `/spend/logs`:
+
+| # | Case | Result |
+| --- | --- | --- |
+| 1 | Ordinary turn | 200; parent `openai_like/adeo/auto` spend 0.0, child `hosted_vllm/deepseek-ai/DeepSeek-V4.1-Flash` spend 0.00011923 (142 tok) |
+| 2 | Coding/diagnosis escalation | 200; judge live (no fail-open); child `hosted_vllm/zai-org/GLM-5.3` spend 0.06491 (14797 tok); no third-tier call |
+| 3 | Reasoning escalation | 200; child `hosted_vllm/moonshotai/Kimi-K3.1-Pro` spend 0.069775 (5710 tok); exactly two rows, no review/synthesis row |
+| 4 | No bearer | 401 `auth_error` |
+| 5 | Key scoped to `adeo/auto` only | 403 `permission_error` naming the child model; routing log shows capable then efficient both rejected |
+| 6 | Repeated tool failures | 200; GLM via the hard-signal override, one routing row, no judge consult |
+| 7 | Verdict tokens | `APPROVE`/`NEEDS_DEEPER_REASONING`/`VERDICT:` absent from all saved bodies |
+
+The usage-guide sweep (`scripts/probes/verify_usage_guide_models.sh`, now
+including the two `adeo/auto` checks) passes 30+2 on prod. The two failures
+are `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4` and `moonshotai/Kimi-K3`, names that do
+not exist in this prod's `/v1/models` at all (they 400 with the master key
+too); they are stale guide entries predating this rollout, not a regression.
+
+### Prod rollback
+
+The pre-roll state had no `switchyard-prod` objects at all, so rollback is
+deletion plus row removal:
+
+```bash
+make switchyard-prod-model-unregister   # remove the zero-priced adeo/auto row
+make switchyard-prod-uninstall           # Deployment, Service, ConfigMap, NetworkPolicy
+kubectl -n adeo-litellm delete secret switchyard-prod-systemone-key
+```
+
+Pre-roll snapshots of the touched prod objects are under
+`/tmp/prod-rollback-20261202-auto-cascade/` on the deploy host (gateway
+Deployment, shared hooks and config ConfigMaps, controller Deployment, with
+SHA256SUMS). To restore the gateway image only:
+
+```bash
+git checkout <pre-roll-commit> -- oicm-litellm-layer/deploy/overlays/prod/gateway/deployment.yaml
+make litellm-src-deploy-prod
+```
+
+To restore the pre-roll hook ConfigMap:
+
+```bash
+kubectl -n adeo-litellm apply -f /tmp/prod-rollback-20261202-auto-cascade/litellm-hooks-configmap.yaml
+kubectl -n adeo-litellm rollout restart deployment/litellm-proxy
+```
+
+Removing the callback from `deploy/overlays/prod/gateway/config.yaml`, or the
+dev overlay's, fails `adeo/auto` calls closed on auth, which is the safe
+direction; the shared hook file itself is inert without registration.
 
 ## Session evidence
 

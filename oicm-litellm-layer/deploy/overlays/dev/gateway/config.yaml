@@ -43,10 +43,6 @@ data:
         # by OICM uuid, exposed on /metrics for the ScaledObject queries.
         # Dev-only until proven; the base config stays without it.
         - litellm_hooks.keda_metrics.keda_metrics
-        # Restores the caller's own gateway bearer onto `adeo/auto` requests so
-        # Switchyard can replay it on the child model call. Acts on that one
-        # model group only; every other group passes through untouched.
-        - litellm_hooks.switchyard_forward_auth.switchyard_forward_auth
       require_auth_for_metrics_endpoint: true
       priority_reservation:
         prior1: 0.50

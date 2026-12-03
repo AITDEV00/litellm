@@ -1,0 +1,54 @@
+---
+# Prod-only NetworkPolicy: switchyard-prod
+#
+# The namespace has no default-deny, so without this every pod in the cluster
+# could reach the router. Restrict ingress to the prod gateway, its only
+# caller, and egress to that same gateway plus DNS. Switchyard has no other
+# dependency: it does not talk to providers, the database, or the API server.
+#
+# `kube-dns` is selected by namespace + label rather than by IP because the
+# cluster's Service CIDR is not pinned in these manifests.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: switchyard-prod
+  namespace: adeo-litellm
+  labels:
+    app: switchyard-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: switchyard-prod
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: litellm-proxy
+      ports:
+        - protocol: TCP
+          port: 8800
+  egress:
+    # Back to the prod gateway for the concrete child model calls.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: litellm-proxy
+      ports:
+        - protocol: TCP
+          port: 4000
+    # Cluster DNS, needed to resolve the gateway's Service name.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

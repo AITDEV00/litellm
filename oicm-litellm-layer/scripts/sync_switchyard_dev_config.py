@@ -46,6 +46,9 @@ TOML_SOURCE: Final = _LAYER_ROOT / "deploy" / "dev" / "switchyard" / "switchyard
 TOML_CONFIGMAP: Final = _LAYER_ROOT / "deploy" / "dev" / "switchyard" / "configmap.yaml"
 TOML_KEY: Final = "switchyard.toml"
 
+PROD_TOML_SOURCE: Final = _LAYER_ROOT / "deploy" / "prod" / "switchyard" / "switchyard.toml"
+PROD_TOML_CONFIGMAP: Final = _LAYER_ROOT / "deploy" / "prod" / "switchyard" / "configmap.yaml"
+
 _INDENT: Final = "    "
 
 # YAML's literal block style clips the block to at most one trailing newline, so
@@ -133,6 +136,11 @@ def expected_toml_block() -> tuple[str, str]:
     return _header(source), encode_block_scalar(source)
 
 
+def expected_prod_toml_block() -> tuple[str, str]:
+    source = PROD_TOML_SOURCE.read_text()
+    return _header(source), encode_block_scalar(source)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -144,11 +152,13 @@ def main(argv: list[str] | None = None) -> int:
 
     hook_text = HOOKS_CONFIGMAP.read_text()
     toml_text = TOML_CONFIGMAP.read_text()
+    prod_toml_text = PROD_TOML_CONFIGMAP.read_text()
 
     stale: list[str] = []
     for path, text, (header, body), key in (
         (HOOKS_CONFIGMAP, hook_text, expected_hook_block(), HOOK_KEY),
         (TOML_CONFIGMAP, toml_text, expected_toml_block(), TOML_KEY),
+        (PROD_TOML_CONFIGMAP, prod_toml_text, expected_prod_toml_block(), TOML_KEY),
     ):
         # The header is part of the contract, not cosmetic: `|` clips trailing
         # newlines and `|+` keeps them, so a header that does not match the body's
@@ -171,10 +181,10 @@ def main(argv: list[str] | None = None) -> int:
 
     hook_header, hook_body = expected_hook_block()
     toml_header, toml_body = expected_toml_block()
-    HOOKS_CONFIGMAP.write_text(
-        rewrite_block(hook_text, HOOK_KEY, hook_body, hook_header)
-    )
+    prod_toml_header, prod_toml_body = expected_prod_toml_block()
+    HOOKS_CONFIGMAP.write_text(rewrite_block(hook_text, HOOK_KEY, hook_body, hook_header))
     TOML_CONFIGMAP.write_text(rewrite_block(toml_text, TOML_KEY, toml_body, toml_header))
+    PROD_TOML_CONFIGMAP.write_text(rewrite_block(prod_toml_text, TOML_KEY, prod_toml_body, prod_toml_header))
     for entry in stale:
         print(f"rewrote {entry}")
     return 0

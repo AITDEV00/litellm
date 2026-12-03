@@ -39,11 +39,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
 
-SWITCHYARD_SERVICE: Final = "switchyard-dev"
+SWITCHYARD_DEV_SERVICE: Final = "switchyard-dev"
+SWITCHYARD_PROD_SERVICE: Final = "switchyard-prod"
 SWITCHYARD_NAMESPACE: Final = "adeo-litellm"
 SWITCHYARD_PORT: Final = 8800
 
 _MASTER_KEY_SECRET: Final = "litellm-master-key-dev"
+_PROD_MASTER_KEY_SECRET: Final = "litellm-master-key"
 _MASTER_KEY_DATA_KEY: Final = "master-key"
 
 
@@ -59,21 +61,19 @@ MODELS: Final = (
     SwitchyardModel(
         model_name="adeo/auto",
         description=(
-            "Dev-only Switchyard stage cascade. Zero-priced orchestration facade: "
+            "Switchyard stage cascade. Zero-priced orchestration facade: "
             "the concrete child completion is what costs money."
         ),
     ),
 )
 
 
-def _api_base() -> str:
-    return (
-        f"http://{SWITCHYARD_SERVICE}.{SWITCHYARD_NAMESPACE}.svc.cluster.local"
-        f":{SWITCHYARD_PORT}/v1"
-    )
+def _api_base(prod: bool = False) -> str:
+    service = SWITCHYARD_PROD_SERVICE if prod else SWITCHYARD_DEV_SERVICE
+    return f"http://{service}.{SWITCHYARD_NAMESPACE}.svc.cluster.local:{SWITCHYARD_PORT}/v1"
 
 
-def model_payload(model: SwitchyardModel) -> dict:
+def model_payload(model: SwitchyardModel, *, prod: bool = False) -> dict:
     """The exact `/model/new` body for one route group.
 
     Zero custom prices are load-bearing, not cosmetic: they are what makes
@@ -84,7 +84,7 @@ def model_payload(model: SwitchyardModel) -> dict:
         "model_name": model.model_name,
         "litellm_params": {
             "model": f"openai_like/{model.model_name}",
-            "api_base": _api_base(),
+            "api_base": _api_base(prod=prod),
             "input_cost_per_token": 0.0,
             "output_cost_per_token": 0.0,
             "stream_timeout": 600,
@@ -94,8 +94,8 @@ def model_payload(model: SwitchyardModel) -> dict:
     }
 
 
-def _master_key() -> str:
-    """Read the dev master key from its Secret without printing it."""
+def _master_key(secret_name: str = _MASTER_KEY_SECRET) -> str:
+    """Read the master key from its Secret without printing it."""
     result = subprocess.run(
         [
             "kubectl",
@@ -103,7 +103,7 @@ def _master_key() -> str:
             SWITCHYARD_NAMESPACE,
             "get",
             "secret",
-            _MASTER_KEY_SECRET,
+            secret_name,
             "-o",
             f"jsonpath={{.data.{_MASTER_KEY_DATA_KEY}}}",
         ],
@@ -138,10 +138,8 @@ class GatewayAdmin:
         info = self.send(self.base, self.key, "/model/info", method="GET", body=None)
         return list(info.get("data") or [])
 
-    def create(self, model: SwitchyardModel) -> str | None:
-        created = self.send(
-            self.base, self.key, "/model/new", method="POST", body=model_payload(model)
-        )
+    def create(self, model: SwitchyardModel, *, prod: bool = False) -> str | None:
+        created = self.send(self.base, self.key, "/model/new", method="POST", body=model_payload(model, prod=prod))
         return (created.get("model_info") or {}).get("id") or created.get("model_id")
 
     def delete(self, model_id: str) -> None:
@@ -176,17 +174,17 @@ def _delete_all(admin: GatewayAdmin, model: SwitchyardModel) -> int:
     return removed
 
 
-def _matches_wanted(entry: dict, model: SwitchyardModel) -> bool:
+def _matches_wanted(entry: dict, model: SwitchyardModel, *, prod: bool = False) -> bool:
     """Whether an existing row already declares the params this script would write."""
     params = entry.get("litellm_params") or {}
-    wanted = model_payload(model)["litellm_params"]
+    wanted = model_payload(model, prod=prod)["litellm_params"]
     return all(params.get(name) == value for name, value in wanted.items())
 
 
-def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool) -> int:
+def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool, prod: bool = False) -> int:
     """Create, keep, or replace one row; returns the process exit code for it."""
     existing = _find_existing(admin, model)
-    if len(existing) == 1 and _matches_wanted(existing[0], model):
+    if len(existing) == 1 and _matches_wanted(existing[0], model, prod=prod):
         model_id = (existing[0].get("model_info") or {}).get("id")
         print(f"{model.model_name} already registered as wanted (model_id={model_id})")
         return 0
@@ -210,7 +208,7 @@ def sync_model(admin: GatewayAdmin, model: SwitchyardModel, *, replace: bool) ->
             return 1
         print(f"removed {removed} stale {model.model_name} registration(s)")
 
-    model_id = admin.create(model)
+    model_id = admin.create(model, prod=prod)
     print(f"created {model.model_name} (model_id={model_id})")
     return 0
 
@@ -233,13 +231,19 @@ def main(
         help="delete an existing registration that differs before creating the wanted one",
     )
     parser.add_argument(
+        "--prod",
+        action="store_true",
+        help="register on the prod gateway: reads the prod master-key Secret",
+    )
+    parser.add_argument(
         "--key",
         default=os.environ.get("LITELLM_MASTER_KEY"),
-        help="master key; defaults to reading the dev Secret",
+        help="master key; defaults to reading the dev Secret (prod Secret with --prod)",
     )
     args = parser.parse_args(argv)
 
-    admin = GatewayAdmin(base=args.base, key=args.key or _master_key(), send=transport)
+    secret = _PROD_MASTER_KEY_SECRET if args.prod else _MASTER_KEY_SECRET
+    admin = GatewayAdmin(base=args.base, key=args.key or _master_key(secret), send=transport)
 
     if args.delete:
         for model in MODELS:
@@ -249,7 +253,10 @@ def main(
 
     # Every row is attempted: a failure on one route must not silently leave the
     # other half-registered and reported as success, so the worst code wins.
-    return max((sync_model(admin, model, replace=args.replace) for model in MODELS), default=0)
+    return max(
+        (sync_model(admin, model, replace=args.replace, prod=args.prod) for model in MODELS),
+        default=0,
+    )
 
 
 if __name__ == "__main__":
