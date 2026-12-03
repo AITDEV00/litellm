@@ -360,7 +360,8 @@ registration stamp also advertised a union of the leaves'
 `supported_openai_params` rather than what every fallback leaf and the
 facade itself can honor. Fork commit `0935ffcf53` (image
 `v0.4.0-0935ffc@sha256:5e2a51148a5b3f6793868105b0cf36e35fe58e54a06054fb8068a936a905de46`)
-closes both, promoted to prod without rebuild after dev validation.
+deploys the routing fix and narrows the stamped parameters. The remaining
+semantic limitations of the parameter list are described below.
 
 The modality fix follows the architecture instead of adding a parallel
 loop: `RuntimeModels` (already `Arc`-shared between every algorithm's
@@ -371,11 +372,15 @@ set. The cascade's fallback construction calls the new
 `Driver::eligible_models_for`, so the ordered candidate list never
 contains a target the request's modality excludes. The host's `run()`
 filters `outcome.selected_model_ids` through
-`RuntimeModels::filter_request_targets` before the completion walk, so a
-misbehaving or custom algorithm cannot have an excluded target served
-either, buffered or streamed. And a request whose eligible set is empty
-after recovery fails with the original error instead of stranding the
-turn. Text turns keep the full candidate list everywhere.
+`RuntimeModels::filter_request_targets` before the completion walk, so an
+excluded target in the selected completion candidate list is not served,
+buffered or streamed. Algorithm-owned routing-time model calls have a
+separate `serve()` path without this candidate filter. The configured
+three-leaf cascade does not issue its completion answers through that path:
+the modality gate selects an eligible tier and the clef judge uses the
+separate decision client. This change therefore proves protection for the
+selected completion path, not a universal guard for every algorithm-owned
+routing-time call. Text turns keep the full candidate list everywhere.
 
 Mutation evidence, from the reviewer's requested check (reinstate the
 unconditional `Category::Any` append, then remove the host filter, then
@@ -394,10 +399,10 @@ the filter. Restored, all 19 suites across the three crates are green
 New tests cover the reviewer's six cases: a 503/context-window failure on
 the first vision leaf skips the text-only leaf (buffered and streaming,
 through the real `run()` loop including a wiremock-backed transport 503),
-text requests keep the full original fallback chain, a reasoner-only
-vision chain offers only reasoner candidates, and no execution path can
-restore an ineligible target because the host filter applies to whatever
-the algorithm produced.
+text requests keep the full original fallback chain, and a reasoner-only
+vision chain offers only reasoner candidates. The host filter keeps an
+ineligible target out of the selected completion candidates even if the
+algorithm offered one.
 
 The parameter stamp changed from the union of leaf lists to their
 intersection, minus what the facade itself cannot accept: live probes on
@@ -410,8 +415,18 @@ on the parent row even though every leaf integration lists it;
 `reasoning_effort` stays, forwarded unchanged on every leaf (re-verified
 live on both environments after the redeploy). `allowed_openai_params`
 stays `["reasoning_effort"]`, which remains exactly the one value the
-openai_like gate needs beyond its built-in list. Both gateways were
-re-registered with `--replace` (dev model_id
+openai_like gate needs beyond its built-in list. The 32-field registry is
+therefore not a guarantee that every leaf honors each option.
+`modalities=["text"]` and a `web_search_options` probe prove request
+pass-through on those calls, not native modality or live web-search support;
+parent `supports_web_search` remains false. Target-dependent `audio`,
+`modalities`, web search, legacy `functions`, `logit_bias` and `logprobs`
+need per-leaf behavioral validation before they can be advertised as
+supported features. They remain in the transport list pending that audit.
+`reasoning_effort_levels` also controls the effort picker, not pre-routing
+validation of an arbitrary caller-supplied effort value.
+
+Both gateways were re-registered with `--replace` (dev model_id
 `8e5f4e2e-cdc7-44a7-96a1-4c009be208c4`, prod model_id
 `a2296325-078e-498a-ad60-bc1c1064e895`) and both gateway deployments
 restarted per the quirk rule; all replicas then serve the 32-param stamp

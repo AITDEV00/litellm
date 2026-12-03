@@ -62,8 +62,10 @@ would misread it.
 
 `adeo/auto` accepts `reasoning_effort` and passes it through to whichever
 leaf serves the turn. The advertised set is the intersection every leaf
-accepts: `low`, `medium`, `high`. Send an effort outside that set and the
-gateway rejects it before routing.
+accepts: `low`, `medium`, `high`. Use one of these values. The advertised
+set controls the effort picker; it is not a pre-routing value validator.
+An unrecognized value goes through routing and may be rejected by the
+selected leaf.
 
 ```bash
 curl -s https://litellm.ecouncil.ae/v1/chat/completions \
