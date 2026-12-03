@@ -63,9 +63,7 @@ class DiscoveryHTTPClient:
         self._read_timeout = read_timeout
         self._max_response_bytes = max_response_bytes
         self._semaphore = asyncio.Semaphore(max_concurrency)
-        self._http = AsyncHTTPHandler(
-            timeout=httpx.Timeout(read_timeout, connect=connect_timeout)
-        )
+        self._http = AsyncHTTPHandler(timeout=httpx.Timeout(read_timeout, connect=connect_timeout))
 
     async def get_json(self, target: DiscoveryTarget, path: str) -> dict[str, object]:
         url = _join_url(target.api_base, path)

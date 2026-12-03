@@ -59,7 +59,7 @@ class PyannoteDiarizationConfig(BaseDiarizationConfig):
     def _serving_model_id(self, model: str) -> str:
         stripped = model
         while stripped.startswith(self.PROVIDER_PREFIX):
-            stripped = stripped[len(self.PROVIDER_PREFIX):]
+            stripped = stripped[len(self.PROVIDER_PREFIX) :]
         return f"{self.PROVIDER_PREFIX}{stripped}"
 
     def transform_diarization_request(

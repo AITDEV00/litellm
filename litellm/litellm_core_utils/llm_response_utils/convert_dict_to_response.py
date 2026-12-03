@@ -930,7 +930,9 @@ def convert_to_model_response_object(
 
             return hydrate_transcription_response(
                 response_object=response_object,
-                model_response=model_response_object if isinstance(model_response_object, TranscriptionResponse) else None,
+                model_response=model_response_object
+                if isinstance(model_response_object, TranscriptionResponse)
+                else None,
                 hidden_params=hidden_params,
                 response_headers=_response_headers,
             )

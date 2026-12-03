@@ -139,9 +139,7 @@ async def oicm_status_reports(
     rows = await asyncio.gather(*writes)
     saved = sum(1 for r in rows if r is not None)
     if saved != len(batch.reports):
-        verbose_proxy_logger.warning(
-            "oicm status-reports: saved %d/%d rows", saved, len(batch.reports)
-        )
+        verbose_proxy_logger.warning("oicm status-reports: saved %d/%d rows", saved, len(batch.reports))
     return {"saved": saved, "received": len(batch.reports)}
 
 
@@ -182,7 +180,5 @@ async def oicm_heartbeats(
     rows = await asyncio.gather(*writes)
     saved = sum(1 for r in rows if r is not None)
     if saved != len(batch.heartbeats):
-        verbose_proxy_logger.warning(
-            "oicm heartbeats: saved %d/%d rows", saved, len(batch.heartbeats)
-        )
+        verbose_proxy_logger.warning("oicm heartbeats: saved %d/%d rows", saved, len(batch.heartbeats))
     return {"saved": saved, "received": len(batch.heartbeats)}

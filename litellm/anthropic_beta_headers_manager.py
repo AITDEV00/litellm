@@ -197,6 +197,7 @@ def _load_beta_headers_config() -> dict:
 
         return _BETA_HEADERS_CONFIG
 
+
 async def aload_beta_headers_config() -> None:
     if _BETA_HEADERS_CONFIG is None:
         await asyncio.get_running_loop().run_in_executor(_BETA_HEADERS_CONFIG_LOADER, _load_beta_headers_config)

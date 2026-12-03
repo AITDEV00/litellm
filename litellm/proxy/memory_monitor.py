@@ -36,9 +36,7 @@ if not monitor_logger.handlers:
     # Python's last-resort handler (WARNING+). Attach an explicit stdout
     # handler so samples reach container logs (and Loki) without --detailed_debug.
     _monitor_handler: Final = logging.StreamHandler()
-    _monitor_handler.setFormatter(
-        logging.Formatter("%(levelname)s:%(name)s:%(message)s")
-    )
+    _monitor_handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
     monitor_logger.addHandler(_monitor_handler)
 monitor_logger.propagate = False
 
@@ -223,9 +221,7 @@ class MemoryMonitor:
 
                     tracemalloc.stop()
                 except Exception as stop_err:  # noqa: BLE001 - releasing the tracer must never crash the proxy
-                    monitor_logger.warning(
-                        "%s tracemalloc.stop() failed: %s", _MONITOR_LOG_PREFIX, stop_err
-                    )
+                    monitor_logger.warning("%s tracemalloc.stop() failed: %s", _MONITOR_LOG_PREFIX, stop_err)
             self._attribution_running = False
 
 

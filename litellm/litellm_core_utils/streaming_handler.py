@@ -399,9 +399,9 @@ class CustomStreamWrapper:
 
         self._post_streaming_hooks: list | None = None
 
-        _request_id: Final = (
-            self.logging_obj.model_call_details.get("id") if self.logging_obj else None
-        ) or (self.response_id or str(uuid.uuid4()))
+        _request_id: Final = (self.logging_obj.model_call_details.get("id") if self.logging_obj else None) or (
+            self.response_id or str(uuid.uuid4())
+        )
         self._stream_tracer = begin_trace(
             request_id=_request_id,
             model=self.model or "",
@@ -2380,9 +2380,7 @@ class CustomStreamWrapper:
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except httpx.TimeoutException as e:  # if httpx read timeout error occues
             if self._stream_tracer is not None:
-                self._stream_tracer.record_end(
-                    "upstream_timeout", error_type=type(e).__name__, error_msg=str(e)[:500]
-                )
+                self._stream_tracer.record_end("upstream_timeout", error_type=type(e).__name__, error_msg=str(e)[:500])
             traceback_exception = traceback.format_exc()
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
@@ -2396,9 +2394,7 @@ class CustomStreamWrapper:
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
             if self._stream_tracer is not None:
-                self._stream_tracer.record_end(
-                    "provider_error", error_type=type(e).__name__, error_msg=str(e)[:500]
-                )
+                self._stream_tracer.record_end("provider_error", error_type=type(e).__name__, error_msg=str(e)[:500])
             if self.received_finish_reason is None:
                 await self.aclose()
                 self._log_stream_failure_and_raise(e)
@@ -2406,9 +2402,7 @@ class CustomStreamWrapper:
         except Exception as e:
             await self.aclose()
             if self._stream_tracer is not None:
-                self._stream_tracer.record_end(
-                    "stream_error", error_type=type(e).__name__, error_msg=str(e)[:500]
-                )
+                self._stream_tracer.record_end("stream_error", error_type=type(e).__name__, error_msg=str(e)[:500])
             self._log_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":

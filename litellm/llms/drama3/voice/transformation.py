@@ -17,11 +17,7 @@ _UPLOAD_FORM_KEYS: tuple[str, ...] = ("consent", "ref_text", "speaker_descriptio
 
 
 def _resolve_upload_name(voice_data: dict[str, Any]) -> str:
-    name = (
-        voice_data.get("name")
-        or voice_data.get("voice_id")
-        or voice_data.get("speaker")
-    )
+    name = voice_data.get("name") or voice_data.get("voice_id") or voice_data.get("speaker")
     if name is None:
         from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
@@ -48,10 +44,7 @@ def _resolve_upload_audio(
 
         raise BaseLLMException(
             status_code=400,
-            message=(
-                "'ref_audio' is required for Drama 3 voice registration. "
-                "Provide the reference audio file."
-            ),
+            message=("'ref_audio' is required for Drama 3 voice registration. Provide the reference audio file."),
             headers={},
         )
     if isinstance(audio, tuple):
@@ -91,9 +84,7 @@ class Drama3VoiceConfig(Drama3ModelInfo, BaseVoiceConfig):
     # read-by-id or write-by-id API, so the route seam rejects an explicitly
     # drama3-scoped get/list/create/update_profile with a 400 instead of
     # letting it fall into the register branch below.
-    SUPPORTED_VOICE_ACTIONS: frozenset[str] = frozenset(
-        {"register", "list", "delete_profile"}
-    )
+    SUPPORTED_VOICE_ACTIONS: frozenset[str] = frozenset({"register", "list", "delete_profile"})
 
     def validate_environment(
         self,

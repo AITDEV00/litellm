@@ -49,9 +49,7 @@ def load_config_from_env() -> RustFSConfig:
     if not secret_key:
         missing.append("RUSTFS_SECRET_KEY")
     if missing:
-        raise RuntimeError(
-            f"client_distribution: missing env vars: {', '.join(missing)}"
-        )
+        raise RuntimeError(f"client_distribution: missing env vars: {', '.join(missing)}")
 
     return RustFSConfig(
         endpoint_url=endpoint_url,
@@ -93,6 +91,3 @@ def normalize_key(path: str) -> str:
     if not parts:
         raise ValueError("empty path after normalization")
     return "/".join(parts)
-
-
-

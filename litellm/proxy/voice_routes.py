@@ -67,13 +67,16 @@ if TYPE_CHECKING:
     class _RouterLike(Protocol):
         """The slice of the router the voice seam reads: its deployments."""
 
-        model_list: Final[list[dict[str, Any]]]  # mutable-ok: the Router's own model_list is a genuinely mutable list; the Protocol only describes the attribute, it does not own it
+        model_list: Final[
+            list[dict[str, Any]]
+        ]  # mutable-ok: the Router's own model_list is a genuinely mutable list; the Protocol only describes the attribute, it does not own it
 
         def get_routable_deployments(
             self,
             model: str,
             request_kwargs: Mapping[str, object] | None = None,
         ) -> tuple[DeploymentTypedDict, ...]: ...
+
 
 _VOICE_DATA_KEYS = frozenset(
     {
@@ -201,7 +204,9 @@ def _explicit_voice_deployments(
     does not recognize the name, and its ordinary unknown-model error is the correct
     answer; this seam must not invent one.
     """
-    request_kwargs: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: add_user_api_key_auth_to_request_metadata writes the metadata bucket in place
+    request_kwargs: Final[dict[str, object]] = {
+        "metadata": {}
+    }  # mutable-ok: add_user_api_key_auth_to_request_metadata writes the metadata bucket in place
     LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
         data=request_kwargs,
         user_api_key_dict=user_api_key_dict,

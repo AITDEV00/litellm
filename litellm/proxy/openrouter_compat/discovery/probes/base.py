@@ -36,9 +36,7 @@ class BaseProbe(Generic[T]):
         try:
             data = await self._fetch(target)
             latency = (time.monotonic() - start) * 1000
-            return ProbeResult(
-                success=True, data=data, probe=self.name, latency_ms=latency
-            )
+            return ProbeResult(success=True, data=data, probe=self.name, latency_ms=latency)
         except DiscoveryError as exc:
             latency = (time.monotonic() - start) * 1000
             return ProbeResult(

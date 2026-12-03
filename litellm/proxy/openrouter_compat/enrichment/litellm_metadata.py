@@ -62,9 +62,7 @@ class LiteLLMMetadataEnricher:
         return logical_model.model_copy(update={"identity": identity})
 
     @staticmethod
-    def _enrich_identity(
-        identity: ModelIdentity, registry: ModelInfo
-    ) -> ModelIdentity:
+    def _enrich_identity(identity: ModelIdentity, registry: ModelInfo) -> ModelIdentity:
         display_name = identity.display_name
         if not display_name:
             registry_name = registry.get("model_name") or identity.upstream_model_id

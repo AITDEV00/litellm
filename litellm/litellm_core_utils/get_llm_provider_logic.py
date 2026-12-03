@@ -670,7 +670,9 @@ def _get_openai_compatible_provider_info(
     elif custom_llm_provider == "nvidia_nim":
         # nvidia_nim is openai compatible, we just need to set this to custom_openai and have the api_base be https://api.endpoints.anyscale.com/v1
         explicit_nim_base: Final = api_base or get_secret("NVIDIA_NIM_API_BASE")
-        api_base = explicit_nim_base or "https://integrate.api.nvidia.com/v1"  # rebind-ok: mirrors sibling provider branches
+        api_base = (
+            explicit_nim_base or "https://integrate.api.nvidia.com/v1"
+        )  # rebind-ok: mirrors sibling provider branches
         # An explicit api_base means a self-hosted NIM server, which may serve
         # with no auth at all (the same no-key contract the hosted_vllm configs
         # give in-cluster pods); the OpenAI SDK client refuses to construct

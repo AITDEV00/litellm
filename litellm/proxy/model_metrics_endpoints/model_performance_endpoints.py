@@ -419,11 +419,7 @@ async def _fetch_prometheus_performance(
             if not mid:
                 continue
             series_by_id.setdefault(mid, {})[series_name] = _parse_range_result([entry])
-            name = (
-                labels.get("litellm_model_name", "")
-                or labels.get("requested_model", "")
-                or labels.get("model", "")
-            )
+            name = labels.get("litellm_model_name", "") or labels.get("requested_model", "") or labels.get("model", "")
             if name and mid not in model_id_to_name:
                 model_id_to_name[mid] = name
 

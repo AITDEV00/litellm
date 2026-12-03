@@ -35,18 +35,14 @@ class PricingResolver:
     def resolve(self, logical_model: AggregatedModel) -> Pricing | None:
         return self.resolve_for_deployments(logical_model.deployments)
 
-    def resolve_for_deployments(
-        self, deployments: list[DiscoveredDeploymentModel]
-    ) -> Pricing | None:
+    def resolve_for_deployments(self, deployments: list[DiscoveredDeploymentModel]) -> Pricing | None:
         """Resolve pricing for one deployment's own facts, then the fallback."""
         resolved = self._resolve_deployment(deployments)
         if resolved is not None:
             return resolved
         return self._resolve_unknown()
 
-    def _resolve_deployment(
-        self, deployments: list[DiscoveredDeploymentModel]
-    ) -> Pricing | None:
+    def _resolve_deployment(self, deployments: list[DiscoveredDeploymentModel]) -> Pricing | None:
         for deployment in deployments:
             # Prefer explicit per-deployment model_info pricing carried through
             # discovery. These override the registry because they reflect the
@@ -72,9 +68,7 @@ class PricingResolver:
     def _resolve_from_model_info(model_info: dict[str, object]) -> Pricing | None:
         in_cost = model_info.get("input_cost_per_token")
         out_cost = model_info.get("output_cost_per_token")
-        if not isinstance(in_cost, (int, float)) or not isinstance(
-            out_cost, (int, float)
-        ):
+        if not isinstance(in_cost, (int, float)) or not isinstance(out_cost, (int, float)):
             return None
         if in_cost < 0 or out_cost < 0:
             return None

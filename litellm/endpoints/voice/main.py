@@ -115,7 +115,7 @@ def create_voice(
 
     if voice_provider_config is None:
         raise litellm.BadRequestError(
-            message="Voice management is not supported for provider={}".format(resolved_custom_llm_provider),
+            message=f"Voice management is not supported for provider={resolved_custom_llm_provider}",
             model=model,
             llm_provider=resolved_custom_llm_provider,
         )
@@ -125,12 +125,13 @@ def create_voice(
     # decides whether this call can serve it. Reject before the transformation
     # or any vendor HTTP is attempted, naming the resolved provider the same way
     # the proxy guard does.
-    voice_action: Final[str] = cast(str, voice_data.get("action", "register"))  # cast-ok: voice_data values are Any at this seam; the action key holds the literal action string
+    voice_action: Final[str] = cast(
+        str, voice_data.get("action", "register")
+    )  # cast-ok: voice_data values are Any at this seam; the action key holds the literal action string
     if voice_action not in voice_provider_config.SUPPORTED_VOICE_ACTIONS:
         raise litellm.BadRequestError(
             message=(
-                "Model '{}' (provider '{}') does not support the '{}' voice action. "
-                "Supported actions: {}.".format(
+                "Model '{}' (provider '{}') does not support the '{}' voice action. Supported actions: {}.".format(
                     model,
                     resolved_custom_llm_provider,
                     voice_action,
@@ -253,7 +254,7 @@ def script(
     )
     if text_to_speech_provider_config is None:
         raise litellm.BadRequestError(
-            message="Script synthesis is not supported for provider={}".format(resolved_custom_llm_provider),
+            message=f"Script synthesis is not supported for provider={resolved_custom_llm_provider}",
             model=resolved_model,
             llm_provider=resolved_custom_llm_provider,
         )

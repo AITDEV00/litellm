@@ -133,9 +133,7 @@ def resolve_priority_weights(
     weights: Final = {name: convert_priority_to_percent(value, model_info) for name, value in reservations.items()}
     total_weight: Final = sum(weights.values())
     normalized: Final = (
-        {name: weight / total_weight for name, weight in weights.items()}
-        if total_weight > 1.0
-        else weights
+        {name: weight / total_weight for name, weight in weights.items()} if total_weight > 1.0 else weights
     )
     return normalized, default_priority
 

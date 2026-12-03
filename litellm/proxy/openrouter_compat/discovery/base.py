@@ -15,14 +15,9 @@ TRaw = TypeVar("TRaw", bound=UpstreamDTO)
 class BaseDiscoveryAdapter(ABC, Generic[TRaw]):
     runtime_kind: str = "unknown"
 
-    async def discover(
-        self, target: DiscoveryTarget, logical_model_name: str
-    ) -> list[DiscoveredDeploymentModel]:
+    async def discover(self, target: DiscoveryTarget, logical_model_name: str) -> list[DiscoveredDeploymentModel]:
         raw_models = await self.discover_models(target)
-        return [
-            self.normalize_model(target, logical_model_name, raw)
-            for raw in raw_models
-        ]
+        return [self.normalize_model(target, logical_model_name, raw) for raw in raw_models]
 
     @abstractmethod
     async def discover_models(self, target: DiscoveryTarget) -> list[TRaw]:

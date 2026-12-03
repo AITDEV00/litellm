@@ -532,15 +532,15 @@ BAKED_PRESETS: Final[dict[str, str]] = {
     "codex": json.dumps(
         {
             "config": (
-                "model_provider = \"adeo-litellm\"\n"
-                "model = \"__DEFAULT_MODEL__\"\n"
-                "model_reasoning_effort = \"high\"\n"
+                'model_provider = "adeo-litellm"\n'
+                'model = "__DEFAULT_MODEL__"\n'
+                'model_reasoning_effort = "high"\n'
                 "model_context_window = __DEFAULT_MODEL_CONTEXT__\n"
                 "\n"
                 "[model_providers.adeo-litellm]\n"
-                "name = \"ADEO LiteLLM\"\n"
-                "base_url = \"__BASE_URL__\"\n"
-                "wire_api = \"responses\"\n"
+                'name = "ADEO LiteLLM"\n'
+                'base_url = "__BASE_URL__"\n'
+                'wire_api = "responses"\n'
                 "requires_openai_auth = true"
             ),
             "auth": {"OPENAI_API_KEY": "__API_KEY__"},
@@ -640,6 +640,7 @@ class MirrorManifest:
     max_output_tokens: int = _DEFAULT_MAX_OUTPUT_TOKENS
     harnesses: tuple[HarnessPreset, ...] = field(default=())
     platforms: tuple[PlatformTarget, ...] = field(default=())
+
     def to_context(self, base_url: str) -> dict[str, object]:
         """Build the Jinja2 render context for this manifest + gateway."""
         return {
@@ -724,9 +725,7 @@ def _harnesses_from_json(raw: object) -> tuple[HarnessPreset, ...]:
         return ()
     if not isinstance(raw, dict):
         raise ValueError("manifest 'harnesses' must be an object")
-    return tuple(
-        _parse_harness_preset(harness, entry) for harness, entry in raw.items()
-    )
+    return tuple(_parse_harness_preset(harness, entry) for harness, entry in raw.items())
 
 
 def _parse_harness_preset(harness: str, entry: object) -> HarnessPreset:
@@ -749,9 +748,7 @@ def _artifacts_from_json(raw: object) -> dict[str, dict[str, str]]:
     """Validate the cc_switch_artifacts map: target -> {file, sha256}."""
     if not isinstance(raw, dict):
         raise ValueError("manifest 'cc_switch_artifacts' must be an object")
-    return {
-        target: _parse_artifact(target, entry) for target, entry in raw.items()
-    }
+    return {target: _parse_artifact(target, entry) for target, entry in raw.items()}
 
 
 def _parse_artifact(target: str, entry: object) -> dict[str, str]:

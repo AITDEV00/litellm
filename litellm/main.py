@@ -8381,7 +8381,9 @@ async def amoderation(
 
 
 @client
-async def atranscription(*args, **kwargs) -> NonStreamingNativeAudioResult | NativeAudioStreamResult | SyncNativeTranscriptionStream:
+async def atranscription(
+    *args, **kwargs
+) -> NonStreamingNativeAudioResult | NativeAudioStreamResult | SyncNativeTranscriptionStream:
     """
     Calls openai + azure whisper endpoints.
 

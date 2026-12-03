@@ -257,7 +257,9 @@ class SourceStore:
                 mcp_path=value.path,
             )
             await tx.execute_raw(
-                'INSERT INTO "OicmMcpSource" (' + SOURCE_COLUMNS + ") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                'INSERT INTO "OicmMcpSource" ('
+                + SOURCE_COLUMNS
+                + ") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
                 row.source_id,
                 row.tenant,
                 row.key,

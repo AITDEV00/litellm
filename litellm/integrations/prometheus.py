@@ -3294,9 +3294,7 @@ class PrometheusLogger(DeploymentInFlightMetricsMixin, CustomLogger):
                 self._release_deployment_in_flight(
                     model_id=label_model_id,
                     call_id=str(
-                        standard_logging_payload.get("litellm_call_id")
-                        or _litellm_params.get("litellm_call_id")
-                        or ""
+                        standard_logging_payload.get("litellm_call_id") or _litellm_params.get("litellm_call_id") or ""
                     ),
                 )
         except Exception as e:

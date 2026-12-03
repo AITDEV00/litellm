@@ -1007,7 +1007,10 @@ class RouteChecks:
         """
         if RouteChecks.is_llm_api_route(route=route):
             llm_route_method: Final = RouteChecks.get_request_method(request) or "POST"
-            if llm_route_method in RouteChecks._SAFE_HTTP_METHODS and route not in RouteChecks._VIEWER_BLOCKED_LLM_GET_ROUTES:
+            if (
+                llm_route_method in RouteChecks._SAFE_HTTP_METHODS
+                and route not in RouteChecks._VIEWER_BLOCKED_LLM_GET_ROUTES
+            ):
                 return
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

@@ -82,9 +82,7 @@ class Drama3TextToSpeechConfig(Drama3ModelInfo, BaseTextToSpeechConfig):
 
         extra_body = optional_params.pop("extra_body", None)
         if isinstance(extra_body, dict):
-            mapped_params.update(
-                {k: v for k, v in extra_body.items() if v is not None}
-            )
+            mapped_params.update({k: v for k, v in extra_body.items() if v is not None})
 
         if kwargs is not None:
             for key, value in kwargs.items():

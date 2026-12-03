@@ -118,8 +118,7 @@ class OpenRouterEndpointsMapper:
             name=logical_model_name,
             created=0,
             description=(
-                f"{logical_model_name} has no discoverable deployment; "
-                "discovery produced no usable endpoint."
+                f"{logical_model_name} has no discoverable deployment; discovery produced no usable endpoint."
             ),
             architecture=self._response_architecture(),
             endpoints=(),

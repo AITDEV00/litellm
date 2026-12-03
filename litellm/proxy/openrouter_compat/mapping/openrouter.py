@@ -150,7 +150,9 @@ class OpenRouterModelMapper:
         custom: Final = frozenset(public for native, public in custom_paths if native in routes)
         return sorted(
             custom.union(
-                path for field, path, _ in ROUTE_TO_API_CAPABILITY if any(getattr(d.api_capabilities, field) for d in model.deployments)
+                path
+                for field, path, _ in ROUTE_TO_API_CAPABILITY
+                if any(getattr(d.api_capabilities, field) for d in model.deployments)
             )
         )
 

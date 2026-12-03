@@ -17,9 +17,7 @@ _LITELLM_FIELD_MAP: dict[str, str] = {
 class CapabilityEnricher:
     """Fill unknown model capabilities from litellm's registry when known."""
 
-    def enrich(
-        self, logical_model: AggregatedModel
-    ) -> AggregatedModel:
+    def enrich(self, logical_model: AggregatedModel) -> AggregatedModel:
         if not logical_model.deployments:
             return logical_model
         registry = find_registry_model(logical_model.deployments)

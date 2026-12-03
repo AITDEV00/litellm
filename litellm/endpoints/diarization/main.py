@@ -114,7 +114,7 @@ def diarize(
 
     if diarization_provider_config is None:
         raise litellm.BadRequestError(
-            message="Diarization is not supported for provider={}".format(resolved_custom_llm_provider),
+            message=f"Diarization is not supported for provider={resolved_custom_llm_provider}",
             model=model,
             llm_provider=resolved_custom_llm_provider,
         )

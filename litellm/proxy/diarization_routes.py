@@ -97,11 +97,7 @@ async def diarize(
     data: Dict = {}
     try:
         form_data = await get_form_data(request)
-        data = {
-            key: value
-            for key, value in form_data.items()
-            if key != "file" and key in _KNOWN_LITELLM_PARAMS
-        }
+        data = {key: value for key, value in form_data.items() if key != "file" and key in _KNOWN_LITELLM_PARAMS}
 
         data = await add_litellm_data_to_request(
             data=data,
@@ -141,11 +137,7 @@ async def diarize(
             file_upload.content_type or "audio/wav",
         )
 
-        form_fields = {
-            key: value
-            for key, value in form_data.items()
-            if key not in ("file", "model")
-        }
+        form_fields = {key: value for key, value in form_data.items() if key not in ("file", "model")}
 
         data = await proxy_server_mod.proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict, data=data, call_type="adiarize"
@@ -184,8 +176,8 @@ async def diarize(
 
         asyncio.create_task(
             proxy_server_mod.proxy_logging_obj.update_request_status(
-            litellm_call_id=data.get("litellm_call_id", ""), status="success"
-        )
+                litellm_call_id=data.get("litellm_call_id", ""), status="success"
+            )
         )
 
         if isinstance(response, dict):
@@ -197,8 +189,6 @@ async def diarize(
         await proxy_server_mod.proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
         )
-        verbose_proxy_logger.error(
-            "litellm.proxy.diarization_routes.diarize(): Exception occured - {}".format(str(e))
-        )
+        verbose_proxy_logger.error("litellm.proxy.diarization_routes.diarize(): Exception occured - {}".format(str(e)))
         verbose_proxy_logger.debug(traceback.format_exc())
         raise e

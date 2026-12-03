@@ -43,7 +43,13 @@ from .s3_cache import S3Cache
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
-    {"continuation_token", "_native_multipart_cache_identity", "responseFormat", "generationConfig", "generation_config"}
+    {
+        "continuation_token",
+        "_native_multipart_cache_identity",
+        "responseFormat",
+        "generationConfig",
+        "generation_config",
+    }
 )
 _DECODED_LITERAL: Final = TypeAdapter(object)
 

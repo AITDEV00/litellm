@@ -40,16 +40,14 @@ def resolve_api_surface(litellm_params: Optional[dict] = None) -> str:
     else:
         surface = os.environ.get("HAMSA_API_SURFACE") or HAMSA_API_SURFACE_NATIVE
     if surface not in HAMSA_SURFACE_PATHS:
-        raise ValueError(
-            f"Unknown Hamsa API surface '{surface}'. "
-            f"Expected one of {sorted(HAMSA_SURFACE_PATHS)}."
-        )
+        raise ValueError(f"Unknown Hamsa API surface '{surface}'. Expected one of {sorted(HAMSA_SURFACE_PATHS)}.")
     return surface
 
 
 def surface_path(capability: str, litellm_params: Optional[dict] = None) -> str:
     """Path suffix for a capability (speech/transcription/voice_clone/voice_load)."""
     return HAMSA_SURFACE_PATHS[resolve_api_surface(litellm_params)][capability]
+
 
 HAMSA_INTERNAL_PARAMS: frozenset[str] = frozenset(
     {

@@ -37,15 +37,9 @@ def aggregate_limits(
     - context_length: min (guaranteed) or max, per policy.
     - max_input_tokens / max_completion_tokens: guaranteed minimum.
     """
-    context_length = aggregate_context(
-        [limit.context_length for limit in limits], context_policy
-    )
+    context_length = aggregate_context([limit.context_length for limit in limits], context_policy)
     input_known = [limit.max_input_tokens for limit in limits if limit.max_input_tokens is not None]
-    completion_known = [
-        limit.max_completion_tokens
-        for limit in limits
-        if limit.max_completion_tokens is not None
-    ]
+    completion_known = [limit.max_completion_tokens for limit in limits if limit.max_completion_tokens is not None]
     return ModelLimits(
         context_length=context_length,
         max_input_tokens=min(input_known) if input_known else None,
@@ -65,9 +59,7 @@ def _guaranteed_bool(values: list[bool | None]) -> bool | None:
     return all(known)
 
 
-def aggregate_bool_capability(
-    values: list[bool | None], *, conservative: bool = True
-) -> bool | None:
+def aggregate_bool_capability(values: list[bool | None], *, conservative: bool = True) -> bool | None:
     if not conservative:
         # Any True is enough: advertise if at least one deployment supports it.
         return True if any(v is True for v in values) else None
