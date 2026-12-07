@@ -1,16 +1,13 @@
 import json
+from collections.abc import AsyncIterator, Iterator
 from typing import Final
 
 import litellm
 from litellm import verbose_logger
 from litellm.llms.base_llm.base_model_iterator import raise_on_upstream_abort
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
-from litellm.types.llms.openai import (
-    ChatCompletionToolCallChunk,
-    ChatCompletionToolCallFunctionChunk,
-    ChatCompletionUsageBlock,
-)
-from litellm.types.utils import GenericStreamingChunk, Usage
+from litellm.types.llms.openai import ChatCompletionUsageBlock
+from litellm.types.utils import GenericStreamingChunk, ModelResponseStream, Usage
 
 
 def _usage_block(usage: Usage) -> ChatCompletionUsageBlock:
@@ -26,18 +23,16 @@ def _usage_block(usage: Usage) -> ChatCompletionUsageBlock:
 
 
 class ModelResponseIterator:
-    def __init__(self, streaming_response, sync_stream: bool):
+    def __init__(self, streaming_response: Iterator[str] | AsyncIterator[str] | None, sync_stream: bool):
         self.streaming_response = streaming_response
+        self.response_iterator: Iterator[str] | None = None
+        self.async_response_iterator: AsyncIterator[str] | None = None
 
-    def chunk_parser(self, chunk: dict) -> GenericStreamingChunk:
+    def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk | ModelResponseStream:
         try:
-            processed_chunk: Final = litellm.ModelResponseStream(**chunk)
-
-            text = ""
-            tool_use: ChatCompletionToolCallChunk | None = None
-            is_finished = False
-            finish_reason = ""
-            usage: ChatCompletionUsageBlock | None = None
+            processed_chunk: Final[ModelResponseStream] = ModelResponseStream(
+                **chunk  # pyright: ignore[reportArgumentType]  # OpenAIObject.__init__ takes untyped kwargs and normalizes each field
+            )
 
             # Usage-only final chunk (OpenAI ``stream_options.include_usage``)
             # arrives with an empty ``choices`` list — return usage without
@@ -53,55 +48,27 @@ class ModelResponseIterator:
                     index=0,
                 )
 
-            if processed_chunk.choices[0].delta.content is not None:
-                text = processed_chunk.choices[0].delta.content
-
-            if (
-                processed_chunk.choices[0].delta.tool_calls is not None
-                and len(processed_chunk.choices[0].delta.tool_calls) > 0
-                and processed_chunk.choices[0].delta.tool_calls[0].function is not None
-                and processed_chunk.choices[0].delta.tool_calls[0].function.arguments is not None
-            ):
-                tool_use = ChatCompletionToolCallChunk(
-                    id=processed_chunk.choices[0].delta.tool_calls[0].id,
-                    type="function",
-                    function=ChatCompletionToolCallFunctionChunk(
-                        name=processed_chunk.choices[0].delta.tool_calls[0].function.name,
-                        arguments=processed_chunk.choices[0].delta.tool_calls[0].function.arguments,
-                    ),
-                    index=processed_chunk.choices[0].delta.tool_calls[0].index,
-                )
-
-            if processed_chunk.choices[0].finish_reason is not None:
-                is_finished = True
-                finish_reason = processed_chunk.choices[0].finish_reason
-
-            usage_chunk: Final[Usage | None] = getattr(processed_chunk, "usage", None)
-            if usage_chunk is not None:
-                usage = _usage_block(usage_chunk)
-
-            return GenericStreamingChunk(
-                text=text,
-                tool_use=tool_use,
-                is_finished=is_finished,
-                finish_reason=finish_reason,
-                usage=usage,
-                index=0,
-            )
+            # Choice-carrying chunks keep their full parsed shape. Collapsing
+            # them into GenericStreamingChunk drops every non-text delta field
+            # the upstream sent (reasoning_content on openai_like routes to
+            # reasoning-capable backends being the live casualty), while
+            # chunk_creator already handles ModelResponseStream natively.
+            return processed_chunk
         except json.JSONDecodeError:
             raise ValueError(f"Failed to decode JSON from chunk: {chunk}")
 
     # Sync iterator
-    def __iter__(self):
-        self.response_iterator = self.streaming_response
+    def __iter__(self) -> "ModelResponseIterator":
+        if isinstance(self.streaming_response, Iterator):
+            self.response_iterator = self.streaming_response
         return self
 
-    def __next__(self):
-        if not hasattr(self, "response_iterator"):
+    def __next__(self) -> GenericStreamingChunk | ModelResponseStream:
+        if self.response_iterator is None and isinstance(self.streaming_response, Iterator):
             self.response_iterator = self.streaming_response
         chunk: Final = self._next_sse_data()
         try:
-            json_chunk: Final = json.loads(chunk)
+            json_chunk: Final[dict[str, object]] = json.loads(chunk)  # pyright: ignore[reportAny]  # json.loads returns Any
             raise_on_upstream_abort(json_chunk)
             return self.chunk_parser(chunk=json_chunk)
         except ValueError as e:
@@ -111,6 +78,8 @@ class ModelResponseIterator:
             return _empty_generic_chunk()
 
     def _next_sse_data(self) -> str:
+        if self.response_iterator is None:
+            raise StopIteration
         try:
             for raw_chunk in self.response_iterator:
                 if sse_data := _sse_data(raw_chunk):
@@ -120,16 +89,17 @@ class ModelResponseIterator:
         raise StopIteration
 
     # Async iterator
-    def __aiter__(self):
-        self.async_response_iterator = self.streaming_response.__aiter__()
+    def __aiter__(self) -> "ModelResponseIterator":
+        if isinstance(self.streaming_response, AsyncIterator):
+            self.async_response_iterator = self.streaming_response.__aiter__()
         return self
 
-    async def __anext__(self):
+    async def __anext__(self) -> GenericStreamingChunk | ModelResponseStream:
         chunk: Final = await self._anext_sse_data()
         if chunk == "[DONE]":
             raise StopAsyncIteration
         try:
-            json_chunk: Final = json.loads(chunk)
+            json_chunk: Final[dict[str, object]] = json.loads(chunk)  # pyright: ignore[reportAny]  # json.loads returns Any
             raise_on_upstream_abort(json_chunk)
             return self.chunk_parser(chunk=json_chunk)
         except ValueError as e:
@@ -139,6 +109,8 @@ class ModelResponseIterator:
             return _empty_generic_chunk()
 
     async def _anext_sse_data(self) -> str:
+        if self.async_response_iterator is None:
+            raise StopAsyncIteration
         try:
             async for raw_chunk in self.async_response_iterator:
                 if sse_data := _sse_data(raw_chunk):
