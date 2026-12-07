@@ -247,6 +247,66 @@ async def test_correlation_headers_survive_and_session_is_mapped(hook: Switchyar
 
 
 @pytest.mark.asyncio
+async def test_bare_session_header_maps_for_callers_without_the_litellm_header(
+    hook: SwitchyardForwardAuth,
+):
+    """opencode sends only `x-session-id`, so the router would otherwise be stateless.
+
+    Without the fallback every turn of such a session takes the stateless routing
+    path: no tier hold can engage and no judge consult is skipped, so each turn
+    pays the full classifier cost again.
+    """
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(
+            headers={
+                "authorization": "Bearer caller-token",
+                "x-session-id": "ses_5f9f2f4e-opencode",
+            }
+        ),
+        "acompletion",
+    )
+
+    headers = out["extra_headers"]
+    assert headers["x-switchyard-session-id"] == "ses_5f9f2f4e-opencode"
+    assert headers["x-session-id"] == "ses_5f9f2f4e-opencode"
+
+
+@pytest.mark.asyncio
+async def test_litellm_session_header_wins_over_the_bare_header(hook: SwitchyardForwardAuth):
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(
+            headers={
+                "authorization": "Bearer caller-token",
+                "x-litellm-session-id": "session-explicit",
+                "x-session-id": "session-bare",
+            }
+        ),
+        "acompletion",
+    )
+
+    headers = out["extra_headers"]
+    assert headers["x-switchyard-session-id"] == "session-explicit"
+    assert headers["x-litellm-session-id"] == "session-explicit"
+    assert headers["x-session-id"] == "session-bare"
+
+
+@pytest.mark.asyncio
+async def test_explicit_switchyard_session_header_is_not_overridden(hook: SwitchyardForwardAuth):
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(
+            headers={
+                "authorization": "Bearer caller-token",
+                "x-switchyard-session-id": "session-router-owned",
+                "x-session-id": "session-bare",
+            }
+        ),
+        "acompletion",
+    )
+
+    assert out["extra_headers"]["x-switchyard-session-id"] == "session-router-owned"
+
+
+@pytest.mark.asyncio
 async def test_explicit_switchyard_turn_header_is_preserved(hook: SwitchyardForwardAuth):
     out = await hook.async_pre_call_deployment_hook(
         _kwargs(

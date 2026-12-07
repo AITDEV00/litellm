@@ -24,6 +24,14 @@ receives a forwarded header it did not ask for.
 The hook never writes a token into metadata, the request body, tags, cache keys,
 or model selection. It only rewrites the outbound header map, which LiteLLM
 already treats as secret and redacts in logs.
+
+Session identity: Switchyard's stage_cascade keys tier holds and per-session
+state on `x-switchyard-session-id`, so a caller that never gets one there is
+stateless to the router and pays a judge consult on every turn. Callers that
+send `x-litellm-session-id` are mapped as before. Callers that only send a
+vendor-less `x-session-id` (opencode) fall back to that header; it is also
+forwarded verbatim so the child gateway call re-adopts the same id and the
+parent and child spend rows share one session.
 """
 
 from typing import Final
@@ -40,6 +48,7 @@ _AUTHORIZATION: Final = "authorization"
 _CONTENT_TYPE: Final = "content-type"
 _JSON_CONTENT_TYPE: Final = "application/json"
 _STREAM_SESSION: Final = "x-litellm-session-id"
+_CALLER_SESSION: Final = "x-session-id"
 _LITELLM_TRACE: Final = "x-litellm-trace-id"
 _SWITCHYARD_SESSION: Final = "x-switchyard-session-id"
 _SWITCHYARD_TURN: Final = "x-switchyard-turn-id"
@@ -52,6 +61,7 @@ _CORRELATION: Final = frozenset(
         "baggage",
         "x-request-id",
         _STREAM_SESSION,
+        _CALLER_SESSION,
         _LITELLM_TRACE,
         _SWITCHYARD_SESSION,
         _SWITCHYARD_TURN,
@@ -106,7 +116,7 @@ class SwitchyardForwardAuth(CustomLogger):
         forwarded = {
             name: value for name, value in inbound.items() if name in _CORRELATION
         }
-        session = forwarded.get(_STREAM_SESSION)
+        session = forwarded.get(_STREAM_SESSION) or forwarded.get(_CALLER_SESSION)
         if session and _SWITCHYARD_SESSION not in forwarded:
             forwarded[_SWITCHYARD_SESSION] = session
         trace = forwarded.get(_LITELLM_TRACE)
