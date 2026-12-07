@@ -172,3 +172,7 @@ oicm-litellm-layer/site/
 
 # Separate repo checked out beside this one, not a declared submodule.
 cc-switch-cli/
+
+# Third-party tunnel sources pulled down for evaluation, each its own git
+# checkout. Never a source file, and never vendored into this repo.
+evaluate-delete-later/
