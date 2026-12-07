@@ -29,43 +29,45 @@ class ModelResponseIterator:
         self.async_response_iterator: AsyncIterator[str] | None = None
 
     def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk | ModelResponseStream:
-        try:
-            processed_chunk: Final[ModelResponseStream] = ModelResponseStream(
-                **chunk  # pyright: ignore[reportArgumentType]  # OpenAIObject.__init__ takes untyped kwargs and normalizes each field
+        processed_chunk: Final[ModelResponseStream] = ModelResponseStream(
+            **chunk  # pyright: ignore[reportArgumentType]  # OpenAIObject.__init__ takes untyped kwargs and normalizes each field
+        )
+
+        # Usage-only final chunk (OpenAI ``stream_options.include_usage``)
+        # arrives with an empty ``choices`` list — return usage without
+        # indexing ``choices[0]``.
+        if len(processed_chunk.choices) == 0:
+            final_usage: Final[Usage | None] = getattr(processed_chunk, "usage", None)
+            return GenericStreamingChunk(
+                text="",
+                tool_use=None,
+                is_finished=False,
+                finish_reason="",
+                usage=_usage_block(final_usage) if final_usage is not None else None,
+                index=0,
             )
 
-            # Usage-only final chunk (OpenAI ``stream_options.include_usage``)
-            # arrives with an empty ``choices`` list — return usage without
-            # indexing ``choices[0]``.
-            if len(processed_chunk.choices) == 0:
-                final_usage: Final[Usage | None] = getattr(processed_chunk, "usage", None)
-                return GenericStreamingChunk(
-                    text="",
-                    tool_use=None,
-                    is_finished=False,
-                    finish_reason="",
-                    usage=_usage_block(final_usage) if final_usage is not None else None,
-                    index=0,
-                )
+        # Choice-carrying chunks keep their full parsed shape. Collapsing
+        # them into GenericStreamingChunk drops every non-text delta field
+        # the upstream sent (reasoning_content on openai_like routes to
+        # reasoning-capable backends being the live casualty), while
+        # chunk_creator already handles ModelResponseStream natively.
+        return processed_chunk
 
-            # Choice-carrying chunks keep their full parsed shape. Collapsing
-            # them into GenericStreamingChunk drops every non-text delta field
-            # the upstream sent (reasoning_content on openai_like routes to
-            # reasoning-capable backends being the live casualty), while
-            # chunk_creator already handles ModelResponseStream natively.
-            return processed_chunk
-        except json.JSONDecodeError:
-            raise ValueError(f"Failed to decode JSON from chunk: {chunk}")
+    def _require_sync_iterator(self) -> Iterator[str]:
+        if not isinstance(self.streaming_response, Iterator):
+            raise TypeError(
+                f"sync iteration needs a sync streaming_response, got {type(self.streaming_response).__name__}"
+            )
+        return self.streaming_response
 
     # Sync iterator
     def __iter__(self) -> "ModelResponseIterator":
-        if isinstance(self.streaming_response, Iterator):
-            self.response_iterator = self.streaming_response
         return self
 
     def __next__(self) -> GenericStreamingChunk | ModelResponseStream:
-        if self.response_iterator is None and isinstance(self.streaming_response, Iterator):
-            self.response_iterator = self.streaming_response
+        if self.response_iterator is None:
+            self.response_iterator = self._require_sync_iterator()
         chunk: Final = self._next_sse_data()
         try:
             json_chunk: Final[dict[str, object]] = json.loads(chunk)  # pyright: ignore[reportAny]  # json.loads returns Any
@@ -88,13 +90,20 @@ class ModelResponseIterator:
             raise RuntimeError(f"Error receiving chunk from stream: {e}")
         raise StopIteration
 
+    def _require_async_iterator(self) -> AsyncIterator[str]:
+        if not isinstance(self.streaming_response, AsyncIterator):
+            raise TypeError(
+                f"async iteration needs an async streaming_response, got {type(self.streaming_response).__name__}"
+            )
+        return self.streaming_response
+
     # Async iterator
     def __aiter__(self) -> "ModelResponseIterator":
-        if isinstance(self.streaming_response, AsyncIterator):
-            self.async_response_iterator = self.streaming_response.__aiter__()
         return self
 
     async def __anext__(self) -> GenericStreamingChunk | ModelResponseStream:
+        if self.async_response_iterator is None:
+            self.async_response_iterator = self._require_async_iterator().__aiter__()
         chunk: Final = await self._anext_sse_data()
         if chunk == "[DONE]":
             raise StopAsyncIteration

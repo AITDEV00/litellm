@@ -160,6 +160,14 @@ def _sse_event(body: dict[str, object]) -> bytes:
     return f"data: {json.dumps(body)}\n\n".encode()
 
 
+def _row(chunk: GenericStreamingChunk | ModelResponseStream) -> tuple[str, str, int | None]:
+    """Text, finish reason, and usage prompt_tokens for either chunk shape."""
+    if isinstance(chunk, ModelResponseStream):
+        return (chunk.choices[0].delta.content or "", chunk.choices[0].finish_reason or "", None)
+    usage: Final = chunk.get("usage") or {}
+    return (chunk["text"], chunk["finish_reason"], usage.get("prompt_tokens"))
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_streamed_reasoning_content_survives_the_openai_like_route(respx_mock: respx.MockRouter) -> None:
     """A streamed thinking trace must reach the caller of an openai_like route.
@@ -288,12 +296,6 @@ async def test_async_stream_skips_sse_non_data_fields_and_keeps_the_usage_chunk(
 
     chunks: Final = [chunk async for chunk in ModelResponseIterator(streaming_response=lines(), sync_stream=False)]
 
-    def _row(chunk: GenericStreamingChunk | ModelResponseStream) -> tuple[str, str, int | None]:
-        if isinstance(chunk, ModelResponseStream):
-            return (chunk.choices[0].delta.content or "", chunk.choices[0].finish_reason or "", None)
-        usage: Final = chunk.get("usage") or {}
-        return (chunk["text"], chunk["finish_reason"], usage.get("prompt_tokens"))
-
     parsed: Final = [_row(chunk) for chunk in chunks]
 
     assert parsed == [("ok", "", None), ("", "stop", None), ("", "", 74)]
@@ -343,12 +345,6 @@ async def test_async_stream_skips_blank_sse_lines_and_keeps_the_usage_chunk():
 
     chunks: Final = [chunk async for chunk in ModelResponseIterator(streaming_response=lines(), sync_stream=False)]
 
-    def _row(chunk: GenericStreamingChunk | ModelResponseStream) -> tuple[str, str, int | None]:
-        if isinstance(chunk, ModelResponseStream):
-            return (chunk.choices[0].delta.content or "", chunk.choices[0].finish_reason or "", None)
-        usage: Final = chunk.get("usage") or {}
-        return (chunk["text"], chunk["finish_reason"], usage.get("prompt_tokens"))
-
     assert [_row(chunk) for chunk in chunks] == [
         ("144", "", None),
         ("", "stop", None),
@@ -370,6 +366,17 @@ def test_sync_stream_transport_error_surfaces_as_runtime_error():
         list(ModelResponseIterator(streaming_response=lines(), sync_stream=True))
 
 
+def test_sync_iteration_of_an_async_stream_fails_loudly():
+    """Miswiring must raise, not silently yield an empty stream."""
+
+    async def lines():
+        for line in _SSE_LINES_WITH_BLANK_SEPARATORS:
+            yield line
+
+    with pytest.raises(TypeError, match="sync streaming_response"):
+        list(ModelResponseIterator(streaming_response=lines(), sync_stream=True))
+
+
 @pytest.mark.asyncio
 async def test_async_stream_transport_error_surfaces_as_runtime_error():
     async def lines():
@@ -381,6 +388,18 @@ async def test_async_stream_transport_error_surfaces_as_runtime_error():
 
 
 @pytest.mark.asyncio
+async def test_async_iteration_of_a_sync_stream_fails_loudly():
+    """Miswiring must raise, not silently yield an empty stream."""
+
+    def lines():
+        for line in _SSE_LINES_WITH_BLANK_SEPARATORS:
+            yield line
+
+    with pytest.raises(TypeError, match="async streaming_response"):
+        [chunk async for chunk in ModelResponseIterator(streaming_response=lines(), sync_stream=False)]
+
+
+@pytest.mark.asyncio
 async def test_async_stream_without_done_marker_ends_after_the_last_chunk():
     async def lines():
         for line in _SSE_LINES_WITH_BLANK_SEPARATORS[:4]:
@@ -388,9 +407,4 @@ async def test_async_stream_without_done_marker_ends_after_the_last_chunk():
 
     chunks: Final = [chunk async for chunk in ModelResponseIterator(streaming_response=lines(), sync_stream=False)]
 
-    def _row(chunk: GenericStreamingChunk | ModelResponseStream) -> tuple[str, str]:
-        if isinstance(chunk, ModelResponseStream):
-            return (chunk.choices[0].delta.content or "", chunk.choices[0].finish_reason or "")
-        return (chunk["text"], chunk["finish_reason"])
-
-    assert [_row(chunk) for chunk in chunks] == [("144", ""), ("", "stop")]
+    assert [_row(chunk) for chunk in chunks] == [("144", "", None), ("", "stop", None)]
