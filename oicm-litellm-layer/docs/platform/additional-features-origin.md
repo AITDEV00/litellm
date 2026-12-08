@@ -244,3 +244,73 @@ cd ui/litellm-dashboard && npm run test:drop-detection
   gateway. A new route or a changed response shape needs a case in the matching
   `test_contract.py` / `test_model_contract.py` class in the same PR, and the
   doc that documents the behavior updated with it.
+---
+
+## Merge-drop audit 2026-12-08 (current branch `jya0-v1.108.21`)
+
+Triggered by the spend-logs enrichment recurrence, this audit checked every
+fork-local commit against the current tree in three passes: added-code-line
+presence, added-symbol presence, and module references from fork-authored tests.
+780 fork-local commits were scanned.
+
+**Existing drop-detection pins: all 45 pass.** No wiring that `test_oicm_drop_detection.py`
+already guards is currently dropped. The exposures below are all wiring that the
+suite does not cover.
+
+### Confirmed lost: the PaddleX OCR Python path
+
+`litellm.llms.paddlex.ocr.transformation` and its registry entry no longer exist,
+but `tests/test_litellm/llms/paddlex/ocr/test_paddlex_ocr_transformation.py` still
+does, and fails at collection with `ModuleNotFoundError`. The fork had patched
+twice to keep PaddleX on the Python path (`031043b7795`, then `908664c08f9`
+adding `PYTHON_ONLY_OCR_PROVIDERS = frozenset({"paddlex"})` and a
+`Rule(Route.OCR, Rollout.PYTHON_ONLY, providers=...)`). Neither patch survives,
+and the catalog is back to upstream's blanket `RouteRule(Route.OCR, Rollout.RUST_REQUIRED)`.
+
+This is the slice §"Rust OCR provider gate" already flagged as the one entry in
+the map whose wiring a merge could drop silently, and the prediction held.
+
+Impact today: **none in production.** No deployed model row, gateway config, or
+route uses a `paddlex/...` OCR model. Restoring it means re-adding the provider
+package plus the catalog rule, and it only becomes live work if a PaddleX
+endpoint is actually onboarded.
+
+### Confirmed lost: the OCR python-path test module
+
+`tests/unit/ocr/test_ocr_azure_document_intelligence_api_base.py` imports
+`litellm.ocr.main`, which was replaced by `litellm/ocr/dispatch.py`. The test
+fails at collection. This is stale-test debt from the rust-only OCR migration,
+not a runtime regression.
+
+### Confirmed lost: two client-distribution endpoints
+
+`get_wheelhouse_index` (the PEP 503 `/install/pypi` find-links page) and the
+`PYTHON_BUILD_TAG` / `PYTHON_VERSION` pinning in the installer template are both
+absent, while every sibling route and helper in
+`litellm/proxy/client_distribution/` survives and the router is still mounted.
+Nothing else in the tree references either, so nothing is broken by the absence,
+but the wheelhouse install path no longer exists.
+
+### Replaced, not dropped (checked and fine)
+
+`_DeploymentInFlightLedger` moved to
+`litellm/integrations/prometheus_helpers/deployment_in_flight.py` and is still
+wired (`self._deployment_in_flight_ledger`, `_release_deployment_in_flight`).
+The router strategy-task leak fix keeps all three parts: the
+`routing_args_updated` rebuild guard, `cancel_sync_task`, and `selector.retire()`
+at `router.py:1780`. The premium check moved from an inline `_is_premium` to an
+injected `license_verifier: LicenseCheck`.
+
+### Audit method, for the next merge
+
+Per fork-local commit, extract added code lines and added module-level symbols,
+then test each against the concatenated current `litellm/**/*.py`. Flag a commit
+when ≥50% of its added lines, or all of its added symbols, are absent. Cross-check
+hits by hand: a rename or an upstream rewrite produces the same signal as a real
+drop, and a deliberate revert (e.g. the streaming parser in `1fb42132a9d`, whose
+databricks additions were reverted on purpose) looks identical too.
+
+The structural lesson from both recurrences: a fork fix with no pin is a fix
+with no owner. Everything in this document's slice list that has a
+`test_oicm_drop_detection.py` assertion survived every 1.108 merge; the OCR slice,
+which the document itself noted had no assertion, did not.
