@@ -13,11 +13,14 @@ rather than a provider prefix.
 """
 
 import json
+from typing import Final
 
 import httpx
 import pytest
+import respx
 
 import litellm
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 
@@ -38,9 +41,7 @@ def _chat_payload(model: str = "adeo/auto") -> dict[str, object]:
     }
 
 
-async def _send(
-    *, extra_headers: dict[str, str], api_key: str | None = None
-) -> list[httpx.Request]:
+async def _send(*, extra_headers: dict[str, str], api_key: str | None = None) -> list[httpx.Request]:
     """Call `adeo/auto` through the real dispatch and return what reached upstream."""
     requests: list[httpx.Request] = []
 
@@ -102,3 +103,72 @@ async def test_no_configured_provider_key_is_required():
     requests = await _send(extra_headers={"Authorization": "Bearer caller-token"}, api_key=None)
 
     assert requests[0].headers["authorization"] == "Bearer caller-token"
+
+
+def _sse_event(payload: dict[str, object]) -> bytes:
+    return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_streamed_reasoning_and_usage_survive_the_openai_like_route(respx_mock: respx.MockRouter) -> None:
+    """Streamed `reasoning_content` deltas and the include_usage chunk must reach the caller.
+
+    `adeo/auto` fronts Switchyard as openai_like and its child models stream
+    `reasoning_content` deltas. A previous wiring routed these streams through
+    the databricks parser, which collapsed every chunk into text-only
+    GenericStreamingChunk, so thinking traces and usage vanished at the gateway
+    while non-streamed calls kept them. The openai_like handler must stream
+    through the standard OpenAI-compatible parser that keeps the full chunk.
+    """
+    chunk_header: Final[dict[str, object]] = {
+        "id": "chatcmpl-stream",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "adeo/auto",
+    }
+    stream_body: Final = b"".join(
+        (
+            _sse_event({**chunk_header, "choices": [{"index": 0, "delta": {"role": "assistant"}}]}),
+            _sse_event(
+                {**chunk_header, "choices": [{"index": 0, "delta": {"reasoning_content": "I should compute 7*8"}}]}
+            ),
+            _sse_event({**chunk_header, "choices": [{"index": 0, "delta": {"content": "55"}}]}),
+            _sse_event({**chunk_header, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            _sse_event(
+                {
+                    **chunk_header,
+                    "choices": [],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14},
+                }
+            ),
+            b"data: [DONE]\n\n",
+        )
+    )
+    respx_mock.post("http://upstream.test/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream_body)
+    )
+
+    stream: Final[CustomStreamWrapper] = litellm.completion(  # pyright: ignore[reportAssignmentType]  # runtime yields CustomStreamWrapper for stream=True
+        model="openai_like/adeo/auto",
+        api_base="http://upstream.test",
+        api_key="sk-test",
+        messages=[{"role": "user", "content": "What is 7*8 minus 1?"}],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    chunks: Final = [chunk for chunk in stream]
+    reasoning: Final = [
+        text for chunk in chunks if isinstance(text := getattr(chunk.choices[0].delta, "reasoning_content", None), str)
+    ]
+    content: Final = [
+        text for chunk in chunks if isinstance(text := getattr(chunk.choices[0].delta, "content", None), str)
+    ]
+    usages: Final = [chunk.usage for chunk in chunks if getattr(chunk, "usage", None)]
+    finishes: Final = [
+        chunk.choices[0].finish_reason for chunk in chunks if chunk.choices and chunk.choices[0].finish_reason
+    ]
+
+    assert reasoning == ["I should compute 7*8"]
+    assert content == ["55"]
+    assert [(u.prompt_tokens, u.completion_tokens) for u in usages] == [(9, 5)]
+    assert finishes == ["stop"]
