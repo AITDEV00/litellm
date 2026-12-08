@@ -144,3 +144,73 @@ already-bounded count query).
   separate unbounded-read drivers not addressed by this fix. See
   [analytics-reads-prisma-engine-oom-LOGIC-MAP.md](analytics-reads-prisma-engine-oom-LOGIC-MAP.md)
   §5 for those.
+
+---
+
+## 6. Merge-drop recurrence (2026-12-08) and the JIT amplifier
+
+The fix above was **lost in the v1.108.5 merge** (`b46288fadaa`, "chore: merge
+upstream v1.108.5", 2026-11-11). Facts worth keeping:
+
+- **How it was lost.** The pre-merge fork commit had `window_condition` (3
+  occurrences); upstream `2a61f2114d4` did not, because the query is stock
+  upstream. The merge resolution took upstream's unbounded function body, so the
+  fork-local bound vanished with no conflict and no failing test. It shipped
+  absent on `jya0-v1.107.0`, `v1.108.0` and `v1.108.5`, and was re-applied as
+  `6f340215944`.
+- **Why nothing caught it.** The original fix `d0b68e24657` shipped with **zero
+  tests** and was never added to `tests/unit/proxy/test_oicm_drop_detection.py`.
+  Its two regression tests now live in
+  `tests/unit/proxy/spend_tracking/test_spend_management_endpoints.py`
+  (`test_session_enrichment_is_bounded_to_the_listing_window`,
+  `test_session_enrichment_without_a_window_omits_the_time_predicate`).
+
+### The second layer: a wide plan is JIT-compiled
+
+Even unfixed, the query is cheap on paper. What made it a 500 was Postgres JIT.
+Unbounded, the plan's total cost is **4.5M**, far above `jit_above_cost`
+(100k) and `jit_inline/optimize_above_cost` (500k), so the server compiled
+**889 functions** on every page load:
+
+```
+JIT: Timing: Optimization 25453ms, Emission 24531ms, Total 50122ms
+Execution Time: 50152ms
+```
+
+That is ~50s of compilation for **11ms** of actual row work, and it trips the
+30s `SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS` budget, so the endpoint returns
+500 instead of a slow page. `jit = off` was set on both CNPG clusters
+(`deploy/{dev,prod}/litellm-postgres*-cluster.yaml`) as defense in depth; it is
+not the primary fix.
+
+### Measured window behavior (prod, JIT on, 50 real sessions)
+
+| Window | Execution time |
+|---|---|
+| 1 day | 0.67 ms |
+| 8 days | 236 ms |
+| 38 days | 8,798 ms |
+| 90 days | 20,737 ms |
+
+### Limitations of the window fix (by design, not defects)
+
+1. **The window is the only bound.** Accuracy is scoped to what the user asked
+   for. A session that lives across the window edge reports partial totals:
+   session `343f0701839e1f1f2920303aaad30d6b` has 8,091 calls over 38 days but
+   reports **79** under a one-day window. That is the correct answer for "what
+   did this session do today", and it is why the window must never be silently
+   dropped to make a query faster.
+2. **Wide custom ranges still cross the JIT cost ceiling.** At ~38 days and
+   beyond, the windowed plan is expensive enough to be JIT-compiled again
+   (8.8s at 38 days, 20.7s at 90 days with `jit = on`). The cost scales with
+   partitions in range, so this is a constant per-window cost, not a
+   per-page-size one. Mitigated by `jit = off`; a durable fix would bound the
+   enrichment's own scan (e.g. cap per-session lookback) rather than relying on
+   the user's window.
+3. **Two code paths cannot supply a window.** The `request_id` lookup sets both
+   bounds to `None` on purpose (an id resolves across all time, LIT-3981), so
+   that path enriches unbounded and measured 2.6s against today's data. It is
+   small because it returns a single row's sessions; it grows with session age,
+   not with call volume.
+4. **The bound is `startTime` only.** Rows with a null or skewed `startTime`
+   fall outside every window and drop out of the totals.
