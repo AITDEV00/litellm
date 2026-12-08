@@ -53,6 +53,7 @@ spec:
       memory: 2Gi
   postgresql:
     parameters:
+      jit: "off"
       log_destination: csvlog
       log_directory: /controller/log
       log_filename: postgres

@@ -4963,6 +4963,88 @@ async def test_build_ui_spend_logs_response_dict_rows_session_counts():
 
 
 @pytest.mark.asyncio
+async def test_session_enrichment_is_bounded_to_the_listing_window():
+    """The enrichment aggregate and its model subquery must carry the listing's date window.
+
+    Unbounded, Postgres probes every daily partition per session and the plan's
+    cost crosses jit_above_cost, so JIT compiles ~890 functions per page load
+    (25s of optimization for 11ms of work, which then trips the 30s statement
+    timeout and 500s the Request Logs page). The window is what keeps partition
+    pruning, and therefore the cost estimate, inside bounds.
+    """
+    from datetime import datetime, timezone
+
+    from litellm.proxy.spend_tracking.spend_management_endpoints import (
+        _build_ui_spend_logs_response,
+    )
+
+    session_id = "sess-windowed"
+    api_key = "hashed-key-xyz"
+    mock_prisma = MagicMock()
+    mock_prisma.db.query_raw = AsyncMock(
+        return_value=[
+            {
+                "session_id": session_id,
+                "api_key": api_key,
+                "session_total_count": 1,
+                "session_total_spend": 1.0,
+                "session_llm_count": 1,
+                "session_agent_count": 0,
+                "session_models": ["claude-haiku-4-5"],
+            }
+        ]
+    )
+    statement_timeout_reads(mock_prisma, mock_prisma.db.query_raw)
+
+    start = datetime(2026, 12, 8, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    await _build_ui_spend_logs_response(
+        prisma_client=mock_prisma,
+        data=[{"request_id": "req-1", "session_id": session_id, "call_type": "completion", "api_key": api_key}],
+        total_records=1,
+        page=1,
+        page_size=50,
+        total_pages=1,
+        enrich_session_counts=True,
+        start_time_utc=start,
+        end_time_utc=end,
+    )
+
+    sql, *params = mock_prisma.db.query_raw.await_args.args
+    assert sql.count('"startTime" >=') == 2, "both the aggregate and the model subquery need the lower bound"
+    assert sql.count('"startTime" <=') == 2, "both need the upper bound too"
+    assert sql.count("AT TIME ZONE 'UTC'") == 4
+    assert start in params
+    assert end in params
+
+
+@pytest.mark.asyncio
+async def test_session_enrichment_without_a_window_omits_the_time_predicate():
+    """A caller that passes no date range must not emit a half-open window."""
+    from litellm.proxy.spend_tracking.spend_management_endpoints import (
+        _build_ui_spend_logs_response,
+    )
+
+    mock_prisma = MagicMock()
+    mock_prisma.db.query_raw = AsyncMock(return_value=[])
+    statement_timeout_reads(mock_prisma, mock_prisma.db.query_raw)
+
+    await _build_ui_spend_logs_response(
+        prisma_client=mock_prisma,
+        data=[{"request_id": "req-1", "session_id": "s", "call_type": "completion", "api_key": "k"}],
+        total_records=1,
+        page=1,
+        page_size=50,
+        total_pages=1,
+        enrich_session_counts=True,
+    )
+
+    sql, *params = mock_prisma.db.query_raw.await_args.args
+    assert '"startTime" >=' not in sql
+    assert sql.count("$") == 4
+
+
+@pytest.mark.asyncio
 async def test_build_ui_spend_logs_response_caps_session_models():
     """The per-session model list is bounded server-side and flags when it was cut."""
     from litellm.proxy.spend_tracking.spend_management_endpoints import (
