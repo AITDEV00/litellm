@@ -24,6 +24,14 @@ def _usage_block(usage: Usage) -> ChatCompletionUsageBlock:
 
 class ModelResponseIterator:
     def __init__(self, streaming_response: Iterator[str] | AsyncIterator[str] | None, sync_stream: bool):
+        if (
+            sync_stream
+            and isinstance(streaming_response, AsyncIterator)
+            and not isinstance(streaming_response, Iterator)
+        ):
+            raise TypeError(
+                "sync_stream=True needs a sync streaming_response; pass sync_stream=False for async streams"
+            )
         self.streaming_response = streaming_response
         self.response_iterator: Iterator[str] | None = None
         self.async_response_iterator: AsyncIterator[str] | None = None
@@ -87,7 +95,7 @@ class ModelResponseIterator:
                 if sse_data := _sse_data(raw_chunk):
                     return sse_data
         except ValueError as e:
-            raise RuntimeError(f"Error receiving chunk from stream: {e}")
+            raise RuntimeError(f"Error receiving chunk from stream: {e}") from e
         raise StopIteration
 
     def _require_async_iterator(self) -> AsyncIterator[str]:
@@ -125,7 +133,7 @@ class ModelResponseIterator:
                 if sse_data := _sse_data(raw_chunk):
                     return sse_data
         except Exception as e:
-            raise RuntimeError(f"Error receiving chunk from stream: {e}")
+            raise RuntimeError(f"Error receiving chunk from stream: {e}") from e
         raise StopAsyncIteration
 
 
