@@ -74,7 +74,8 @@ class SubmarinerImportSource(ModelSource):
             composite_uuid = f"submariner:{source_cluster}:{uuid}"
 
             model_ids = await self._query_v1_models(globalnet_ip, port)
-            if not model_ids:
+            model_id_is_fallback = not model_ids
+            if model_id_is_fallback:
                 model_ids = [uuid]
                 logger.warning(
                     "Could not discover model_id for %s, using UUID as fallback",
@@ -105,6 +106,7 @@ class SubmarinerImportSource(ModelSource):
                     source=f"submariner:{source_cluster}",
                     cluster=source_cluster,
                     api_base_override=api_base_override,
+                    model_id_is_fallback=model_id_is_fallback,
                 )
                 models[model.deployment_id] = model
                 logger.info(

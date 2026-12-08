@@ -255,19 +255,29 @@ class LiteLLMClient:
         deletes: List[str],
         registers: List[Tuple[OicmModel, Optional[dict]]],
         patches: List[Tuple[str, dict, Optional[Dict[str, str]]]],
+        renames: Optional[List[Tuple[str, str, dict]]] = None,
     ) -> Tuple[int, List[Optional[str]], int]:
         if self.read_only:
             self._log_read_only_plan(deletes, registers, patches)
+            if renames:
+                logger.info(
+                    "[READ-ONLY] would rename: %s",
+                    [(mid, name) for mid, name, _ in renames],
+                )
             # One placeholder per register keeps the caller's positional
             # zip(registers, registered_ids) valid. An empty list would break
             # the alignment for any plan that has something to register.
             return 0, [None] * len(registers), 0
 
         valid_deletes = [mid for mid in deletes if mid]
-        del_results, reg_results, pat_results = await asyncio.gather(
+        renames = renames or []
+        del_results, reg_results, pat_results, ren_results = await asyncio.gather(
             asyncio.gather(*(self._delete_one(mid) for mid in valid_deletes)),
             asyncio.gather(*(self._register_one(model, params) for model, params in registers)),
             asyncio.gather(*(self._patch_one(mid, params, info) for mid, params, info in patches)),
+            asyncio.gather(
+                *(self._rename_one(mid, name, params) for mid, name, params in renames)
+            ),
         )
         deleted = sum(1 for r in del_results if r)
         # Keep None placeholders (failed registers) so callers can align results
@@ -276,6 +286,25 @@ class LiteLLMClient:
         registered_ids = list(reg_results)
         patched = sum(1 for r in pat_results if r)
         return deleted, registered_ids, patched
+
+    async def rename(
+        self,
+        litellm_model_id: str,
+        model_name: str,
+        litellm_params: dict,
+    ) -> bool:
+        """Retitle a deployment in place instead of replacing it.
+
+        A rename used to be a delete plus a register, which rebuilt the row from
+        `_register_payload` and so dropped every hand-set key no controller
+        source produces. Patching the name keeps those keys.
+        """
+        if self.read_only:
+            logger.info(
+                "[READ-ONLY] would rename %s to %s", litellm_model_id, model_name
+            )
+            return False
+        return await self._rename_one(litellm_model_id, model_name, litellm_params)
 
     def _log_read_only_plan(self, deletes, registers, patches) -> None:
         if deletes:
@@ -371,6 +400,31 @@ class LiteLLMClient:
             except Exception as e:
                 logger.error("Failed to register %s: %s", model.model_name, _error_detail(e))
                 return None
+
+    async def _rename_one(
+        self,
+        litellm_model_id: str,
+        model_name: str,
+        litellm_params: dict,
+    ) -> bool:
+        body: dict = {"model_name": model_name, "litellm_params": litellm_params}
+        async with self._semaphore:
+            try:
+                resp = await self._client.patch(
+                    f"{self.base_url}/model/{litellm_model_id}/update",
+                    json=body,
+                    timeout=self._write_timeout,
+                )
+                resp.raise_for_status()
+                logger.info(
+                    "Renamed litellm_id=%s to %s", litellm_model_id, model_name
+                )
+                return True
+            except Exception as e:
+                logger.error(
+                    "Failed to rename %s: %s", litellm_model_id, _error_detail(e)
+                )
+                return False
 
     async def _patch_one(
         self,

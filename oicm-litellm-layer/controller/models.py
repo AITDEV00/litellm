@@ -121,6 +121,11 @@ class OicmModel:
     # the mounted surface (mode) serves it differently (a VibeVoice-ASR is
     # task=ASR, mode=chat).
     inference_task: Optional[str] = None
+    # True when `model_id` is the uuid placeholder discovery substitutes after
+    # a failed /v1/models probe, not an id the backend actually advertised. It
+    # distinguishes a real rename from a transient probe failure, which would
+    # otherwise look identical and cost the gateway row.
+    model_id_is_fallback: bool = False
 
     @property
     def deployment_id(self) -> str:
@@ -376,6 +381,7 @@ def build_model(
     max_model_len: Optional[int] = None,
     capability_facts: Optional[CapabilityFacts] = None,
     inference_task: Optional[str] = None,
+    model_id_is_fallback: bool = False,
 ) -> OicmModel:
     """Assemble an OicmModel, deriving model_name from the raw id.
 
@@ -399,6 +405,7 @@ def build_model(
         max_model_len=max_model_len,
         capability_facts=capability_facts,
         inference_task=inference_task,
+        model_id_is_fallback=model_id_is_fallback,
     )
 
 

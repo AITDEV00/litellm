@@ -424,6 +424,27 @@ async def test_no_model_id_falls_back_to_uuid():
 
     assert list(models.keys()) == ["uuid-fallback"]
     assert models["uuid-fallback"].model_id == "uuid-fallback"
+    # The uuid is a placeholder, not an id the backend advertised. Marking it
+    # is what stops the reconciler from mistaking this for a rename.
+    assert models["uuid-fallback"].model_id_is_fallback is True
+
+
+@pytest.mark.asyncio
+async def test_discovered_model_id_is_not_flagged_as_a_fallback():
+    """A real probe result must be distinguishable from the uuid placeholder."""
+    source = LocalDeploymentSource.__new__(LocalDeploymentSource)
+    source._get_configmap_field = AsyncMock(return_value=None)
+    source._probe_openapi_paths = AsyncMock(return_value=frozenset())
+    source._discover_model_ids = AsyncMock(
+        return_value=(["org/model"], None, None, frozenset())
+    )
+    source._probe_capability_facts = AsyncMock(return_value=None)
+
+    dep = _make_deployment("uuid-real")
+    models = await source.discover_for_deployment(dep)
+
+    assert models["uuid-real"].model_id == "org/model"
+    assert models["uuid-real"].model_id_is_fallback is False
 
 
 class TestDiscoverFanOut:

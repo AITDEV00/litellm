@@ -66,6 +66,48 @@ async def test_patch_one_degrades_on_connect_error():
     assert result is False
 
 
+class _RecordingClient:
+    """An httpx.AsyncClient stand-in that records the PATCH body it was sent."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def patch(self, url, json=None, **kwargs):
+        self.calls.append((url, json))
+        return httpx.Response(200, json={"ok": True}, request=httpx.Request("PATCH", url))
+
+
+@pytest.mark.asyncio
+async def test_rename_sends_the_name_and_params_in_one_patch():
+    """A rename is one PATCH, so the row is retitled without being rebuilt.
+
+    The params ride along because the gateway merges them; sending only the name
+    would leave a stale api_base behind after a redeploy.
+    """
+    recording = _RecordingClient()
+    client = LiteLLMClient(read_only=False, client=recording)
+    params = {"model": "hosted_vllm/org/model", "api_base": "http://s:8080/v1"}
+
+    result = await client.rename("litellm-id-1", "hosted_vllm/org/model", params)
+
+    assert result is True
+    assert len(recording.calls) == 1
+    url, body = recording.calls[0]
+    assert url.endswith("/model/litellm-id-1/update")
+    assert body["model_name"] == "hosted_vllm/org/model"
+    assert body["litellm_params"] == params
+    # The rename lane must never carry a wholesale params rewrite: the gateway
+    # merges, so an omitted operator key (reasoning_effort) survives.
+    assert "reasoning_effort" not in body["litellm_params"]
+
+
+@pytest.mark.asyncio
+async def test_rename_degrades_on_connect_error():
+    client = LiteLLMClient(read_only=False, client=_RaisingClient(httpx.ConnectError("boom")))
+    result = await client._rename_one("litellm-id", "name", {"model": "m"})
+    assert result is False
+
+
 @pytest.mark.asyncio
 async def test_register_payload_stamps_api_surface_for_hamsa_v1():
     """A hamsa pod sniffed as the v1 surface must register litellm_params with

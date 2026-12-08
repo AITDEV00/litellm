@@ -712,6 +712,29 @@ async def test_execute_applies_planned_blocks():
 
 
 @pytest.mark.asyncio
+async def test_execute_renames_with_the_name_before_the_params():
+    """execute() must pass the new name, then the params.
+
+    Both arguments are loosely typed at the call site, so swapping them is only
+    caught by asserting what each one carries: a swapped call sends the params
+    dict as `model_name` and the gateway rejects the whole write.
+    """
+    reconciler = _reconciler_with_costs(None)
+    litellm = MagicMock()
+    litellm.batch = AsyncMock(return_value=(0, [], 0))
+    litellm.rename = AsyncMock(return_value=True)
+    reconciler.litellm = litellm
+
+    params = {"model": "hosted_vllm/org/model-v2", "api_base": "http://s:8080/v1"}
+    plan = SyncPlan()
+    plan.renames = [("id-ren", "hosted_vllm/org/model-v2", params)]
+
+    await reconciler.execute(plan)
+
+    litellm.rename.assert_awaited_once_with("id-ren", "hosted_vllm/org/model-v2", params)
+
+
+@pytest.mark.asyncio
 async def test_deployment_absent_from_oicm_is_deleted():
     """Deletion is signalled by absence from OICM, not by a status value.
 
@@ -900,4 +923,111 @@ async def test_cross_cluster_import_is_not_registered_twice():
 
     assert plan.registers == []
     assert plan.deletes == []
+
+
+def _entry_with_hand_set_params(model, model_id):
+    """A row shaped like a live deployment an operator tuned by hand.
+
+    `reasoning_effort` is not produced by any controller source: it is written
+    through the admin API, so a rebuilt row silently loses it.
+    """
+    entry = _entry_matching(model, model_id)
+    entry["litellm_params"]["reasoning_effort"] = "max"
+    entry["litellm_params"]["extra_body"] = {"chat_template_kwargs": {"thinking": True}}
+    return entry
+
+
+@pytest.mark.asyncio
+async def test_rename_patches_the_name_instead_of_replacing_the_row():
+    """A real rename must keep the row's id and hand-set params.
+
+    Deleting and re-registering rebuilt the row from `_register_payload`, which
+    omits every key no controller source produces, so a rename silently dropped
+    reasoning_effort and extra_body.
+    """
+    reconciler = _reconciler_with_costs(None)
+    model = _make_model("rename-uuid", model_id="org/model-v2")
+    entry = _entry_with_hand_set_params(
+        _make_model("rename-uuid", model_id="org/model-v1"), "id-ren"
+    )
+    entry["model_name"] = "hosted_vllm/org/model-v1"
+
+    plan = await reconciler.compute_plan(
+        {"rename-uuid": model}, {"rename-uuid": [entry]}
+    )
+
+    assert plan.deletes == []
+    assert plan.registers == []
+    assert len(plan.renames) == 1
+    rename_id, rename_name, rename_params = plan.renames[0]
+    assert rename_id == "id-ren"
+    assert rename_name == "hosted_vllm/org/model-v2"
+    # The params lane carries only what discovery owns, never the operator's
+    # keys, so the gateway's own merge leaves reasoning_effort in place.
+    assert "reasoning_effort" not in rename_params
+    assert "extra_body" not in rename_params
+
+
+@pytest.mark.asyncio
+async def test_rename_of_an_unregistered_deployment_still_registers():
+    """A rename with no existing row has nothing to patch, so it registers."""
+    reconciler = _reconciler_with_costs(None)
+    model = _make_model("fresh-uuid", model_id="org/model")
+
+    plan = await reconciler.compute_plan({"fresh-uuid": model}, {})
+
+    assert plan.renames == []
+    assert len(plan.registers) == 1
+
+
+@pytest.mark.asyncio
+async def test_fallback_model_id_never_renames_a_working_row():
+    """A failed /v1/models probe must not cost the deployment its row.
+
+    Discovery substitutes the uuid when the probe fails, which is not a rename.
+    Reconciling it as one deleted a live row and registered a uuid-named
+    replacement, dropping the operator's params, so the stored identity is left
+    alone until a probe succeeds.
+    """
+    reconciler = _reconciler_with_costs(None)
+    stored = _make_model("probe-uuid", model_id="deepseek-ai/DeepSeek-V4.1-Flash")
+    entry = _entry_with_hand_set_params(stored, "id-probe")
+    fallback = replace(
+        stored, model_id="probe-uuid", model_name="probe-uuid", model_id_is_fallback=True
+    )
+
+    plan = await reconciler.compute_plan(
+        {"probe-uuid": fallback}, {"probe-uuid": [entry]}
+    )
+
+    assert plan.deletes == []
+    assert plan.registers == []
+    assert plan.renames == []
+
+
+@pytest.mark.asyncio
+async def test_fallback_model_id_still_blocks_a_stopped_deployment():
+    """Skipping the identity rewrite must not skip the routing state.
+
+    A deployment that stopped mid-probe still has to be paused, otherwise the
+    router keeps selecting a Service that is coming down.
+    """
+    reconciler = _reconciler_with_costs(None)
+    stored = _make_model("probe-uuid", model_id="deepseek-ai/DeepSeek-V4.1-Flash")
+    entry = _entry_matching(stored, "id-probe")
+    fallback = replace(
+        stored,
+        model_id="probe-uuid",
+        model_name="probe-uuid",
+        model_id_is_fallback=True,
+        serving=False,
+    )
+
+    plan = await reconciler.compute_plan(
+        {"probe-uuid": fallback}, {"probe-uuid": [entry]}
+    )
+
+    assert plan.deletes == []
+    assert plan.renames == []
+    assert plan.blocks == [("id-probe", True)]
 

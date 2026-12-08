@@ -27,6 +27,12 @@ class SyncPlan:
     deletes: List[str] = field(default_factory=list)
     registers: List[Tuple[OicmModel, Optional[dict]]] = field(default_factory=list)
     patches: List[Tuple[str, dict, Optional[dict]]] = field(default_factory=list)
+    # (model_id, new model_name, litellm_params to write with it). A rename is
+    # patched rather than deleted and re-registered, because a fresh
+    # registration is built from `_register_payload` and therefore drops every
+    # hand-set key (reasoning_effort, extra_body, ...) that no controller source
+    # produces. The params ride along so a rename converges in one write.
+    renames: List[Tuple[str, str, dict]] = field(default_factory=list)
     # (model_id, blocked) to flip routing for a registered model. Separate from
     # patches because `blocked` is a top-level column, not a litellm_params key,
     # and it must be settable on a model whose config is otherwise unchanged.
@@ -247,12 +253,37 @@ class SyncReconciler:
                         plan.blocks.append((existing_id, True))
                 continue
 
+            if model.model_id_is_fallback:
+                # The probe failed, so `model_id` is the uuid placeholder rather
+                # than an id the backend advertised. Its name therefore says
+                # nothing about a real rename, and reconciling it would delete a
+                # working row and register a uuid-named replacement. Leave the
+                # stored row's identity alone and only keep its routing state
+                # true; the next successful probe reconciles the config.
+                if existing_id:
+                    if model.serving:
+                        if _blocked_matches(existing_entry, blocked=True):
+                            plan.blocks.append((existing_id, False))
+                    elif not _blocked_matches(existing_entry, blocked=True):
+                        plan.blocks.append((existing_id, True))
+                    plan.new_state[key] = model
+                continue
+
             existing_model_name = existing_entry.get("model_name", "")
             if existing_model_name != model.model_name:
                 if existing_id:
-                    plan.deletes.append(existing_id)
-                pricing = await self.pricing.resolve(model.model_id)
-                plan.registers.append((model, pricing_to_params(pricing)))
+                    pricing = await self.pricing.resolve(model.model_id)
+                    params: dict = {
+                        "model": f"{model.provider}/{model.model_id}",
+                        "api_base": model.api_base,
+                    }
+                    inherited = pricing_to_params(pricing)
+                    if inherited:
+                        params.update(inherited)
+                    plan.renames.append((existing_id, model.model_name, params))
+                else:
+                    pricing = await self.pricing.resolve(model.model_id)
+                    plan.registers.append((model, pricing_to_params(pricing)))
                 continue
 
             if existing_id:
@@ -301,7 +332,7 @@ class SyncReconciler:
 
     async def execute(self, plan: SyncPlan) -> Tuple[int, int, int]:
         deleted, registered_ids, patched = await self.litellm.batch(
-            plan.deletes, plan.registers, plan.patches
+            plan.deletes, plan.registers, plan.patches, plan.renames
         )
         if plan.deletes:
             logger.info("Deleted %d/%d models", deleted, len(plan.deletes))
@@ -322,6 +353,19 @@ class SyncReconciler:
 
         if plan.patches:
             logger.info("Patched %d/%d models", patched, len(plan.patches))
+
+        if plan.renames:
+            renamed = sum(
+                1
+                for r in await asyncio.gather(
+                    *(
+                        self.litellm.rename(mid, model_name, params)
+                        for mid, model_name, params in plan.renames
+                    )
+                )
+                if r
+            )
+            logger.info("Renamed %d/%d models", renamed, len(plan.renames))
 
         if plan.blocks:
             blocked_results = await asyncio.gather(

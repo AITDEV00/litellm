@@ -148,7 +148,8 @@ class LocalDeploymentSource(ModelSource):
         paths = await self._probe_openapi_paths(uuid)
 
         model_ids, owned_by, max_model_len, served_task_types = await self._discover_model_ids(uuid)
-        if not model_ids:
+        model_id_is_fallback = not model_ids
+        if model_id_is_fallback:
             model_ids = [uuid]
             logger.warning("Could not discover MODEL_ID for %s, using fallback", uuid)
         elif len(model_ids) > 1:
@@ -207,6 +208,7 @@ class LocalDeploymentSource(ModelSource):
             max_model_len=max_model_len,
             capability_facts=capability_facts,
             inference_task=inference_task,
+            model_id_is_fallback=model_id_is_fallback,
         )
         return {model.deployment_id: model}
 

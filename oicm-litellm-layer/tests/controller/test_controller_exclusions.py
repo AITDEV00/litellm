@@ -72,7 +72,7 @@ def _controller(models, *, exclusions, snapshots=None, registered=None):
     # `execute` zips register results back to the inputs by position, so the
     # batch result must carry one id per register or the strict zip raises.
     litellm.batch = AsyncMock(
-        side_effect=lambda deletes, registers, patches: (
+        side_effect=lambda deletes, registers, patches, renames=None: (
             0,
             [f"litellm-{i}" for i in range(len(registers))],
             0,
@@ -110,7 +110,7 @@ async def test_full_sync_does_not_register_an_excluded_model():
 
     await controller.full_sync()
 
-    _, registers, _ = controller.litellm.batch.await_args.args
+    _, registers, _, _ = controller.litellm.batch.await_args.args
     assert registers == []
     assert EXCLUDED_UUID not in controller._state
 
@@ -125,7 +125,7 @@ async def test_full_sync_registers_a_non_excluded_model():
 
     await controller.full_sync()
 
-    _, registers, _ = controller.litellm.batch.await_args.args
+    _, registers, _, _ = controller.litellm.batch.await_args.args
     assert [m.model_id for m, _ in registers] == ["Keep-Model"]
 
 
@@ -140,7 +140,7 @@ async def test_full_sync_deletes_an_already_registered_excluded_model():
 
     await controller.full_sync()
 
-    deletes, registers, _ = controller.litellm.batch.await_args.args
+    deletes, registers, _, _ = controller.litellm.batch.await_args.args
     assert deletes == ["litellm-id-1"]
     assert registers == []
 
@@ -162,10 +162,10 @@ async def test_full_sync_drops_the_oicm_placeholder_for_an_excluded_deployment()
 
     await controller.full_sync()
 
-    deletes, registers, _ = controller.litellm.batch.await_args.args
+    deletes, registers, _, _ = controller.litellm.batch.await_args.args
     assert deletes == ["litellm-id-1"]
     assert registers == []
-    _, _, blocks = controller.litellm.batch.await_args.args
+    _, _, blocks, _ = controller.litellm.batch.await_args.args
     assert blocks == []
 
 
@@ -216,5 +216,5 @@ async def test_no_exclusions_registers_everything():
 
     await controller.full_sync()
 
-    _, registers, _ = controller.litellm.batch.await_args.args
+    _, registers, _, _ = controller.litellm.batch.await_args.args
     assert [m.model_id for m, _ in registers] == [EXCLUDED_ID]
