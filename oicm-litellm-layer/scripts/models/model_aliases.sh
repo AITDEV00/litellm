@@ -5,16 +5,24 @@
 # IDs or deployment UUIDs. These are router aliases, not key/team aliases.
 # Existing aliases are preserved. Writes require a DB-backed alias map and a
 # proxy-admin key; config-owned maps are rejected. No live changes without
-# --apply. Alias-edit writers should not run concurrently because the Admin API
-# merges the read alias map into its persisted map as a whole.
+# --apply; --dry-run is accepted explicitly and is also the default.
 #
-# Requires: bash >=4, curl, jq >=1.6
+# The Admin API replaces model_group_alias as a whole, and /router/settings
+# reads a config row through a cache whose cross-worker invalidation is
+# debounced, jittered, and rate limited. Composing a whole-map write from a
+# stale base silently deletes whatever another writer just added, and the write
+# still reports success. Writers are therefore serialized with a lock file, and
+# the base map must read the same twice, a settle interval apart, before use.
+#
+# Requires: bash >=4, curl, jq >=1.6, flock (optional; skips serialization)
 # Environment: PROXY_BASE_URL (default https://litellm.ecouncil.ae),
 # LITELLM_API_KEY. TLS verification is enabled; GATEWAY_INSECURE_TLS=1 opts out.
+# LITELLM_SETTLE_SECONDS (default 2) sets the base-read settle interval.
 #
 # Usage:
 #   ./model_aliases.sh list
 #   ./model_aliases.sh add Qwen3.6-35B-A3B-FP8 Qwen/Qwen3.6-35B-A3B-FP8
+#   ./model_aliases.sh add Qwen3.6-35B-A3B-FP8 Qwen/Qwen3.6-35B-A3B-FP8 --dry-run
 #   ./model_aliases.sh add Qwen3.6-35B-A3B-FP8 Qwen/Qwen3.6-35B-A3B-FP8 --apply
 #   ./model_aliases.sh add short registered-model --hidden --apply
 #   ./model_aliases.sh remove short --apply
@@ -25,6 +33,9 @@ PROXY_BASE_URL="${PROXY_BASE_URL:-https://litellm.ecouncil.ae}"
 PROXY_BASE_URL="${PROXY_BASE_URL%/}"
 LITELLM_VERIFY_DELAY_SECONDS="${LITELLM_VERIFY_DELAY_SECONDS:-2}"
 LITELLM_VERIFY_ATTEMPTS="${LITELLM_VERIFY_ATTEMPTS:-10}"
+LITELLM_SETTLE_SECONDS="${LITELLM_SETTLE_SECONDS:-2}"
+ALIAS_LOCK_FILE="${ALIAS_LOCK_FILE:-${TMPDIR:-/tmp}/model-aliases.$(id -u).lock}"
+ALIAS_LOCK_TIMEOUT_SECONDS="${ALIAS_LOCK_TIMEOUT_SECONDS:-120}"
 TMP_FILES=()
 validate_verification_settings() {
   if ! [[ "$LITELLM_VERIFY_DELAY_SECONDS" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! jq -en "$LITELLM_VERIFY_DELAY_SECONDS | isfinite and . >= 0" >/dev/null; then
@@ -33,6 +44,14 @@ validate_verification_settings() {
   fi
   if ! [[ "$LITELLM_VERIFY_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
     echo 'ERROR: LITELLM_VERIFY_ATTEMPTS must be a positive integer' >&2
+    return 1
+  fi
+  if ! [[ "$LITELLM_SETTLE_SECONDS" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! jq -en "$LITELLM_SETTLE_SECONDS | isfinite and . >= 0" >/dev/null; then
+    echo 'ERROR: LITELLM_SETTLE_SECONDS must be a finite non-negative number' >&2
+    return 1
+  fi
+  if ! [[ "$ALIAS_LOCK_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+    echo 'ERROR: ALIAS_LOCK_TIMEOUT_SECONDS must be a positive integer' >&2
     return 1
   fi
 }
@@ -91,6 +110,38 @@ read_aliases() {
     | jq -ce '(.current_values.model_group_alias // {}) | if type == "object" then . else error("alias map is not an object") end'
 }
 
+# A whole-map write composed from a stale base deletes the entries the other
+# writer added, and the write itself succeeds, so nothing downstream notices.
+# Require the map to read identically twice a settle interval apart before
+# trusting it as a base. A config cache serving the same stale copy to both
+# reads is the residual risk, which is why writers also take a lock.
+read_aliases_settled() {
+  local attempts=0 previous="" current=""
+  while (( attempts < LITELLM_VERIFY_ATTEMPTS )); do
+    attempts=$((attempts + 1))
+    current=$(read_aliases) || return 1
+    if [[ -n "$previous" ]] && jq -ne --argjson a "$previous" --argjson b "$current" '$a == $b' >/dev/null; then
+      printf '%s' "$current"
+      return 0
+    fi
+    previous="$current"
+    if (( attempts < LITELLM_VERIFY_ATTEMPTS )); then sleep "$LITELLM_SETTLE_SECONDS"; fi
+  done
+  die "alias map kept changing across $attempts read(s); another writer or a config reload is in flight, retry once it is quiet"
+  return 1
+}
+
+take_write_lock() {
+  if ! command -v flock >/dev/null 2>&1; then
+    return 0
+  fi
+  exec 9>"$ALIAS_LOCK_FILE" || return 1
+  if ! flock -w "$ALIAS_LOCK_TIMEOUT_SECONDS" 9; then
+    die "another model_aliases.sh write held $ALIAS_LOCK_FILE for over ${ALIAS_LOCK_TIMEOUT_SECONDS}s"
+    return 1
+  fi
+}
+
 verify_no_change() {
   local expected="$1" alias="$2" attempts=0
   VERIFIED_NO_CHANGE=false
@@ -124,7 +175,7 @@ edit_aliases() {
     die "model_group_alias is owned by config.yaml; edit the gateway config"
     return 1
   fi
-  current=$(jq -ce '(.current_values.model_group_alias // {}) | if type == "object" then . else error("alias map is not an object") end' <<<"$settings") || return 1
+  current=$(read_aliases_settled) || return 1
 
   registered=$(http GET /v2/model/info?size=1000 \
     | jq -ce '[.data[]? | select(type == "object" and (.model_name | type == "string")) | .model_name] | unique') || return 1
@@ -227,6 +278,7 @@ main() {
   while (( $# > 0 )); do
     case "$1" in
       --apply) apply=true ;;
+      --dry-run) apply=false ;;
       --hidden) hidden=true ;;
       -h|--help) usage 0 ;;
       --) die "unexpected argument '$1'" ;;
@@ -238,12 +290,14 @@ main() {
   case "$operation" in
     list) (( ${#positional[@]} == 0 )) || { usage 1; }; list_aliases ;;
     add)
-      (( ${#positional[@]} == 2 )) || { echo "Usage: $0 add <alias> <registered-model-name> [--hidden] [--apply]" >&2; return 1; }
+      (( ${#positional[@]} == 2 )) || { echo "Usage: $0 add <alias> <registered-model-name> [--hidden] [--apply] [--dry-run]" >&2; return 1; }
+      take_write_lock || return 1
       edit_aliases add "${positional[0]}" "${positional[1]}" "$hidden" "$apply"
       ;;
     remove)
-      (( ${#positional[@]} == 1 )) || { echo "Usage: $0 remove <alias> [--apply]" >&2; return 1; }
+      (( ${#positional[@]} == 1 )) || { echo "Usage: $0 remove <alias> [--apply] [--dry-run]" >&2; return 1; }
       [[ "$hidden" == false ]] || die "--hidden is only valid for add"
+      take_write_lock || return 1
       edit_aliases remove "${positional[0]}" "" false "$apply"
       ;;
     *) die "unknown command '$operation'; expected list, add, or remove" ;;

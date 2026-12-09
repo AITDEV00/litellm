@@ -103,7 +103,8 @@ def gateway():
 
 def cli(gateway, arguments, env=None):
     _, base_url = gateway
-    environ = {"PROXY_BASE_URL": base_url, "LITELLM_API_KEY": "test-secret", "PATH": os.environ["PATH"]}
+    environ = {"PROXY_BASE_URL": base_url, "LITELLM_API_KEY": "test-secret",
+               "PATH": os.environ["PATH"], "LITELLM_SETTLE_SECONDS": "0"}
     environ.update(env or {})
     result = subprocess.run([str(SCRIPT), *arguments], env=environ, capture_output=True, text=True, check=False)
     assert "test-secret" not in result.stdout
@@ -135,9 +136,9 @@ def test_add_apply_writes_and_verifies_the_actual_map(gateway):
     assert state.aliases == {"old-alias": {"model": "old-model", "hidden": True}, QWEN_ALIAS: QWEN_NAME}
     assert posts(state) == [{"method": "POST", "path": "/config/update", "auth": "Bearer test-secret",
                               "body": {"router_settings": {"model_group_alias": state.aliases}}}]
-    assert [r["path"] for r in state.requests] == [
-        "/router/settings", "/v2/model/info?size=1000", "/config/update", "/router/settings",
-    ]
+    assert [r["path"] for r in state.requests].count("/router/settings") >= 2
+    assert [r["path"] for r in state.requests].count("/config/update") == 1
+    assert [r["path"] for r in state.requests][-1] == "/router/settings"
 
 
 def test_remove_preserves_all_unrelated_aliases(gateway):
@@ -163,7 +164,7 @@ def test_remove_refuses_target_alias_while_real_deployment_uses_that_name(gatewa
     state.aliases = {QWEN_NAME: QWEN_ALIAS}
     result = cli(gateway, ["remove", QWEN_NAME, "--apply"])
     assert result.returncode != 0
-    assert "refusing to shadow" in result.stderr
+    assert "cannot also be an alias" in result.stderr
     assert posts(state) == []
 
 
@@ -172,7 +173,7 @@ def test_collision_guard_never_falls_back_to_alias_expanded_model_info(gateway):
     state.aliases = {QWEN_NAME: QWEN_ALIAS}
     result = cli(gateway, ["add", QWEN_NAME, "old-model", "--apply"])
     assert result.returncode != 0
-    assert "refusing to shadow" in result.stderr
+    assert "cannot also be an alias" in result.stderr
     assert posts(state) == []
 
 
@@ -192,8 +193,8 @@ def test_hidden_add_and_repeat_have_expected_transition_and_noop(gateway):
 
 @pytest.mark.parametrize("arguments, aliases_value, source, expected", [
     (["add", QWEN_ALIAS, f"hosted_vllm/{QWEN_NAME}"], None, None, "not a registered model"),
-    (["add", "old-model", "Qwen/Qwen3.6-35B-A3B-FP8"], None, None, "refusing to shadow"),
-    (["remove", "old-model"], None, None, "refusing to shadow"),
+    (["add", "old-model", "Qwen/Qwen3.6-35B-A3B-FP8"], None, None, "cannot also be an alias"),
+    (["remove", "old-model"], None, None, "cannot also be an alias"),
     (["add", QWEN_ALIAS, QWEN_NAME], {QWEN_ALIAS: "old-model"}, None, "already targets"),
     (["add", QWEN_ALIAS, QWEN_NAME], None, "config", "owned by config.yaml"),
     (["remove", QWEN_ALIAS, "--hidden"], None, None, "only valid for add"),
@@ -238,6 +239,18 @@ def test_verification_delay_must_be_a_finite_nonnegative_number(gateway):
     result = cli(gateway, ["list"], env={"LITELLM_VERIFY_DELAY_SECONDS": "-1"})
     assert result.returncode != 0
     assert "LITELLM_VERIFY_DELAY_SECONDS" in result.stderr
+
+
+def test_second_add_does_not_drop_the_first_when_the_base_read_lags(gateway):
+    state, _ = gateway
+    state.aliases = {}
+    state.registered = [QWEN_NAME, "old-model"]
+    first = cli(gateway, ["add", "alias-a", QWEN_NAME, "--apply"])
+    assert first.returncode == 0, first.stderr
+    state.pending_aliases = dict(state.aliases)
+    second = cli(gateway, ["add", "alias-b", QWEN_NAME, "--apply"])
+    assert second.returncode == 0, second.stderr
+    assert state.aliases == {"alias-a": QWEN_NAME, "alias-b": QWEN_NAME}
 
 
 def test_gateway_error_is_visible_and_not_silent(gateway):

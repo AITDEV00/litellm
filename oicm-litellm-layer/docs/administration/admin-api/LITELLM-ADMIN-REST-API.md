@@ -1805,21 +1805,39 @@ Existing team and key allowlists keep working across either mechanism, because
 authorization resolves the alias and the shared deployment id, not the
 upstream weights.
 
-#### An alias write is not visible to traffic until the caches are flushed
+#### A stale read makes a whole-map write drop another writer's entry
 
-`POST /router/settings` writes the map, and the next `/router/settings` read
-returns it, so the write looks complete. Inference on a different worker still
-fails with `Invalid model name passed in model=<alias>`, because each worker
-holds its own router state and the cache TTL can exceed the read-back window.
-`/v1/models` may also list the alias while calls to it still fail, since the
-listing and the dispatch path are resolved separately.
+`model_group_alias` is replaced as a whole, never merged per key, so the base
+map you compose from has to be current. `/router/settings` reads a
+`LiteLLM_Config` row through a cache with a 60 second TTL
+(`LITELLM_CONFIG_PARAM_CACHE_TTL_SECONDS`), and the write path invalidates that
+cache, so a read is normally fresh. The failure mode is two writers close
+together: the second one can compose from a base that predates the first
+write, and then its write deletes the first alias.
 
-Always flush after a write, then prove it with a real completion. Do not treat
-the settings read-back, or the `/v1/models` listing, as the success signal.
+This is a silent failure. The write succeeds, the read-back matches the payload
+the second writer built, and the only visible symptom is an alias that never
+existed. Measured on production: five sequential adds, one alias missing
+afterwards, and the cleanup that followed dropped a fourth. Nothing in the API
+response indicated a problem.
+
+Cross-worker invalidation does exist. `invalidate_config_param` publishes on
+`litellm_proxy.config_change` after every write, and `router_settings` is in
+`_RESYNC_APPLIED_CONFIG_PARAM_NAMES`, so other workers do resync. That publish is
+debounced by 1 second, jittered up to 5 seconds, and rate limited to one resync
+per 10 seconds, so a read taken inside that window can still serve the previous
+value.
+
+`model_aliases.sh` now takes a lock file for `add` and `remove`, and requires the
+map to read identically twice a settle interval apart before using it as a base.
+Use the script rather than hand-rolling a `POST /config/update` that reads and
+rewrites the whole map. If you must write by hand, confirm the DB row and the
+API read agree before and after:
 
 ```bash
-curl -sk -X POST "$PROXY_BASE_URL/cache/flushall" \
-  -H "Authorization: Bearer $LITELLM_API_KEY"
+kubectl -n adeo-litellm exec adeo-litellm-postgres-1 -- \
+  psql -U postgres -d litellm -tAc \
+  "SELECT param_value->'model_group_alias' FROM \"LiteLLM_Config\" WHERE param_name='router_settings';"
 ```
 
 #### Converting an unmanaged entry into an alias
@@ -1849,9 +1867,6 @@ curl -sk -X POST "$PROXY_BASE_URL/model/delete" \
 PROXY_BASE_URL="$PROXY_BASE_URL" LITELLM_API_KEY="$LITELLM_API_KEY" \
   ./scripts/models/model_aliases.sh add \
     zai-org/GLM-5.3-Flash deepseek-ai/DeepSeek-V4.1-Flash --apply
-
-curl -sk -X POST "$PROXY_BASE_URL/cache/flushall" \
-  -H "Authorization: Bearer $LITELLM_API_KEY"
 ```
 
 Verify with a real call, not with settings reads: a completion to the alias
