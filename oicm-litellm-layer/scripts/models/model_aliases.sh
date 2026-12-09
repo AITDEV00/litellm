@@ -25,7 +25,12 @@
 #   ./model_aliases.sh add Qwen3.6-35B-A3B-FP8 Qwen/Qwen3.6-35B-A3B-FP8 --dry-run
 #   ./model_aliases.sh add Qwen3.6-35B-A3B-FP8 Qwen/Qwen3.6-35B-A3B-FP8 --apply
 #   ./model_aliases.sh add short registered-model --hidden --apply
+#   ./model_aliases.sh add short other-registered-model --retarget --apply
 #   ./model_aliases.sh remove short --apply
+#
+# --retarget is required to change where an existing alias points. Without it a
+# conflicting target is refused, because the change silently moves every caller
+# of that name onto different weights.
 
 set -euo pipefail
 
@@ -110,17 +115,40 @@ read_aliases() {
     | jq -ce '(.current_values.model_group_alias // {}) | if type == "object" then . else error("alias map is not an object") end'
 }
 
-# A whole-map write composed from a stale base deletes the entries the other
-# writer added, and the write itself succeeds, so nothing downstream notices.
-# Require the map to read identically twice a settle interval apart before
-# trusting it as a base. A config cache serving the same stale copy to both
-# reads is the residual risk, which is why writers also take a lock.
+# /router/settings is answered by whichever worker takes the request, and each
+# worker serves a cached LiteLLM_Config row. Two reads can therefore both land
+# on the same stale worker and agree on a map that is missing live aliases.
+# Rebuild the same map independently from two reads that come from the router
+# itself, and require the two views to agree before trusting either.
+read_aliases_from_router() {
+  local registered expanded
+  registered=$(http GET "/v2/model/info?size=1000" \
+    | jq -ce '[.data[]? | select(type == "object" and (.model_info.id | type == "string")) | {key: .model_info.id, value: .model_name}] | from_entries') || return 1
+  expanded=$(http GET /model/info \
+    | jq -ce '[.data[]? | select(type == "object" and (.model_name | type == "string") and (.model_info.id | type == "string")) | {name: .model_name, id: .model_info.id}]') || return 1
+  jq -ce --argjson registered "$registered" '
+    [ .[]
+      | select($registered[.id] != null and $registered[.id] != .name)
+      | {key: .name, value: $registered[.id]}
+    ] | from_entries' <<<"$expanded"
+}
+
+# A whole-map write composed from a stale base deletes entries that are live,
+# and the write itself succeeds, so nothing downstream notices. Require the
+# cached view to settle and the fresh router view to agree with it.
 read_aliases_settled() {
-  local attempts=0 previous="" current=""
+  local attempts=0 previous="" current="" live
   while (( attempts < LITELLM_VERIFY_ATTEMPTS )); do
     attempts=$((attempts + 1))
     current=$(read_aliases) || return 1
-    if [[ -n "$previous" ]] && jq -ne --argjson a "$previous" --argjson b "$current" '$a == $b' >/dev/null; then
+    live=$(read_aliases_from_router) || return 1
+    if [[ -n "$previous" ]] \
+      && jq -ne --argjson a "$previous" --argjson b "$current" '$a == $b' >/dev/null \
+      && jq -ne --argjson c "$current" --argjson d "$live" '
+        def target: if (. | type) == "object" then .model else . end;
+        ($d | to_entries | map({key: .key, value: (.value | target)})) as $l
+        | ($c | to_entries | map({key: .key, value: (.value | target)})) as $m
+        | ($l - $m) == []' >/dev/null; then
       printf '%s' "$current"
       return 0
     fi
@@ -165,6 +193,7 @@ list_aliases() {
 edit_aliases() {
   local operation="$1" alias="$2" target="${3:-}" hidden="${4:-false}" apply="${5:-false}"
   local settings current registered existing_target=""
+  RETARGETED_FROM=""
   if [[ -z "$alias" || "$alias" =~ ^[[:space:]] || "$alias" =~ [[:space:]]$ ]]; then
     die "alias must be nonempty with no leading/trailing whitespace"
     return 1
@@ -207,8 +236,13 @@ edit_aliases() {
   fi
 
   if [[ "$operation" == add && -n "$existing_target" && "$existing_target" != "$target" ]]; then
-    die "alias '$alias' already targets '$existing_target', not '$target'"
-    return 1
+    RETARGETED_FROM="$existing_target"
+  fi
+  if [[ "$operation" == add && -n "$existing_target" && "$existing_target" != "$target" ]]; then
+    if [[ "$RETARGET_CONFIRMED" != true ]]; then
+      die "alias '$alias' already targets '$existing_target', not '$target'. Retargeting changes what every caller of '$alias' reaches, with no way to tell which requests wanted the old target. Re-run with --retarget to confirm, or remove then add to accept a gap in between."
+      return 1
+    fi
   fi
   if [[ "$operation" == add && "$existing_target" == "$target" ]]; then
     if [[ "$hidden" == false ]] || jq -e --arg alias "$alias" --arg target "$target" \
@@ -240,6 +274,10 @@ edit_aliases() {
     echo "DRY-RUN; re-run with --apply to write:"
     jq . <<<"$body"
     return 0
+  fi
+
+  if [[ -n "$RETARGETED_FROM" ]]; then
+    echo "Retargeted '$alias': '$RETARGETED_FROM' -> '$target'"
   fi
 
   http POST /config/update "$body" >/dev/null || return 1
@@ -275,12 +313,13 @@ main() {
   fi
   validate_verification_settings || return 1
 
-  local operation="$1" apply=false hidden=false positional=()
+  local operation="$1" apply=false hidden=false retarget=false positional=()
   shift
   while (( $# > 0 )); do
     case "$1" in
       --apply) apply=true ;;
       --dry-run) apply=false ;;
+      --retarget) retarget=true ;;
       --hidden) hidden=true ;;
       -h|--help) usage 0 ;;
       --) die "unexpected argument '$1'" ;;
@@ -292,13 +331,15 @@ main() {
   case "$operation" in
     list) (( ${#positional[@]} == 0 )) || { usage 1; }; list_aliases ;;
     add)
-      (( ${#positional[@]} == 2 )) || { echo "Usage: $0 add <alias> <registered-model-name> [--hidden] [--apply] [--dry-run]" >&2; return 1; }
+      (( ${#positional[@]} == 2 )) || { echo "Usage: $0 add <alias> <registered-model-name> [--hidden] [--retarget] [--apply] [--dry-run]" >&2; return 1; }
+      RETARGET_CONFIRMED="$retarget"
       take_write_lock || return 1
       edit_aliases add "${positional[0]}" "${positional[1]}" "$hidden" "$apply"
       ;;
     remove)
       (( ${#positional[@]} == 1 )) || { echo "Usage: $0 remove <alias> [--apply] [--dry-run]" >&2; return 1; }
       [[ "$hidden" == false ]] || die "--hidden is only valid for add"
+      [[ "$retarget" == false ]] || die "--retarget is only valid for add"
       take_write_lock || return 1
       edit_aliases remove "${positional[0]}" "" false "$apply"
       ;;

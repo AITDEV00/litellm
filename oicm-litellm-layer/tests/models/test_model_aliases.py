@@ -35,6 +35,13 @@ class State:
     pending_aliases: dict | None = None
     verification_reads: int = 0
     stale_at_request: int | None = None
+    stale_settings: bool = False
+
+    def model_id(self, name: str) -> str:
+        return "id-" + name
+
+    def router_aliases(self) -> dict:
+        return {k: self.model_id(v if isinstance(v, str) else v["model"]) for k, v in self.aliases.items()}
 
 
 @pytest.fixture
@@ -56,17 +63,23 @@ def gateway():
             if self.path == "/router/settings":
                 stale = len(state.requests) == state.stale_at_request
                 aliases = state.pending_aliases if stale else state.aliases
+                if state.stale_settings:
+                    aliases = {k: v for k, v in aliases.items() if k == "old-alias"}
                 self.respond({
                     "current_values": {"model_group_alias": aliases, "timeout": 99},
                     "source": {"model_group_alias": state.source},
                 })
                 return
             if self.path == "/model/info":
-                expanded = state.registered + [a for a in state.aliases if a not in state.registered]
-                self.respond({"data": [{"model_name": name} for name in expanded]})
+                rows = [{"model_name": n, "model_info": {"id": state.model_id(n)}} for n in state.registered]
+                rows += [{"model_name": a, "model_info": {"id": state.model_id(
+                    v if isinstance(v, str) else v["model"])}} for a, v in state.aliases.items()]
+                self.respond({"data": rows})
                 return
             if self.path == "/v2/model/info?size=1000":
-                self.respond({"data": [{"model_name": name} for name in state.registered], "total_count": len(state.registered)})
+                self.respond({"data": [{"model_name": n, "model_info": {"id": state.model_id(n)}}
+                                        for n in state.registered],
+                              "total_count": len(state.registered)})
                 return
             self.respond({"detail": "not found"}, 404)
 
@@ -294,3 +307,14 @@ def test_no_change_rechecks_a_stale_read_until_the_map_matches(gateway):
         "body": {"router_settings": {"model_group_alias": state.pending_aliases}},
     }]
     assert state.aliases == state.pending_aliases
+
+
+def test_stale_settings_worker_never_writes_a_map_that_drops_live_aliases(gateway):
+    state, _ = gateway
+    state.aliases = {QWEN_ALIAS: QWEN_NAME, "glm-alias": "old-model"}
+    state.stale_settings = True
+    result = cli(gateway, ["add", QWEN_ALIAS, QWEN_NAME, "--apply"], env={"LITELLM_VERIFY_DELAY_SECONDS": "0"})
+    assert result.returncode != 0
+    assert "kept changing" in result.stderr
+    assert posts(state) == []
+    assert state.aliases == {QWEN_ALIAS: QWEN_NAME, "glm-alias": "old-model"}

@@ -1809,6 +1809,27 @@ An alias may also share its name with a live deployment. The alias wins, and
 the deployment keeps existing, so a name can be retired before its weights are
 removed. See "Retiring a model name onto another deployment" below.
 
+#### Changing where an existing alias points
+
+`add` refuses to change an alias that already exists and points somewhere else,
+because a retarget silently moves every caller of that name onto different
+weights with no way to separate the requests that wanted the old target. Confirm
+it with `--retarget`:
+
+```bash
+./scripts/models/model_aliases.sh add Qwen3.6-35B-A3B-FP8 Qwen/Qwen3.8-Flash-Next-FP8 \
+  --retarget --dry-run
+./scripts/models/model_aliases.sh add Qwen3.6-35B-A3B-FP8 Qwen/Qwen3.8-Flash-Next-FP8 \
+  --retarget --apply
+```
+
+Do not remove and re-add to get around the refusal. `model_group_alias` is one
+map, so a retarget is a single write and the name never stops resolving. A remove
+followed by an add is two writes with a window where the name is absent, and for
+a name that is only an alias that window returns `Invalid model name` to live
+callers. `Qwen3.6-35B-A3B-FP8` carried about 18,000 calls a day when it was
+retargeted, so it was done with `--retarget`.
+
 #### A stale read makes a whole-map write drop another writer's entry
 
 `model_group_alias` is replaced as a whole, never merged per key, so the base
@@ -1832,11 +1853,19 @@ debounced by 1 second, jittered up to 5 seconds, and rate limited to one resync
 per 10 seconds, so a read taken inside that window can still serve the previous
 value.
 
-`model_aliases.sh` now takes a lock file for `add` and `remove`, and requires the
-map to read identically twice a settle interval apart before using it as a base.
-Use the script rather than hand-rolling a `POST /config/update` that reads and
-rewrites the whole map. If you must write by hand, confirm the DB row and the
-API read agree before and after:
+`/router/settings` is also answered by whichever worker takes the request, so a
+dry-run can be composed from a stale worker and show a payload that would delete
+live aliases. That happened on production during a retarget: the dry-run showed
+one alias where four were live. Two settles do not help, because both reads can
+land on the same stale worker.
+
+`model_aliases.sh` therefore takes a lock file for `add` and `remove`, requires
+the cached map to read identically twice a settle interval apart, and
+cross-checks it against a second view rebuilt from `/model/info` joined with
+`/v2/model/info`, which come from the router rather than the config cache. It
+refuses to write when the two views disagree. Use the script rather than
+hand-rolling a `POST /config/update` that reads and rewrites the whole map. If you
+must write by hand, confirm the DB row before and after:
 
 ```bash
 kubectl -n adeo-litellm exec adeo-litellm-postgres-1 -- \
@@ -1909,7 +1938,8 @@ the weights it serves is expected.
 
 | Public name | Mechanism | Serves |
 |---|---|---|
-| `Qwen3.6-35B-A3B-FP8` | alias | `Qwen/Qwen3.6-35B-A3B-FP8` |
+| `Qwen3.6-35B-A3B-FP8` | alias | `Qwen/Qwen3.8-Flash-Next-FP8` |
+| `Qwen/Qwen3.6-35B-A3B-FP8` | alias, shadowing its own live deployment | `Qwen/Qwen3.8-Flash-Next-FP8` |
 | `zai-org/GLM-5.3-Flash` | alias | `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `deepseek-ai/DeepSeek-V4-Flash-0731` | alias, shadowing its own live deployment | `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `Qwen/Qwen3-Next-80B-A3B-Instruct` | unmanaged entry | `hosted_vllm/Qwen/Qwen3.8-Flash-Next-FP8` |
@@ -1917,11 +1947,17 @@ the weights it serves is expected.
 | `hamsa-stt` | unmanaged entry | `hamsa/hamsa-stt` |
 | `deepseek-ai/DeepSeek-V4.1-Flash` | controller-managed | vLLM on the B300 host |
 
-`deepseek-ai/DeepSeek-V4-Flash-0731` is both a registered deployment and an
-alias. That is deliberate: the name was retired ahead of its weights being
-removed, so callers keep the name while the traffic already goes elsewhere. The
-deployment behind it stays registered until OICM stops listing it. A name that
-appears in both places is not a misconfiguration, and the alias is what wins.
+`deepseek-ai/DeepSeek-V4-Flash-0731` and `Qwen/Qwen3.6-35B-A3B-FP8` are each both
+a registered deployment and an alias. That is deliberate: those names were
+retired ahead of their weights being removed, so callers keep the name while the
+traffic already goes elsewhere. The deployments behind them stay registered and
+unblocked until OICM stops listing them. A name that appears in both places is
+not a misconfiguration, and the alias is what wins.
+
+`Qwen3.6-35B-A3B-FP8` was retargeted rather than replaced. It previously pointed
+at `Qwen/Qwen3.6-35B-A3B-FP8`; a remove followed by an add would have left that
+name unroutable in between, and it carried about 18,000 calls a day at the time,
+so the change was written as one map replacement with `--retarget` instead.
 
 `zai-org/GLM-5.3-Flash` was an unmanaged entry carrying `reasoning_effort: max`
 plus `extra_body: {chat_template_kwargs: {thinking: true}}`. It became an alias
