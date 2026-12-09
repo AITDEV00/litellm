@@ -55,6 +55,32 @@ class LiteLLMClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    async def _update_model(
+        self, litellm_model_id: str, body: Mapping[str, object], action: str
+    ) -> bool:
+        """One PATCH /model/{id}/update, logging success or failure as `action`.
+
+        Every write lane (patch, rename, block, status) is the same request
+        with a different body, so they share the transport and the
+        error-degradation path here. A lane that grows its own copy of this
+        loop is a place for its timeout or semaphore to drift.
+        """
+        async with self._semaphore:
+            try:
+                resp = await self._client.patch(
+                    f"{self.base_url}/model/{litellm_model_id}/update",
+                    json=dict(body),
+                    timeout=self._write_timeout,
+                )
+                resp.raise_for_status()
+                logger.info("%s litellm_id=%s", action, litellm_model_id)
+                return True
+            except Exception as e:
+                logger.error(
+                    "Failed to %s %s: %s", action.lower(), litellm_model_id, _error_detail(e)
+                )
+                return False
+
     async def list_all_models_by_key(self) -> dict[str, list[dict]]:
         """Every registered model, grouped by the OICM uuid it belongs to.
 
@@ -123,41 +149,28 @@ class LiteLLMClient:
                 litellm_model_id,
             )
             return False
-        async with self._semaphore:
-            try:
-                model_info_payload: dict = {
-                    "oicm_cluster": cluster,
-                    "oicm_source_name": source_name,
-                    "oicm": oicm_block,
-                }
-                if oicm_task:
-                    model_info_payload["oicm_task"] = oicm_task
-                resp = await self._client.patch(
-                    f"{self.base_url}/model/{litellm_model_id}/update",
-                    json={
-                        "blocked": blocked,
-                        "model_info": model_info_payload,
-                    },
-                    timeout=self._write_timeout,
-                )
-                resp.raise_for_status()
-                logger.info(
-                    "Patched status on litellm_id=%s: cluster=%s source=%s status=%s serving=%s blocked=%s",
-                    litellm_model_id,
-                    cluster,
-                    source_name,
-                    oicm_block.get("status"),
-                    oicm_block.get("serving_available"),
-                    blocked,
-                )
-                return True
-            except Exception as e:
-                logger.error(
-                    "Failed to patch status on %s: %s",
-                    litellm_model_id,
-                    _error_detail(e),
-                )
-                return False
+        model_info_payload: dict = {
+            "oicm_cluster": cluster,
+            "oicm_source_name": source_name,
+            "oicm": oicm_block,
+        }
+        if oicm_task:
+            model_info_payload["oicm_task"] = oicm_task
+        ok = await self._update_model(
+            litellm_model_id,
+            {"blocked": blocked, "model_info": model_info_payload},
+            "Patched status",
+        )
+        if ok:
+            logger.info(
+                "  status: cluster=%s source=%s status=%s serving=%s blocked=%s",
+                cluster,
+                source_name,
+                oicm_block.get("status"),
+                oicm_block.get("serving_available"),
+                blocked,
+            )
+        return ok
 
     async def report_status(
         self,
@@ -331,24 +344,9 @@ class LiteLLMClient:
         if self.read_only:
             logger.info("[READ-ONLY] would set blocked=%s on %s", blocked, litellm_model_id)
             return False
-        async with self._semaphore:
-            try:
-                resp = await self._client.patch(
-                    f"{self.base_url}/model/{litellm_model_id}/update",
-                    json={"blocked": blocked},
-                    timeout=self._write_timeout,
-                )
-                resp.raise_for_status()
-                logger.info("Set blocked=%s on litellm_id=%s", blocked, litellm_model_id)
-                return True
-            except Exception as e:
-                logger.error(
-                    "Failed to set blocked=%s on %s: %s",
-                    blocked,
-                    litellm_model_id,
-                    _error_detail(e),
-                )
-                return False
+        return await self._update_model(
+            litellm_model_id, {"blocked": blocked}, "Set blocked"
+        )
 
     async def _delete_one(self, mid: str) -> bool:
         async with self._semaphore:
@@ -397,23 +395,7 @@ class LiteLLMClient:
         litellm_params: dict,
     ) -> bool:
         body: dict = {"model_name": model_name, "litellm_params": litellm_params}
-        async with self._semaphore:
-            try:
-                resp = await self._client.patch(
-                    f"{self.base_url}/model/{litellm_model_id}/update",
-                    json=body,
-                    timeout=self._write_timeout,
-                )
-                resp.raise_for_status()
-                logger.info(
-                    "Renamed litellm_id=%s to %s", litellm_model_id, model_name
-                )
-                return True
-            except Exception as e:
-                logger.error(
-                    "Failed to rename %s: %s", litellm_model_id, _error_detail(e)
-                )
-                return False
+        return await self._update_model(litellm_model_id, body, f"Renamed to {model_name}")
 
     async def _patch_one(
         self,
@@ -424,19 +406,7 @@ class LiteLLMClient:
         body: dict = {"litellm_params": litellm_params}
         if model_info:
             body["model_info"] = model_info
-        async with self._semaphore:
-            try:
-                resp = await self._client.patch(
-                    f"{self.base_url}/model/{litellm_model_id}/update",
-                    json=body,
-                    timeout=self._write_timeout,
-                )
-                resp.raise_for_status()
-                logger.info("Patched model litellm_id=%s", litellm_model_id)
-                return True
-            except Exception as e:
-                logger.error("Failed to patch %s: %s", litellm_model_id, _error_detail(e))
-                return False
+        return await self._update_model(litellm_model_id, body, "Patched model")
 
 
 def _error_detail(exc: Exception) -> str:

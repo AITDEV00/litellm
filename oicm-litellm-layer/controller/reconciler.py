@@ -177,6 +177,25 @@ class SyncReconciler:
         self.litellm = litellm
         self.pricing = pricing
 
+    async def _discovery_params(self, model: OicmModel) -> dict:
+        """The litellm_params discovery owns for this deployment.
+
+        The rename and patch lanes both write `model` and `api_base` plus
+        whatever pricing resolves, and nothing else: every key the operator set
+        through the admin API must stay untouched, because the gateway merges
+        rather than replaces. One builder keeps that boundary defined once.
+        """
+        params: dict = {
+            "model": f"{model.provider}/{model.model_id}",
+            "api_base": model.api_base,
+        }
+        if model.api_surface:
+            params["api_surface"] = model.api_surface
+        inherited = pricing_to_params(await self.pricing.resolve(model.model_id))
+        if inherited:
+            params.update(inherited)
+        return params
+
     async def compute_plan(
         self,
         k8s_models: Dict[str, OicmModel],
@@ -283,14 +302,7 @@ class SyncReconciler:
             existing_model_name = existing_entry.get("model_name", "")
             if existing_model_name != model.model_name:
                 if existing_id:
-                    pricing = await self.pricing.resolve(model.model_id)
-                    params: dict = {
-                        "model": f"{model.provider}/{model.model_id}",
-                        "api_base": model.api_base,
-                    }
-                    inherited = pricing_to_params(pricing)
-                    if inherited:
-                        params.update(inherited)
+                    params = await self._discovery_params(model)
                     plan.renames.append((existing_id, model.model_name, params))
                 else:
                     pricing = await self.pricing.resolve(model.model_id)
@@ -306,16 +318,7 @@ class SyncReconciler:
                     plan.new_state[key] = model
                     continue
 
-                patch_params: dict = {
-                    "model": f"{model.provider}/{model.model_id}",
-                    "api_base": model.api_base,
-                }
-                if model.api_surface:
-                    patch_params["api_surface"] = model.api_surface
-                pricing = await self.pricing.resolve(model.model_id)
-                inherited = pricing_to_params(pricing)
-                if inherited:
-                    patch_params.update(inherited)
+                patch_params = await self._discovery_params(model)
                 patch_model_info: dict = {
                     "mode": to_litellm_mode(model.mode),
                     # Stamped so the stored row wins per-key over the gateway's

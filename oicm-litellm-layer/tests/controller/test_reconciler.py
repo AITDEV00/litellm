@@ -973,6 +973,34 @@ async def test_rename_patches_the_name_instead_of_replacing_the_row():
 
 
 @pytest.mark.asyncio
+async def test_rename_params_match_the_patch_lane():
+    """The rename lane and the patch lane are one builder, `_discovery_params`.
+
+    The old rename lane omitted `api_surface` while the patch lane stamped it,
+    so a renamed hamsa row would keep a stale surface until the next patch.
+    Both lanes must carry exactly the discovery-owned keys, no more and no
+    fewer, or a rename converges less than the cycle after it.
+    """
+    reconciler = _reconciler_with_costs(None)
+    model = _make_model("surface-uuid", model_id="hamsa-tts-new", provider="hamsa")
+    model = replace(model, api_surface="v1")
+    renamed_from = replace(
+        _make_model("surface-uuid", model_id="hamsa-tts-old", provider="hamsa"),
+        api_surface="v1",
+    )
+    entry = _entry_matching(renamed_from, "id-surface")
+    entry["model_name"] = "hamsa/hamsa-tts-old"
+
+    plan = await reconciler.compute_plan(
+        {"surface-uuid": model}, {"surface-uuid": [entry]}
+    )
+
+    assert len(plan.renames) == 1
+    _, _, rename_params = plan.renames[0]
+    assert rename_params["api_surface"] == "v1"
+
+
+@pytest.mark.asyncio
 async def test_rename_of_an_unregistered_deployment_still_registers():
     """A rename with no existing row has nothing to patch, so it registers."""
     reconciler = _reconciler_with_costs(None)
