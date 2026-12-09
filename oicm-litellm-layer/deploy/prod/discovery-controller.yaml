@@ -127,7 +127,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: controller
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/oicm-discovery-controller:0.1.0-20261208-aac5b7c@sha256:8b32421e81b4324003f3c52e93c1ca12b3a743c9c5a0b73a078a54bb713ec079
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/oicm-discovery-controller:0.1.0-20261209-bdd5bf6@sha256:0919b5a32332f0af2da86bfa36a368f8000b33e5399a7a210a65f4a9cdeee1a4
           # The version tag is immutable (semver + date + git SHA), so prod can
           # never silently change builds on a rollout or node reboot. Bump it
           # deliberately with `make controller-release`.
