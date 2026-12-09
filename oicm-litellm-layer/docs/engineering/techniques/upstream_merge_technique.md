@@ -32,7 +32,7 @@
 > (2) merges the upstream **tag directly into the existing custom branch while
 > the custom branch is checked out** (never the reverse), (3) resolves each
 > conflict by class, (4) verifies compile + drop-detection wiring, (5) audits
-> files the merge deleted, (6) ratchets lint budgets on the custom branch,
+> files the merge deleted, (6) checks the lint gates against the merge-base,
 > (7) **updates the smoke suite to cover anything the merge changed, then
 > deploys the merged image to dev and runs that suite against it**, and
 > (8) commits a proper two-parent merge commit (first parent = custom)
@@ -41,6 +41,16 @@
 > **Steps 7 and 8 are the only ones that test the deployed artifact.** Steps 0-6
 > prove the tree; only the container proves the gateway. A merge is not done
 > until `make smoke` passes against the dev deployment of the merged image.
+
+---
+
+## Active merge resumption
+
+The dated [v1.108.28 resumption record](../../operations/reports/v1.108.28-merge-resumption.md)
+contains the saved branch, exact merge parents, conflict decisions, observed
+validation scope, stopped-build state, and remaining dev-smoke commands.
+**Final corrected-image smoke is pending. Production stays on v1.108.21.**
+Read that record before doing any further work on this upstream release
 
 ---
 
@@ -128,7 +138,7 @@ from the custom branch before resolving anything.
 | **A merge regression that no unit test covers** | Dropped mount, lost re-export, changed route path; only visible over HTTP against a real gateway | Step 7: `make smoke-fast` |
 | **Wholesale side-taking during conflict resolution** | The v1.108.5 merge took the upstream blob wholesale for 302 conflicted files and explicitly checked out 18 more that never conflicted, dropping behavioral fixes (scan caps, client disconnects, `dispose()`-style guards) that lived in upstream-owned files — and their per-file regression tests died in the same resolution, so every gate stayed green | Step 4.5: `scripts/merge_content_audit.py`; Step 3 ban on bulk side-taking |
 | Hosting environment lacks native artifacts | A virtualenv with a stale `_native` extension can fail on imports or tests absent from the Python merge. Full `uv sync --frozen` and the source image's Rust toolchain are the relevant checks, not a system `python` import | Run the complete image build before deploy and do not patch source to accommodate an incomplete host venv |
-| Lint budget left stale after merge | Merge adds errors but budgets weren't ratcheted; no automation ratchets this branch | Step 6: `make lint-budget-update` |
+| Lint rule count grows against the merge-base | A resolution introduces a violation the branch does not already carry | Step 6: `make lint` and repair the new violation; no budget edit |
 | **`uv.lock` reverted as a "local artifact"** | `uv.lock` carries **OICM-only deps** (`openrouter`, and its transitive `jsonpath-python`); reverting it silently drops them → Docker `uv sync --frozen` can't install → `ModuleNotFoundError: openrouter` at runtime | Step 4 / deploy smoke test |
 
 ---
@@ -289,11 +299,8 @@ Classify each conflict:
   also *staged additions* of out/ paths that are new upstream — end Step 3 by
   re-running `git rm -r --cached litellm/proxy/_experimental/out` so they do
   not creep back into the tree; see the re-import trap in Step 0.)
-- **Lint budget files** (`basedpyright-code-budget.json`,
-  `ruff-strict-budget.json`, `type-discipline-budget.json`,
-  `test-quality-budget.json`) — take ours, then ratchet in Step 6. Taking ours
-  keeps the ceilings the branch already earned; the ratchet is a separate,
-  deliberate commit.
+- **Lint rule counts** — check the current merge-base gates in Step 6. The old
+  four budget files no longer exist and there is no ratchet to run
 - **Real source files** — merge line by line, **always keeping the OICM custom
   logic** and carrying the upstream structural/typing changes across. The full
   list of custom-kept resolutions in v1.97.0 (paths as they were at that
@@ -483,98 +490,34 @@ That audit restored five (their subjects still exist), retired the embedding
 `extra_body` patch, and deliberately dropped the rest as superseded — the
 decision record is commit `104fcbcf2a` and its CHANGELOG entry.
 
-### Step 6 — Lint budget ratchet (mandatory post-merge on the custom branch)
+### Step 6 — Merge-base lint checks (mandatory)
 
-`CLAUDE.md` forbids editing or committing the four `*-budget.json` files on a
-**PR branch** and forbids running `make lint-budget-update` there, because a
-hosted Devin automation ratchets the repository default branch in its own PR
-and concurrent PRs would otherwise fight over the same `"limit"` lines. That
-rule does not cover this workflow: the `jya0-v<X>.0` branch is long-lived, work
-lands on it as direct commits (no PR merge commits authored by us), and the
-automation targets `litellm_internal_staging` on the fork, not this branch. No
-automation has ever ratcheted a budget here, so if this step is skipped the
-ceilings never come down.
+The four deleted budget files have no replacement ratchet step. `make lint`
+checks each rule's current count against the count at the merge base. Every
+rule must stay within its ceiling. Fix the source; do not restore deleted
+budget files or reintroduce `make lint-budget-update`.
 
-Check whether a ratchet is actually due before running it. The gates measure
-head violations against `merge-base($BASE_REF, HEAD)`, so a merge that already
-landed upstream counts as a base shift rather than as head improvement:
+Before running the merge-base checks, commit the merge and its resolutions.
+`make lint` computes the base against `HEAD`, not the staged merge tree. A
+second-parent-only comparison therefore measures the wrong delta on an open
+merge.
 
-```bash
-git log --oneline -3 -- '*budget.json'    # last ratchet commit
-BASE=$(python3 scripts/default_branch.py --base '')
-git diff --stat "$(git merge-base "$BASE" HEAD)" HEAD -- '*budget.json'
-```
-
-Run once on a clean working tree:
+After that commit, compare against the recorded custom parent with
+`BASE_REF=$OLD_CUSTOM_HEAD`. Set it for the whole `make lint` invocation, not
+only for one command inside it. This measures everything introduced between
+the custom parent and the final merge while keeping the check meaningful for
+future commits.
 
 ```bash
-make lint-budget-update
+git commit -m "chore: merge upstream v1.108.28 into custom branch"
+PATH="$PWD/.venv/bin:$PATH" make lint BASE_REF="$OLD_CUSTOM_HEAD"
 ```
 
-This runs four gates (the basedpyright one takes ~8 minutes; it provisions a
-`.venv-typecheck` and runs head+base passes):
-- `make lint-ruff-budget-update` (ruff-strict)
-- `make lint-type-discipline-budget-update` (type-discipline)
-- `make lint-test-quality-budget-update` (test-quality)
-- `make lint-basedpyright-budget-update` (basedpyright, slowest)
-
-Each reports a ratchet, e.g. "Ratcheted basedpyright limits down by 2416 errors
-this branch fixed across 48 rules". Commit the budgets separately:
-
-```bash
-git add ruff-strict-budget.json type-discipline-budget.json \
-  test-quality-budget.json basedpyright-code-budget.json
-git commit -m "chore(lint): ratchet budgets after v1.102.0 merge"
-```
-
-> **The ratchet can write limits below the current count. Read the diff.**
-> Every gate's `ratcheted_budget` is
-> `max(0, limit - max(0, base - current))`, which assumes `limit >= base`.
-> On this branch that assumption fails: the merge-base with the fork default is
-> ~7200 commits back, so `base` is often far above the stored `limit`, and
-> subtracting the whole delta overshoots past `current`. Measured on the
-> v1.102.0 tip, one ruff-strict run takes `ANN401` from `1156` to `434` while
-> head has `573`, and a second run takes it to `0`. Breaching rules go 22 to 26
-> after one run and 33 after two, so the ratchet is not idempotent and repeated
-> runs destroy the budget. It does not turn the gate red immediately, because
-> `evaluate` also requires `total > base`, and the stale base hides the
-> overshoot. It corrupts the next merge's baseline instead.
->
-> After any ratchet, diff every rule against the live count and restore the
-> ones that landed low:
->
-> ```bash
-> git diff -- ruff-strict-budget.json
-> PATH="$PWD/.venv/bin:$PATH" ruff check litellm --config ruff-strict.toml \
->   --output-format json | python3 -c 'import json,sys,collections; \
-> c=collections.Counter(i["code"] for i in json.load(sys.stdin)); \
-> [print(f"{k} head={v}") for k,v in sorted(c.items())]'
-> ```
->
-> A correct ratchet is one run, reviewed, with no limit below head.
-> Do not run it twice.
-
-CI enforces the ratchet direction separately and non-gating:
-`scripts/budget_ratchet_check.py` runs in `test-linting.yml` and turns red if
-any `limit` rises, a rule is dropped, or a budget file is deleted. It is
-deliberately not a required check, so a justified bump can still merge once a
-human accepts the red.
-
-> **Budget gotcha:** if the working tree contains unrelated changes (e.g. an
-> uncommitted image-tag bump), the ratchet measures them too. Commit the merge
-> resolution to a clean tree, or stash the unrelated change, before running.
-
-> **State at the v1.102.0 tip:** the last ratchet is `ec2070034e` (2026-09-02,
-> after the v1.99.1 merge). The v1.102.0 merge itself preserved the custom
-> budgets byte for byte and no ratchet followed it, so one is overdue.
->
-> The ruff-strict gate is already red at this tip: 22 rules sit above their
-> stored limit (largest gaps `TID251` 1126 over 0, `F401` 281 over 23, `RET504`
-> 175 over 0, `RUF012` 240 over 168). That is a pre-existing state, not a
-> ratchet result, and it means a passing gate is not the bar for Step 6. Do not
-> try to "fix" it by ratcheting: a ratchet only lowers ceilings, it never
-> removes violations, and here it would push several limits further below head.
-> Clear the violations or accept the red explicitly.
+The basedpyright check provisions `.venv-typecheck` and may take several
+minutes. Reuse its cached base counts when available. Do not waive an increase
+because the full historical tree already has violations; remove the new ones
+or an equal number elsewhere. The only fixed ceilings are the `reportAny` and
+`reportExplicitAny` caps in `scripts/type_check_gate.py`.
 
 ### Step 7 — Update the smoke suite, deploy to dev, run it (mandatory)
 
@@ -735,11 +678,9 @@ git worktree remove /tmp/base --force && git worktree remove /tmp/old --force &&
   edits is the top source of "compiles upstream but not after the merge". Build
   the file list *before* resolving the last conflict; `git ls-files -u` is
   empty once the index is clean.
-- **Ratchet the lint budgets on the custom branch.** Four separate budget
-  files; run `make lint-budget-update` on a clean tree. The `CLAUDE.md` ban on
-  budget edits targets PR branches because a hosted automation ratchets the
-  repository default branch; that automation has never touched this branch, so
-  skipping the ratchet here leaves the ceilings stale indefinitely.
+- **Check the lint gates against the current merge-base.** Budget files and
+  the ratchet were retired. Any increase in a rule count needs a repair or an
+  offsetting cleanup, not a larger ceiling
 - **Drop-detection tests are your safety net — with limits.** The OICM slice
   refactors are covered by `tests/unit/proxy/test_oicm_drop_detection.py`;
   a future merge that drops a mount/re-export/callback fails a test instead of

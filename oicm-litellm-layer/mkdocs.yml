@@ -443,6 +443,7 @@ nav:
       - Before/After Correct Configuration: operations/performance/before-after-correct-configuration.md
   - Reports:
       - ADEOGPT Model Performance (7d): operations/reports/ADEOGPT-MODEL-PERFORMANCE.md
+      - v1.108.28 Merge Resumption (in progress): operations/reports/v1.108.28-merge-resumption.md
       - jya0-v1.108.21 Prod Release (2026-12-01): operations/reports/jya0-v1.108.21-release.md
   - Persona Drift:
       - Spike Note: engineering/persona-drift/SPIKE.md

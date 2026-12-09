@@ -409,6 +409,44 @@ def redacted_litellm_params(params: Mapping[str, object], *, redact_request_body
     }
 
 
+def _is_async_result(result: object) -> bool:
+    return (
+        asyncio.iscoroutine(result)
+        or inspect.iscoroutinefunction(result)
+        or hasattr(result, "__aiter__")
+        or hasattr(result, "__anext__")
+    )
+
+
+def _redacted_result(result) -> object:
+    _result: Final = copy.deepcopy(result)
+    if isinstance(_result, litellm.ModelResponse):
+        if hasattr(_result, "choices") and _result.choices is not None:
+            for choice in _result.choices:
+                _redact_choice_content(choice)
+        redact_vertex_ai_metadata_from_logged_object(_result)
+        _redact_bedrock_guardrail_trace(_result)
+    elif isinstance(_result, dict) and "choices" in _result:
+        if _result.get("choices") is not None:
+            _redact_model_response_dict_choices(_result["choices"], REDACTED_BY_LITELLM)
+        redact_vertex_ai_metadata_from_logged_object(_result)
+        _redact_bedrock_guardrail_trace(_result)
+    elif isinstance(_result, dict) and "output" in _result:
+        if isinstance(_result.get("output"), list):
+            _redact_responses_api_output_dict(_result["output"], REDACTED_BY_LITELLM)
+    elif isinstance(_result, litellm.ResponsesAPIResponse):
+        if hasattr(_result, "output"):
+            _redact_responses_api_output(_result.output)
+        if hasattr(_result, "reasoning") and _result.reasoning is not None:
+            _result.reasoning = None
+    elif isinstance(_result, litellm.EmbeddingResponse):
+        if hasattr(_result, "data") and _result.data is not None:
+            _result.data = []
+    else:
+        return {"text": REDACTED_BY_LITELLM}
+    return _result
+
+
 def perform_redaction(model_call_details: dict[str, object], result, redact_streaming_responses: bool = True):
     """
     Performs the actual redaction on the logging object and result.
@@ -449,14 +487,7 @@ def perform_redaction(model_call_details: dict[str, object], result, redact_stre
 
     # Redact result
     if result is not None:
-        # Check if result is a coroutine, async generator, or other async object - these cannot be deepcopied
-        if (
-            asyncio.iscoroutine(result)
-            or inspect.iscoroutinefunction(result)
-            or hasattr(result, "__aiter__")
-            or hasattr(result, "__anext__")  # async generator
-        ):  # async iterator
-            # For async objects, return a simple redacted response without deepcopy
+        if _is_async_result(result):
             return {"text": REDACTED_BY_LITELLM}
 
         if not (
@@ -465,34 +496,7 @@ def perform_redaction(model_call_details: dict[str, object], result, redact_stre
         ):
             return {"text": REDACTED_BY_LITELLM}
 
-        _result: Final = copy.deepcopy(result)
-        if isinstance(_result, litellm.ModelResponse):
-            if hasattr(_result, "choices") and _result.choices is not None:
-                for choice in _result.choices:
-                    _redact_choice_content(choice)
-            redact_vertex_ai_metadata_from_logged_object(_result)
-            _redact_bedrock_guardrail_trace(_result)
-        elif isinstance(_result, dict) and "choices" in _result:
-            # Handle dict representation of ModelResponse (e.g., from model_dump())
-            if _result.get("choices") is not None:
-                _redact_model_response_dict_choices(_result["choices"], REDACTED_BY_LITELLM)
-            redact_vertex_ai_metadata_from_logged_object(_result)
-            _redact_bedrock_guardrail_trace(_result)
-        elif isinstance(_result, dict) and "output" in _result:
-            if isinstance(_result.get("output"), list):
-                _redact_responses_api_output_dict(_result["output"], REDACTED_BY_LITELLM)
-        elif isinstance(_result, litellm.ResponsesAPIResponse):
-            if hasattr(_result, "output"):
-                _redact_responses_api_output(_result.output)
-            # Redact reasoning field in ResponsesAPIResponse
-            if hasattr(_result, "reasoning") and _result.reasoning is not None:
-                _result.reasoning = None
-        elif isinstance(_result, litellm.EmbeddingResponse):
-            if hasattr(_result, "data") and _result.data is not None:
-                _result.data = []
-        else:
-            return {"text": REDACTED_BY_LITELLM}
-        return _result
+        return _redacted_result(result)
 
 
 def should_redact_message_logging(model_call_details: dict) -> bool:

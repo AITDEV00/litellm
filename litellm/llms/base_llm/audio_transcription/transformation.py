@@ -136,6 +136,14 @@ class BaseAudioTranscriptionConfig(BaseConfig, ABC):
         """
         return None
 
+    def transform_audio_transcription_response_for_request(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        optional_params: Mapping[str, object],
+    ) -> TranscriptionResponse:
+        return self.transform_audio_transcription_response(raw_response=raw_response)
+
     def transform_request(
         self,
         model: str,
@@ -181,7 +189,7 @@ class BaseAudioTranscriptionConfig(BaseConfig, ABC):
         provider_specific_params: Final = {}
         for key, value in optional_params.items():
             # Skip None values
-            if value is None:
+            if value is None or not isinstance(key, str):
                 continue
 
             # Skip excluded parameters
