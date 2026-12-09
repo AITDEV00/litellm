@@ -104,6 +104,116 @@ Note that `model_info.default_reasoning_effort` is not an injection mechanism.
 Its only consumer is the OpenAI GPT-5 sampling-param guard, and it cannot hold
 `max`.
 
+### Runbook: set DeepSeek-V4.1-Flash to max
+
+Run this from `oicm-litellm-layer/`. The deployment **id** is required, not the
+model name: several deployments share the name `deepseek-ai/DeepSeek-V4.1-Flash`
+(a live one per serving host, plus Stopped leftovers), and the script refuses an
+ambiguous match rather than guessing.
+
+```bash
+export PROXY_BASE_URL="https://litellm.ecouncil.ae"
+export LITELLM_API_KEY="$(python3 scripts/get_master_key.py | tr -d '\n\r')"
+
+# 1. Find the id of the deployment that is actually serving.
+curl -sk "$PROXY_BASE_URL/model/info" -H "Authorization: Bearer $LITELLM_API_KEY" \
+  | jq -r '.data[]
+      | select(.model_name == "deepseek-ai/DeepSeek-V4.1-Flash")
+      | "\(.model_info.id)  status=\(.model_info.oicm.status // "n/a")  effort=\(.litellm_params.reasoning_effort // "<unset>")"'
+```
+
+Pick the row whose `status` is `Ready`. Then dry-run, then apply:
+
+```bash
+./scripts/models/set_reasoning_effort_default.sh <model-id> max          # dry run
+./scripts/models/set_reasoning_effort_default.sh <model-id> max --apply  # write
+```
+
+The script prints the current value, the tiers the deployment advertises, then
+verifies with repeated reads requiring two consecutive agreements, because
+`/model/info` is served from a per-replica cache that lags writes by a few
+seconds. A single read is not evidence either way.
+
+### Prove it took effect
+
+`reasoning_effort` is not visible in the response, so measure the reasoning
+tokens. Every request carries a unique nonce so the response cache always
+misses; without it a repeated prompt is served from Redis and the reasoning
+count is meaningless.
+
+```bash
+KEY=$(python3 scripts/get_master_key.py | tr -d '\n\r')
+M="deepseek-ai/DeepSeek-V4.1-Flash"
+Q="A farmer has 17 sheep. All but 9 run away. Then he buys 3 times the remaining number, then sells half. How many does he have? Show each step."
+run() {
+  N=$(date +%s%N)
+  echo -n "$1 "
+  curl -sk https://litellm.ecouncil.ae/v1/chat/completions \
+    -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$M\",\"messages\":[{\"role\":\"user\",\"content\":\"nonce $N: $Q\"}],\"max_tokens\":4000,\"temperature\":0.1$2}" \
+    | jq -c '{reasoning: .usage.completion_tokens_details.reasoning_tokens, ct: .usage.completion_tokens}'
+}
+run "default(max)   " ""
+run "none           " ',"reasoning_effort":"none"'
+run "high           " ',"reasoning_effort":"high"'
+run "max explicit   " ',"reasoning_effort":"max"'
+```
+
+Expected shape, from verified runs on 2026-12-09:
+
+```
+default(max)     {"reasoning":152,"ct":271}
+none             {"reasoning":0,"ct":177}
+high             {"reasoning":106,"ct":224}
+max explicit     {"reasoning":207,"ct":328}
+```
+
+The signal is the relationship, not these exact counts, which move with the
+prompt and the model's own sampling. The default must be far above `high`, in
+the same range as an explicit `max`, and `none` must be `reasoning: 0`. Give the
+run several seconds of room: `max_tokens` must be large enough that a thinking
+run is not truncated into `content: null`.
+
+### What silently removes this setting again
+
+Two events drop the stored value, and both look harmless in the logs.
+
+A **served-id change** used to be handled as a delete plus a register, and
+registration rebuilds the row from `_register_payload`, which never writes
+`reasoning_effort`. The controller now patches the name in place instead, so a
+rename preserves the value. This is why a rollout that flips the served name
+between `DeepSeek-V4.1-Flash-1017` and `DeepSeek-V4.1-Flash` no longer costs the
+setting.
+
+A **failed `/v1/models` probe during a rollout** makes discovery substitute the
+deployment uuid for the model id, which is not a rename. Models carry
+`model_id_is_fallback` for that case, and the controller reconciles only routing
+state for such a row, never identity.
+
+Neither fix is a substitute for the check: after any controller rollout or host
+replacement, re-read the row and re-run the probe above. If the value is gone,
+re-run the apply step. See
+`docs/platform/discovery-controller/logic-map-and-code-smell-audit.md` for the
+code paths.
+
+### Setting it from the Admin UI instead
+
+The UI also works, because the edit form round-trips every `litellm_params` key
+through the LiteLLM Params JSON textarea. Open
+`https://litellm.ecouncil.ae/ui/models-and-endpoints/?model=<model-id>`, choose
+the Ready row, Edit Settings, and add `"reasoning_effort": "max"` to
+`litellm_params`.
+
+Prefer the script for this. It patches only the one key, verifies the write, and
+records what it changed, while a UI save rewrites the whole parameter blob
+including keys you did not intend to touch.
+
+Do not use `extra_body.chat_template_kwargs.thinking: true` for this. It is the
+raw SGLang switch, it pins thinking on with no effort tier, and it lives on a
+field no controller source produces, so it is the first thing lost when a row is
+rebuilt. It is the mechanism that failed before `reasoning_effort` became the
+sanctioned default.
+
 ## Reproducing
 
 `scripts/probes/probe_reasoning.py` runs the probes. Every request carries a unique

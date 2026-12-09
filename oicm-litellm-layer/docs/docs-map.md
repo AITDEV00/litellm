@@ -158,6 +158,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | adeo/auto cascade guide (three-tier route, entitlement, billing) | `docs/guides/models-and-voice/ADEO_AUTO_GUIDE.md` |
 | Gateway guide (Hamsa TTS/LLM/voice/STT) | `docs/guides/models-and-voice/GATEWAY_GUIDE.md` |
 | Reasoning control guide | `docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md` |
+| Setting a gateway thinking default (runbook + proof probe) | `docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md#setting-a-gateway-default` |
 | HAMSA STT guide | `docs/guides/models-and-voice/HAMSA_STT_GUIDE.md` |
 | Hamsa TTS New `/v1` guide | `docs/guides/models-and-voice/HAMSA-TTS-NEW-V1-GUIDE.md` |
 | Inception TTS/STT guide | `docs/guides/models-and-voice/INCEPTION_TTS_STT_GUIDE.md` |
