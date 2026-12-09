@@ -11,7 +11,7 @@ cookbook, and live probes through the gateway.
 |---|---|---|---|
 | `deepseek-ai/DeepSeek-V4.1-Flash` | none, minimal, low, medium, high, xhigh, max | max | Yes, `reasoning_effort: "none"` |
 | `moonshotai/Kimi-K3` | low, high, max | max | Yes, `reasoning_effort: "none"` |
-| `zai-org/GLM-5.3-Flash` | low, high | max | Yes, `reasoning_effort: "none"` |
+| `zai-org/GLM-5.3-Flash` (alias) | as its target | as its target | as its target |
 | `zai-org/GLM-5.3` | low, high | max | No, always-on |
 | `Qwen/Qwen3.8-Flash-Next-FP8` | low, medium, xhigh | xhigh | Yes, `reasoning_effort: "none"` |
 
@@ -19,6 +19,13 @@ The tier set is not a gateway-wide enum. SGLang forwards `reasoning_effort`
 straight into the checkpoint's chat template, so each model implements its own
 accepted set. A tier that a sibling model accepts can be ignored or rejected
 here.
+
+Tiers follow the weights, not the name. `zai-org/GLM-5.3-Flash` is an alias of
+`deepseek-ai/DeepSeek-V4.1-Flash`, so it accepts every DeepSeek tier and
+defaults to `max`. An earlier revision of this table listed a narrower GLM tier
+set for that name, from when the name existed as its own unmanaged entry with
+its own parameters. Read the routing table in the admin API guide before you
+assume a name's tier set, and probe the name you actually send.
 
 The table covers the models that were probed directly. Four other models on the
 gateway also emit reasoning content and are not tabulated above:
@@ -52,11 +59,11 @@ Kimi K3 always thinks. `low`, `high`, and `max` are honored and default to
 `max`. Other tiers are accepted without error but are not honored, so they
 fall back to the template default.
 
-GLM-5.3-Flash honors `low` and `high`, both close to the reasoning floor, so
-they produce only a few reasoning tokens. Tiers above `high` fall back to
-`max`. The cookbook documents disabling with `chat_template_kwargs:
-{"thinking": false}`, but on this gateway the top-level `reasoning_effort:
-"none"` is the reliable switch.
+GLM-5.3-Flash is an alias of DeepSeek-V4.1-Flash, so it honors the full
+DeepSeek tier set and inherits the `max` default. The name is kept because
+callers depend on it, not because the weights are GLM. When the name existed as
+its own entry it honored only `low` and `high`; that measurement no longer
+describes what the name does.
 
 GLM-5.3 (non-Flash) honors `low` and `high`. Everything else, including
 `medium`, `xhigh`, `max`, and `none`, falls through to `max`. It is always-on.

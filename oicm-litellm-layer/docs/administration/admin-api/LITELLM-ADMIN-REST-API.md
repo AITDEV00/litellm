@@ -1216,7 +1216,9 @@ The controller (`oicm-litellm-layer/controller`) groups LiteLLM models by the `o
 
 The controller's `_pick_richest_entry` logic ranks genuinely separate deployments by the number of config keys (`rpm`, `tpm`, `max_parallel_requests`, cost fields) present in `litellm_params`. A duplicate that only adds extra body fields (e.g. `chat_template_kwargs`) loses to the original.
 
-Models without an `oicm_uuid` in `model_info` are invisible to the controller and never deleted by it. A temporary unmanaged duplicate is useful during a backend migration only. Once the old workload is undeployed, delete that duplicate and use `model_group_alias` instead: a `POST /model/new` that reuses a public `model_name` is another router deployment, not a global alias.
+Models without an `oicm_uuid` in `model_info` are invisible to the controller and never deleted by it. That immunity is a supported, deliberate pattern, not a temporary workaround. An unmanaged entry exists so one upstream deployment can answer to more than one public name, where the second name needs its own request parameters, headers or body fields. Use `model_group_alias` when the second name needs nothing of its own (see "Model-group aliases"); use an unmanaged entry when it does. A `POST /model/new` that reuses a public `model_name` is another router deployment, not a global alias, and that is exactly what makes per-name parameters possible.
+
+Both patterns are in production use and both are expected to outlive any single backend migration. A public name is a contract we keep with callers. The workload behind it is an implementation detail we replace. Renaming or repointing a public name onto different weights, a different engine, or a different vendor is intended behavior. A model id such as `zai-org/GLM-5.3-Flash` that currently reaches a `deepseek-ai/DeepSeek-V4.1-Flash` deployment is not a misconfiguration and is not a defect. Read the routing table, not the name, when you need to know what actually serves a request.
 
 ##### Verified regression: global aliases caused target deletion (2026-11-11)
 
@@ -1248,8 +1250,8 @@ inference share one `x-litellm-model-id` and canonical `x-litellm-model-api-base
 Repeated `Starting full sync` / `Full sync complete` messages must contain no
 `Deleted` / re-registration of that target. A `db_model` read, a transient
 `Cannot edit config-based model` patch, or a stale router-settings read cannot
-replace this direct identity check. Do not restore the route with a transient
-unmanaged `/model/new` row as the long-term solution.
+replace this direct identity check. Prefer an alias, or a deliberate unmanaged
+entry when per-name parameters are required, over repointing this route ad hoc.
 
 #### 2. LiteLLM Proxy `add_deployment` background job (in-memory eviction)
 
@@ -1781,6 +1783,119 @@ unmanaged entry instead (see "Creating a persistent duplicate"). Usage
 attribution splits either way: spend logs key on the requested `model_group`,
 so an alias and its target already record two usage buckets while sharing one
 `model_id`.
+
+Picking between the two is a single question: does the second name need
+anything of its own.
+
+| Second name needs | Use |
+|---|---|
+| Nothing, just another id for the same behavior | `model_group_alias` |
+| Its own headers, body fields, timeouts, retries or limit | Unmanaged `/model/new` entry |
+
+An alias is the default and the cheaper option. It leaves one deployment, one
+parameter set and one set of weights to reason about. Reach for an unmanaged
+entry only when the extra per-name behavior is the whole point, for example a
+name that must disable thinking to preserve instruct behavior while the
+thinking name stays on the same upstream.
+
+Per-name parameters are what an alias cannot express, and that is the only
+reason the unmanaged pattern exists. Both names may also point at completely
+different weights. A public name is not a promise about which model serves it.
+Existing team and key allowlists keep working across either mechanism, because
+authorization resolves the alias and the shared deployment id, not the
+upstream weights.
+
+#### An alias write is not visible to traffic until the caches are flushed
+
+`POST /router/settings` writes the map, and the next `/router/settings` read
+returns it, so the write looks complete. Inference on a different worker still
+fails with `Invalid model name passed in model=<alias>`, because each worker
+holds its own router state and the cache TTL can exceed the read-back window.
+`/v1/models` may also list the alias while calls to it still fail, since the
+listing and the dispatch path are resolved separately.
+
+Always flush after a write, then prove it with a real completion. Do not treat
+the settings read-back, or the `/v1/models` listing, as the success signal.
+
+```bash
+curl -sk -X POST "$PROXY_BASE_URL/cache/flushall" \
+  -H "Authorization: Bearer $LITELLM_API_KEY"
+```
+
+#### Converting an unmanaged entry into an alias
+
+Sequence matters. A name cannot be both a deployment and an alias, so the
+deployment must go before the alias is added, and every caller of that name is
+unauthorized for the gap in between. Keep the gap to one shell invocation and
+flush immediately.
+
+Measured on a name serving about 2,000 calls per hour, the gap cost 60 failed
+requests in a 14 second window. Traffic recovered to normal volume in the same
+minute. Schedule the change in a quiet period if the name is busy, or point the
+name at the target through a second unmanaged entry first so there is no gap at
+all.
+
+```bash
+MODEL_ID=$(curl -sk "$PROXY_BASE_URL/v2/model/info?size=1000" \
+  -H "Authorization: Bearer $LITELLM_API_KEY" \
+  | jq -r --arg n "zai-org/GLM-5.3-Flash" \
+      '.data[]? | select(.model_name == $n) | .model_info.id')
+
+curl -sk -X POST "$PROXY_BASE_URL/model/delete" \
+  -H "Authorization: Bearer $LITELLM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"id\": \"$MODEL_ID\"}"
+
+PROXY_BASE_URL="$PROXY_BASE_URL" LITELLM_API_KEY="$LITELLM_API_KEY" \
+  ./scripts/models/model_aliases.sh add \
+    zai-org/GLM-5.3-Flash deepseek-ai/DeepSeek-V4.1-Flash --apply
+
+curl -sk -X POST "$PROXY_BASE_URL/cache/flushall" \
+  -H "Authorization: Bearer $LITELLM_API_KEY"
+```
+
+Verify with a real call, not with settings reads: a completion to the alias
+must return the target's `x-litellm-model-id`. Also prove authorization scope,
+because an alias is resolved for allowlists but must not widen access. A key
+whose `models` list contains only the alias name must be allowed to call the
+alias and refused when it asks for the target name directly.
+
+Deleting the unmanaged row is safe from the controller's point of view only
+because the row had no `oicm_uuid`. Verify that before deleting. A row the
+controller manages comes back on the next sync and the alias then collides with
+it. Do not convert a managed deployment into an alias, since the controller
+will re-register that name underneath the alias.
+
+#### Current production inventory (2026-12-09)
+
+Every public name in production resolves through one of these paths. Read this
+table before concluding that a name is misrouted. A name that disagrees with
+the weights it serves is expected.
+
+| Public name | Mechanism | Serves |
+|---|---|---|
+| `Qwen3.6-35B-A3B-FP8` | alias | `Qwen/Qwen3.6-35B-A3B-FP8` |
+| `zai-org/GLM-5.3-Flash` | alias | `deepseek-ai/DeepSeek-V4.1-Flash` |
+| `Qwen/Qwen3-Next-80B-A3B-Instruct` | unmanaged entry | `hosted_vllm/Qwen/Qwen3.8-Flash-Next-FP8` |
+| `adeo/auto` | unmanaged entry | router pipeline, not a model |
+| `hamsa-stt` | unmanaged entry | `hamsa/hamsa-stt` |
+| `deepseek-ai/DeepSeek-V4.1-Flash` | controller-managed | vLLM on the B300 host |
+
+`zai-org/GLM-5.3-Flash` was an unmanaged entry carrying `reasoning_effort: max`
+plus `extra_body: {chat_template_kwargs: {thinking: true}}`. It became an alias
+once `reasoning_effort: max` on the target was sufficient to drive thinking, at
+which point the extra body field had nothing left to do. The conversion removed
+the second parameter set deliberately, so that name now inherits the target's
+parameters exactly. Any future need for per-name thinking control on that
+upstream is a reason to create an unmanaged entry again, not a reason to resist
+it.
+
+`Qwen/Qwen3-Next-80B-A3B-Instruct` stays as an unmanaged entry because the name
+promises instruct behavior while the deployment is a thinking-capable model, so
+the entry's own parameters are what keep it instruct. It carries
+`reasoning_effort: "none"` where the thinking names carry `max`. It is the
+reference case for the pattern: the name and the weights disagree on purpose,
+and the per-name parameter is the entire point.
 
 Value objects may use `{"model": "Qwen/Qwen3.6-35B-A3B-FP8", "hidden": true}`
 when the alias should be omitted from normal model listings.
