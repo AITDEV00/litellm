@@ -2002,6 +2002,44 @@ opt in to `GATEWAY_INSECURE_TLS=1` only for a self-signed endpoint that you
 deliberately trust. `NO_PROXY`/`no_proxy` are honored for trusted private
 gateways that must bypass a corporate proxy.
 
+#### Pruning a retired model from access lists
+
+Once a name is aliased, the name keeps working, but idle keys and teams still
+carry it in their `models` allowlist. [prune_model_refs.sh](../../../scripts/models/prune_model_refs.sh)
+removes a named model from organization, team, and key allowlists, but only from
+objects that recorded no spend against it inside a window. This is the opposite
+selection rule to `remove_dangling_model_refs.sh`, which targets models that are
+gone from the registry entirely. A retired model is still registered, so that
+script will not touch it.
+
+```bash
+export PROXY_BASE_URL="https://litellm.ecouncil.ae"
+export LITELLM_API_KEY="{{ master_key }}"
+./scripts/models/prune_model_refs.sh --model zai-org/GLM-5.3-Flash --since 14
+./scripts/models/prune_model_refs.sh --model zai-org/GLM-5.3-Flash --since 14 --apply
+```
+
+Two behaviours matter more than the report. Activity is decided from
+`LiteLLM_SpendLogs` filtered to the named `model_group`, so an object that used
+other models but never the retired one is still pruned. And removing the last
+entry would leave an empty allowlist, which LiteLLM reads as "all models", the
+opposite of restricting. Such an object is rewritten to `["no-default-models"]`,
+which blocks all model access, so the script refuses those unless
+`--allow-empty` is passed and reports them by name.
+
+Reading spend requires database access, so the script shells out to `kubectl exec
+psql` against the postgres pod. Override with `SPEND_POD`, `SPEND_NAMESPACE`,
+`SPEND_USER`, `SPEND_DB`, or supply the rows yourself with `--spend-json` or
+`--spend-cmd`. The query uses `SELECT DISTINCT`, because a busy model produces
+tens of megabytes of raw requests for a result whose distinct ids number in the
+thousands.
+
+Measured on production 2026-12-09, pruning four retired names over a 14 day
+window: 41 objects planned, 40 written, and one key held back because its only
+allowlist entry was the retired name. Every remaining reference belonged to an
+object that had used one of the names, cross-checked against spend rows, and a
+key limited to a retired name still routed through its alias afterwards.
+
 **Example:**
 
 ```bash
