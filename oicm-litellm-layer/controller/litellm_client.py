@@ -256,7 +256,15 @@ class LiteLLMClient:
         registers: List[Tuple[OicmModel, Optional[dict]]],
         patches: List[Tuple[str, dict, Optional[Dict[str, str]]]],
         renames: Optional[List[Tuple[str, str, dict]]] = None,
-    ) -> Tuple[int, List[Optional[str]], int]:
+    ) -> Tuple[int, List[Optional[str]], int, int]:
+        """Apply every write lane in one fan-out.
+
+        Returns `(deleted, registered_ids, patched, renamed)`. The rename count
+        is returned rather than recomputed by the caller: a lane applied twice
+        is still a bug even when the second write is a no-op, so exactly one
+        place may issue it.
+        """
+        renames = renames or []
         if self.read_only:
             self._log_read_only_plan(deletes, registers, patches)
             if renames:
@@ -267,10 +275,9 @@ class LiteLLMClient:
             # One placeholder per register keeps the caller's positional
             # zip(registers, registered_ids) valid. An empty list would break
             # the alignment for any plan that has something to register.
-            return 0, [None] * len(registers), 0
+            return 0, [None] * len(registers), 0, 0
 
         valid_deletes = [mid for mid in deletes if mid]
-        renames = renames or []
         del_results, reg_results, pat_results, ren_results = await asyncio.gather(
             asyncio.gather(*(self._delete_one(mid) for mid in valid_deletes)),
             asyncio.gather(*(self._register_one(model, params) for model, params in registers)),
@@ -285,26 +292,8 @@ class LiteLLMClient:
         # break the 1:1 mapping when a mid-batch register fails.
         registered_ids = list(reg_results)
         patched = sum(1 for r in pat_results if r)
-        return deleted, registered_ids, patched
-
-    async def rename(
-        self,
-        litellm_model_id: str,
-        model_name: str,
-        litellm_params: dict,
-    ) -> bool:
-        """Retitle a deployment in place instead of replacing it.
-
-        A rename used to be a delete plus a register, which rebuilt the row from
-        `_register_payload` and so dropped every hand-set key no controller
-        source produces. Patching the name keeps those keys.
-        """
-        if self.read_only:
-            logger.info(
-                "[READ-ONLY] would rename %s to %s", litellm_model_id, model_name
-            )
-            return False
-        return await self._rename_one(litellm_model_id, model_name, litellm_params)
+        renamed = sum(1 for r in ren_results if r)
+        return deleted, registered_ids, patched, renamed
 
     def _log_read_only_plan(self, deletes, registers, patches) -> None:
         if deletes:
@@ -329,7 +318,7 @@ class LiteLLMClient:
                 model.api_base,
             )
             return None
-        _, registered_ids, _ = await self.batch([], [(model, inherited_params)], [])
+        _, registered_ids, _, _ = await self.batch([], [(model, inherited_params)], [])
         return next((r for r in registered_ids if r), None)
 
     async def set_blocked(self, litellm_model_id: str, blocked: bool) -> bool:

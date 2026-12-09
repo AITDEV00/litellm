@@ -88,7 +88,7 @@ async def test_rename_sends_the_name_and_params_in_one_patch():
     client = LiteLLMClient(read_only=False, client=recording)
     params = {"model": "hosted_vllm/org/model", "api_base": "http://s:8080/v1"}
 
-    result = await client.rename("litellm-id-1", "hosted_vllm/org/model", params)
+    result = await client._rename_one("litellm-id-1", "hosted_vllm/org/model", params)
 
     assert result is True
     assert len(recording.calls) == 1
@@ -255,7 +255,7 @@ async def test_batch_preserves_none_placeholders_for_failed_registers():
 
     client._register_one = _register_one
 
-    _, registered, _ = await client.batch(
+    _, registered, _, _ = await client.batch(
         deletes=["del-1"],
         registers=[(_make_model("m-a"), None), (_make_model("m-b"), None), (_make_model("m-c"), None)],
         patches=[],

@@ -240,7 +240,7 @@ async def test_execute_keys_state_by_uuid():
     pricing.resolve = AsyncMock(return_value=None)
     litellm = MagicMock()
     # batch() returns (deleted, [registered ids in order], patched)
-    litellm.batch = AsyncMock(return_value=(0, ["id-a", "id-b"], 0))
+    litellm.batch = AsyncMock(return_value=(0, ["id-a", "id-b"], 0, 0))
     reconciler = SyncReconciler(litellm, pricing)
 
     model_a = _make_multi_model("uuid-a", "m-a")
@@ -248,7 +248,7 @@ async def test_execute_keys_state_by_uuid():
     plan = SyncPlan()
     plan.registers = [(model_a, None), (model_b, None)]
 
-    deleted, registered, patched = await reconciler.execute(plan)
+    deleted, registered, patched, _ = await reconciler.execute(plan)
 
     assert (deleted, registered, patched) == (0, 2, 0)
     assert set(plan.new_state.keys()) == {"uuid-a", "uuid-b"}
@@ -269,7 +269,7 @@ async def test_execute_aligns_ids_when_a_register_fails():
     pricing.resolve = AsyncMock(return_value=None)
     litellm = MagicMock()
     # batch() now returns the unfiltered, position-preserving list (None = failed).
-    litellm.batch = AsyncMock(return_value=(0, ["id-a", None, "id-c"], 0))
+    litellm.batch = AsyncMock(return_value=(0, ["id-a", None, "id-c"], 0, 0))
     reconciler = SyncReconciler(litellm, pricing)
 
     models = [
@@ -280,7 +280,7 @@ async def test_execute_aligns_ids_when_a_register_fails():
     plan = SyncPlan()
     plan.registers = [(m, None) for m in models]
 
-    deleted, registered, patched = await reconciler.execute(plan)
+    deleted, registered, patched, _ = await reconciler.execute(plan)
 
     assert (deleted, registered, patched) == (0, 3, 0)
     assert plan.new_id_map == {"uuid-a": "id-a", "uuid-c": "id-c"}
@@ -662,7 +662,7 @@ async def test_non_serving_deployment_is_registered_then_blocked():
     """
     reconciler = _reconciler_with_costs(None)
     litellm = MagicMock()
-    litellm.batch = AsyncMock(return_value=(0, ["id-12"], 0))
+    litellm.batch = AsyncMock(return_value=(0, ["id-12"], 0, 0))
     litellm.set_blocked = AsyncMock(return_value=True)
     reconciler.litellm = litellm
     model = _stopped_model("new-stopped-uuid")
@@ -697,7 +697,7 @@ async def test_execute_applies_planned_blocks():
     """execute() must issue the block calls compute_plan asked for."""
     reconciler = _reconciler_with_costs(None)
     litellm = MagicMock()
-    litellm.batch = AsyncMock(return_value=(0, [], 0))
+    litellm.batch = AsyncMock(return_value=(0, [], 0, 0))
     litellm.set_blocked = AsyncMock(return_value=True)
     reconciler.litellm = litellm
 
@@ -712,16 +712,18 @@ async def test_execute_applies_planned_blocks():
 
 
 @pytest.mark.asyncio
-async def test_execute_renames_with_the_name_before_the_params():
-    """execute() must pass the new name, then the params.
+async def test_execute_hands_the_rename_lane_to_batch_untouched():
+    """execute() must pass names before params, and do it through the batch.
 
-    Both arguments are loosely typed at the call site, so swapping them is only
-    caught by asserting what each one carries: a swapped call sends the params
-    dict as `model_name` and the gateway rejects the whole write.
+    Both arguments are loosely typed, so a swapped order is only caught by
+    asserting what each one carries: a swap sends the params dict as
+    `model_name` and the gateway rejects the whole write. The lane must also go
+    through `batch` alone; issuing it a second time here made every rename fire
+    two PATCHes.
     """
     reconciler = _reconciler_with_costs(None)
     litellm = MagicMock()
-    litellm.batch = AsyncMock(return_value=(0, [], 0))
+    litellm.batch = AsyncMock(return_value=(0, [], 0, 1))
     litellm.rename = AsyncMock(return_value=True)
     reconciler.litellm = litellm
 
@@ -731,7 +733,9 @@ async def test_execute_renames_with_the_name_before_the_params():
 
     await reconciler.execute(plan)
 
-    litellm.rename.assert_awaited_once_with("id-ren", "hosted_vllm/org/model-v2", params)
+    _, _, _, handed = litellm.batch.await_args.args
+    assert handed == [("id-ren", "hosted_vllm/org/model-v2", params)]
+    litellm.rename.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1030,4 +1034,40 @@ async def test_fallback_model_id_still_blocks_a_stopped_deployment():
     assert plan.deletes == []
     assert plan.renames == []
     assert plan.blocks == [("id-probe", True)]
+
+
+@pytest.mark.asyncio
+async def test_fallback_model_id_still_unblocks_a_serving_deployment():
+    """The reverse direction of the same guard.
+
+    Unblocking is the half a polarity bug breaks silently: a serving row that
+    stays blocked is excluded from routing with no error anywhere. Both
+    fallback paths reach `_routing_block`, so both directions need cover.
+    """
+    reconciler = _reconciler_with_costs(None)
+    stored = _make_model("probe-uuid", model_id="deepseek-ai/DeepSeek-V4.1-Flash")
+    entry = _entry_blocked(stored, "id-probe", blocked=True)
+    fallback = replace(
+        stored, model_id="probe-uuid", model_name="probe-uuid", model_id_is_fallback=True
+    )
+
+    plan = await reconciler.compute_plan(
+        {"probe-uuid": fallback}, {"probe-uuid": [entry]}
+    )
+
+    assert plan.blocks == [("id-probe", False)]
+
+
+@pytest.mark.asyncio
+async def test_oicm_only_deployment_is_unblocked_when_it_serves_again():
+    """The OICM-only path shares `_routing_block`, so it needs the same cover."""
+    reconciler = _reconciler_with_costs(None)
+    model = replace(_make_model("resumed-uuid"), serving=True)
+    entry = _entry_blocked(model, "id-resumed", blocked=True)
+
+    plan = await reconciler.compute_plan(
+        {}, {"resumed-uuid": [entry]}, {"resumed-uuid": model}
+    )
+
+    assert plan.blocks == [("id-resumed", False)]
 

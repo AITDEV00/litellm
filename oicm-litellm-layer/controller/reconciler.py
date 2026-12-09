@@ -117,6 +117,21 @@ def _oicm_managed(existing_entry: dict) -> bool:
     return bool((existing_entry.get("model_info") or {}).get("oicm_uuid"))
 
 
+def _routing_block(
+    existing_id: str, existing_entry: dict, serving: bool
+) -> Optional[Tuple[str, bool]]:
+    """The block flip this row needs, or None when it already agrees.
+
+    `blocked` tracks `serving` and nothing else. Three paths reach it (a Stopped
+    deployment, a probe-fallback row whose identity is left alone, the main
+    reconcile), so it lives here rather than being restated per branch: two
+    copies of this predicate are two places to get the polarity wrong.
+    """
+    if serving:
+        return (existing_id, False) if _blocked_matches(existing_entry, blocked=True) else None
+    return None if _blocked_matches(existing_entry, blocked=True) else (existing_id, True)
+
+
 def _summaries_to_models(
     summaries: Mapping[str, OicmStatusSnapshot],
 ) -> Dict[str, OicmModel]:
@@ -246,11 +261,9 @@ class SyncReconciler:
                 # key off that map, and a placeholder there would make a later
                 # redeploy with the same uuid look like a duplicate ADDED.
                 if existing_id:
-                    if model.serving:
-                        if _blocked_matches(existing_entry, blocked=True):
-                            plan.blocks.append((existing_id, False))
-                    elif not _blocked_matches(existing_entry, blocked=True):
-                        plan.blocks.append((existing_id, True))
+                    flip = _routing_block(existing_id, existing_entry, model.serving)
+                    if flip:
+                        plan.blocks.append(flip)
                 continue
 
             if model.model_id_is_fallback:
@@ -261,11 +274,9 @@ class SyncReconciler:
                 # stored row's identity alone and only keep its routing state
                 # true; the next successful probe reconciles the config.
                 if existing_id:
-                    if model.serving:
-                        if _blocked_matches(existing_entry, blocked=True):
-                            plan.blocks.append((existing_id, False))
-                    elif not _blocked_matches(existing_entry, blocked=True):
-                        plan.blocks.append((existing_id, True))
+                    flip = _routing_block(existing_id, existing_entry, model.serving)
+                    if flip:
+                        plan.blocks.append(flip)
                     plan.new_state[key] = model
                 continue
 
@@ -330,8 +341,8 @@ class SyncReconciler:
 
         return plan
 
-    async def execute(self, plan: SyncPlan) -> Tuple[int, int, int]:
-        deleted, registered_ids, patched = await self.litellm.batch(
+    async def execute(self, plan: SyncPlan) -> Tuple[int, int, int, int]:
+        deleted, registered_ids, patched, renamed = await self.litellm.batch(
             plan.deletes, plan.registers, plan.patches, plan.renames
         )
         if plan.deletes:
@@ -355,16 +366,6 @@ class SyncReconciler:
             logger.info("Patched %d/%d models", patched, len(plan.patches))
 
         if plan.renames:
-            renamed = sum(
-                1
-                for r in await asyncio.gather(
-                    *(
-                        self.litellm.rename(mid, model_name, params)
-                        for mid, model_name, params in plan.renames
-                    )
-                )
-                if r
-            )
             logger.info("Renamed %d/%d models", renamed, len(plan.renames))
 
         if plan.blocks:
@@ -374,4 +375,4 @@ class SyncReconciler:
             blocked = sum(1 for r in blocked_results if r)
             logger.info("Set blocked on %d/%d models", blocked, len(plan.blocks))
 
-        return deleted, len(registered_ids), patched
+        return deleted, len(registered_ids), patched, renamed

@@ -76,6 +76,7 @@ def _controller(models, *, exclusions, snapshots=None, registered=None):
             0,
             [f"litellm-{i}" for i in range(len(registers))],
             0,
+            0,
         )
     )
     litellm.register_model = AsyncMock(return_value="litellm-id")

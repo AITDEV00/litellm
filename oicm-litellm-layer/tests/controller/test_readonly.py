@@ -30,7 +30,7 @@ async def test_read_only_batch_does_not_write(caplog):
     client._register_one = AsyncMock(return_value="fake-id")
     client._patch_one = AsyncMock(return_value=True)
 
-    deleted, registered, patched = await client.batch(
+    deleted, registered, patched, renamed = await client.batch(
         deletes=["litellm-id-del"],
         registers=[(_make_model(), None)],
         patches=[("litellm-id-p", {"model": "m"}, None)],
@@ -41,9 +41,33 @@ async def test_read_only_batch_does_not_write(caplog):
     # position, so a short list would break the zip.
     assert registered == [None]
     assert patched == 0
+    assert renamed == 0
     client._delete_one.assert_not_awaited()
     client._register_one.assert_not_awaited()
     client._patch_one.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_rename_is_issued_exactly_once():
+    """A rename must be applied by exactly one lane.
+
+    batch() applies it, and execute() used to apply it again from the same
+    plan, so every rename fired two PATCHes. Both succeed for an identical
+    name, which is exactly why the duplicate stays invisible in the logs: the
+    only evidence is the doubled write and the reload it forces.
+    """
+    client = LiteLLMClient(read_only=False)
+    client._rename_one = AsyncMock(return_value=True)
+
+    renamed = await client.batch(
+        deletes=[],
+        registers=[],
+        patches=[],
+        renames=[("id-1", "hosted_vllm/org/model", {"model": "hosted_vllm/org/model"})],
+    )
+
+    assert renamed[3] == 1
+    client._rename_one.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -66,7 +90,7 @@ async def test_read_write_batch_still_writes(monkeypatch):
     client._register_one = AsyncMock(return_value="new-id")
     client._patch_one = AsyncMock(return_value=True)
 
-    deleted, registered, patched = await client.batch(
+    deleted, registered, patched, renamed = await client.batch(
         deletes=["litell-1"],
         registers=[(_make_model(), None)],
         patches=[("litell-2", {"model": "m"}, None)],
@@ -75,6 +99,7 @@ async def test_read_write_batch_still_writes(monkeypatch):
     assert deleted == 1
     assert registered == ["new-id"]
     assert patched == 1
+    assert renamed == 0
     client._delete_one.assert_awaited_once()
     client._register_one.assert_awaited_once()
     client._patch_one.assert_awaited_once()
@@ -145,7 +170,7 @@ async def test_read_only_execute_survives_a_plan_with_registers(monkeypatch):
     plan = await reconciler.compute_plan({model.deployment_id: model}, {})
     assert plan.registers, "precondition: the plan must have something to register"
 
-    deleted, registered, patched = await reconciler.execute(plan)
+    deleted, registered, patched, _ = await reconciler.execute(plan)
 
     assert deleted == 0
     assert registered == 1
