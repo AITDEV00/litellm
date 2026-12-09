@@ -1805,6 +1805,10 @@ Existing team and key allowlists keep working across either mechanism, because
 authorization resolves the alias and the shared deployment id, not the
 upstream weights.
 
+An alias may also share its name with a live deployment. The alias wins, and
+the deployment keeps existing, so a name can be retired before its weights are
+removed. See "Retiring a model name onto another deployment" below.
+
 #### A stale read makes a whole-map write drop another writer's entry
 
 `model_group_alias` is replaced as a whole, never merged per key, so the base
@@ -1840,46 +1844,62 @@ kubectl -n adeo-litellm exec adeo-litellm-postgres-1 -- \
   "SELECT param_value->'model_group_alias' FROM \"LiteLLM_Config\" WHERE param_name='router_settings';"
 ```
 
-#### Converting an unmanaged entry into an alias
+#### Retiring a model name onto another deployment
 
-Sequence matters. A name cannot be both a deployment and an alias, so the
-deployment must go before the alias is added, and every caller of that name is
-unauthorized for the gap in between. Keep the gap to one shell invocation and
-flush immediately.
+You do not delete the old deployment. Add the alias and the name starts
+resolving to the target immediately, while the deployment stays registered and
+healthy.
 
-Measured on a name serving about 2,000 calls per hour, the gap cost 60 failed
-requests in a 14 second window. Traffic recovered to normal volume in the same
-minute. Schedule the change in a quiet period if the name is busy, or point the
-name at the target through a second unmanaged entry first so there is no gap at
-all.
+The router consults `model_group_alias` before it looks at deployment names
+(`get_model_from_alias` runs before `get_all_deployments(model_name=...)` in
+`_common_checks_available_deployment`), and `resolve_model_group_alias` is a
+plain map lookup with no collision check. An alias therefore wins over a
+deployment that shares its name, deterministically, on every worker.
+
+This matters because it is the whole point of an alias: retire the name, keep
+serving. Do not delete the deployment first. Deleting buys nothing and costs a
+window where the name is unroutable, which is what a delete-then-add sequence
+did once, measured at 60 failed requests in 14 seconds.
+
+A controller-managed deployment is the case where deleting actively breaks
+things, since the controller re-registers it on the next sync from the same
+OICM uuid. Shadowing it with an alias avoids the fight entirely.
 
 ```bash
-MODEL_ID=$(curl -sk "$PROXY_BASE_URL/v2/model/info?size=1000" \
-  -H "Authorization: Bearer $LITELLM_API_KEY" \
-  | jq -r --arg n "zai-org/GLM-5.3-Flash" \
-      '.data[]? | select(.model_name == $n) | .model_info.id')
-
-curl -sk -X POST "$PROXY_BASE_URL/model/delete" \
-  -H "Authorization: Bearer $LITELLM_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{\"id\": \"$MODEL_ID\"}"
-
 PROXY_BASE_URL="$PROXY_BASE_URL" LITELLM_API_KEY="$LITELLM_API_KEY" \
   ./scripts/models/model_aliases.sh add \
-    zai-org/GLM-5.3-Flash deepseek-ai/DeepSeek-V4.1-Flash --apply
+    deepseek-ai/DeepSeek-V4-Flash-0731 deepseek-ai/DeepSeek-V4.1-Flash --dry-run
 ```
 
-Verify with a real call, not with settings reads: a completion to the alias
-must return the target's `x-litellm-model-id`. Also prove authorization scope,
-because an alias is resolved for allowlists but must not widen access. A key
-whose `models` list contains only the alias name must be allowed to call the
-alias and refused when it asks for the target name directly.
+The helper prints a note when the name is also a live deployment, then proceeds.
+That note is expected for this use case, not a warning to act on. Verify the
+switch with a real call before and after, since the deployment id is what
+actually changes:
 
-Deleting the unmanaged row is safe from the controller's point of view only
-because the row had no `oicm_uuid`. Verify that before deleting. A row the
-controller manages comes back on the next sync and the alias then collides with
-it. Do not convert a managed deployment into an alias, since the controller
-will re-register that name underneath the alias.
+```bash
+curl -sk -D /tmp/h -o /dev/null "$PROXY_BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $LITELLM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-ai/DeepSeek-V4-Flash-0731",
+       "messages":[{"role":"user","content":"hi"}],"max_tokens":4}'
+grep -i x-litellm-model-id /tmp/h
+```
+
+Measured for `deepseek-ai/DeepSeek-V4-Flash-0731` on 2026-12-09: before the
+alias, `84255415-f273-40ae-9ff0-4e44dd51a7d2` on its own host. After, the first
+call already returned `9ecf26b7-3d63-4740-8475-29a4dd98ae94` on the V4.1 host,
+with no failures and no gap. The old deployment stayed registered with its
+`oicm_uuid` intact, so the controller had nothing to reconcile.
+
+Authorization scope is unchanged and still tight. Twelve teams and their keys
+reference that name. A key whose `models` list contains only the retired name
+keeps working through the alias, and is still refused when it asks for the
+target name directly. Removing the alias restores the old deployment name
+because the deployment was never touched.
+
+When the weights really are gone, the deployment disappears on its own. A
+controller-managed row is deleted when OICM stops listing the deployment, and
+the alias keeps the name alive with no further action. An unmanaged row has to
+be deleted by hand, and only then, because nothing else will.
 
 #### Current production inventory (2026-12-09)
 
@@ -1891,10 +1911,17 @@ the weights it serves is expected.
 |---|---|---|
 | `Qwen3.6-35B-A3B-FP8` | alias | `Qwen/Qwen3.6-35B-A3B-FP8` |
 | `zai-org/GLM-5.3-Flash` | alias | `deepseek-ai/DeepSeek-V4.1-Flash` |
+| `deepseek-ai/DeepSeek-V4-Flash-0731` | alias, shadowing its own live deployment | `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `Qwen/Qwen3-Next-80B-A3B-Instruct` | unmanaged entry | `hosted_vllm/Qwen/Qwen3.8-Flash-Next-FP8` |
 | `adeo/auto` | unmanaged entry | router pipeline, not a model |
 | `hamsa-stt` | unmanaged entry | `hamsa/hamsa-stt` |
 | `deepseek-ai/DeepSeek-V4.1-Flash` | controller-managed | vLLM on the B300 host |
+
+`deepseek-ai/DeepSeek-V4-Flash-0731` is both a registered deployment and an
+alias. That is deliberate: the name was retired ahead of its weights being
+removed, so callers keep the name while the traffic already goes elsewhere. The
+deployment behind it stays registered until OICM stops listing it. A name that
+appears in both places is not a misconfiguration, and the alias is what wins.
 
 `zai-org/GLM-5.3-Flash` was an unmanaged entry carrying `reasoning_effort: max`
 plus `extra_body: {chat_template_kwargs: {thinking: true}}`. It became an alias

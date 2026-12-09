@@ -180,8 +180,10 @@ edit_aliases() {
   registered=$(http GET /v2/model/info?size=1000 \
     | jq -ce '[.data[]? | select(type == "object" and (.model_name | type == "string")) | .model_name] | unique') || return 1
   if jq -e --arg alias "$alias" 'any(.[]; . == $alias)' <<<"$registered" >/dev/null; then
-    die "'$alias' is already a registered model name, so it cannot also be an alias: the name would resolve to two things. To repoint it at different weights, delete that deployment first, then add the alias. To keep per-name parameters (extra headers or body fields) on the same upstream, keep it as a separate unmanaged /model/new entry instead of an alias."
-    return 1
+    echo "NOTE: '$alias' is also a registered model name. The alias takes precedence:" >&2
+    echo "      requests for it now go to the alias target, and the deployment keeps existing" >&2
+    echo "      but is reachable only by its model id. This is how a name is retired ahead" >&2
+    echo "      of removing its weights. Remove the alias to restore the deployment name." >&2
   fi
 
   if [[ "$operation" == add ]]; then

@@ -159,22 +159,22 @@ def test_remove_alias_with_same_name_as_its_target_is_permitted_when_only_deploy
     assert posts(state)[0]["body"]["router_settings"]["model_group_alias"] == state.aliases
 
 
-def test_remove_refuses_target_alias_while_real_deployment_uses_that_name(gateway):
+def test_alias_may_shadow_a_live_deployment_name(gateway):
     state, _ = gateway
-    state.aliases = {QWEN_NAME: QWEN_ALIAS}
-    result = cli(gateway, ["remove", QWEN_NAME, "--apply"])
-    assert result.returncode != 0
-    assert "cannot also be an alias" in result.stderr
-    assert posts(state) == []
-
-
-def test_collision_guard_never_falls_back_to_alias_expanded_model_info(gateway):
-    state, _ = gateway
-    state.aliases = {QWEN_NAME: QWEN_ALIAS}
+    state.aliases = {}
     result = cli(gateway, ["add", QWEN_NAME, "old-model", "--apply"])
-    assert result.returncode != 0
-    assert "cannot also be an alias" in result.stderr
-    assert posts(state) == []
+    assert result.returncode == 0, result.stderr
+    assert state.aliases == {QWEN_NAME: "old-model"}
+    assert "also a registered model name" in result.stderr
+
+
+def test_removing_a_shadowing_alias_leaves_the_deployment_name_alone(gateway):
+    state, _ = gateway
+    state.aliases = {QWEN_NAME: "old-model"}
+    result = cli(gateway, ["remove", QWEN_NAME, "--apply"])
+    assert result.returncode == 0, result.stderr
+    assert state.aliases == {}
+    assert QWEN_NAME in state.registered
 
 
 def test_hidden_add_and_repeat_have_expected_transition_and_noop(gateway):
@@ -193,8 +193,7 @@ def test_hidden_add_and_repeat_have_expected_transition_and_noop(gateway):
 
 @pytest.mark.parametrize("arguments, aliases_value, source, expected", [
     (["add", QWEN_ALIAS, f"hosted_vllm/{QWEN_NAME}"], None, None, "not a registered model"),
-    (["add", "old-model", "Qwen/Qwen3.6-35B-A3B-FP8"], None, None, "cannot also be an alias"),
-    (["remove", "old-model"], None, None, "cannot also be an alias"),
+    (["add", "new-short-name", QWEN_NAME], {QWEN_NAME: "old-model"}, None, "is itself an alias"),
     (["add", QWEN_ALIAS, QWEN_NAME], {QWEN_ALIAS: "old-model"}, None, "already targets"),
     (["add", QWEN_ALIAS, QWEN_NAME], None, "config", "owned by config.yaml"),
     (["remove", QWEN_ALIAS, "--hidden"], None, None, "only valid for add"),
