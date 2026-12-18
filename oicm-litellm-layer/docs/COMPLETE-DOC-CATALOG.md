@@ -166,6 +166,7 @@ Click a path to open the page. Paths are relative to `oicm-litellm-layer/docs/`.
 | guides/models-and-voice | [HAMSA-TTS-NEW-V1-GUIDE.md](guides/models-and-voice/HAMSA-TTS-NEW-V1-GUIDE.md) | `guides/models-and-voice/HAMSA-TTS-NEW-V1-GUIDE.md` |
 | guides/models-and-voice | [HAMSA_STT_GUIDE.md](guides/models-and-voice/HAMSA_STT_GUIDE.md) | `guides/models-and-voice/HAMSA_STT_GUIDE.md` |
 | guides/models-and-voice | [INCEPTION_TTS_STT_GUIDE.md](guides/models-and-voice/INCEPTION_TTS_STT_GUIDE.md) | `guides/models-and-voice/INCEPTION_TTS_STT_GUIDE.md` |
+| guides/models-and-voice | [KARPO_DECISION_GUIDE.md](guides/models-and-voice/KARPO_DECISION_GUIDE.md) | `guides/models-and-voice/KARPO_DECISION_GUIDE.md` |
 | guides/models-and-voice | [NEMOTRON_TRANSCRIBE_GUIDE.md](guides/models-and-voice/NEMOTRON_TRANSCRIBE_GUIDE.md) | `guides/models-and-voice/NEMOTRON_TRANSCRIBE_GUIDE.md` |
 | guides/models-and-voice | [OMNIVOICE_TTS_GUIDE.md](guides/models-and-voice/OMNIVOICE_TTS_GUIDE.md) | `guides/models-and-voice/OMNIVOICE_TTS_GUIDE.md` |
 | guides/models-and-voice | [PYANNOTE_DIARIZATION_GUIDE.md](guides/models-and-voice/PYANNOTE_DIARIZATION_GUIDE.md) | `guides/models-and-voice/PYANNOTE_DIARIZATION_GUIDE.md` |
