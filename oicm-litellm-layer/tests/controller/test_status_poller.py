@@ -185,6 +185,23 @@ async def test_all_sources_ok_is_false_when_any_source_fails():
 
 
 @pytest.mark.asyncio
+async def test_failed_source_and_cluster_name_only_the_failing_source():
+    """The reconciler's per-source delete gate reads these two sets."""
+    good = _FakeSource(name="alain", cluster="alain", summaries=())
+    bad = _FakeSource(name="abudhabi", cluster="abudhabi", summaries=())
+    poller = StatusPoller([good, bad])
+
+    await poller.refresh()
+    assert poller.failed_sources == frozenset()
+    assert poller.failed_clusters == frozenset()
+
+    bad._error = RuntimeError("ad oicm down")
+    await poller.refresh()
+    assert poller.failed_sources == frozenset({"abudhabi"})
+    assert poller.failed_clusters == frozenset({"abudhabi"})
+
+
+@pytest.mark.asyncio
 async def test_sources_are_polled_concurrently():
     """One slow source must not serialize the cycle behind the other."""
     order = []

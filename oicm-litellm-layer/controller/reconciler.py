@@ -117,6 +117,30 @@ def _oicm_managed(existing_entry: dict) -> bool:
     return bool((existing_entry.get("model_info") or {}).get("oicm_uuid"))
 
 
+def _row_from_failed_source(
+    existing_entry: dict,
+    failed_sources: frozenset[str],
+    failed_clusters: frozenset[str],
+) -> bool:
+    """Whether this row may belong to a source whose last poll failed.
+
+    A failed source contributes no existence facts, so its rows must survive
+    the cycle. A row's provenance is its ``oicm_source_name`` or, for older
+    rows, its ``oicm_cluster``; without either the source is unknown, so any
+    failure conservatively protects the row.
+    """
+    info = existing_entry.get("model_info") or {}
+    source_name = info.get("oicm_source_name")
+    cluster = info.get("oicm_cluster")
+    if isinstance(source_name, str) and source_name in failed_sources:
+        return True
+    if isinstance(cluster, str) and cluster in failed_clusters:
+        return True
+    if not source_name and not cluster:
+        return bool(failed_sources or failed_clusters)
+    return False
+
+
 def _routing_block(
     existing_id: str, existing_entry: dict, serving: bool
 ) -> Optional[Tuple[str, bool]]:
@@ -202,6 +226,8 @@ class SyncReconciler:
         litellm_by_key: Dict[str, List[dict]],
         oicm_models: Optional[Dict[str, OicmModel]] = None,
         allow_deletes: bool = True,
+        failed_sources: frozenset[str] = frozenset(),
+        failed_clusters: frozenset[str] = frozenset(),
     ) -> SyncPlan:
         # Existence comes from OICM, not from the k8s watch: a Stopped
         # deployment has no k8s object but must stay registered, and a
@@ -253,7 +279,9 @@ class SyncReconciler:
             if not allow_deletes:
                 continue
             for e in entries:
-                if _oicm_managed(e) and e.get("model_id"):
+                if _oicm_managed(e) and e.get("model_id") and not _row_from_failed_source(
+                    e, failed_sources, failed_clusters
+                ):
                     plan.deletes.append(e["model_id"])
 
         for key in k8s_keys - litellm_keys:

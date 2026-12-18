@@ -899,6 +899,67 @@ async def test_complete_poll_deletes_what_oicm_no_longer_lists():
 
 
 @pytest.mark.asyncio
+async def test_failed_source_only_keeps_its_own_rows():
+    """A dead source must not freeze deletions for the source that answered."""
+    reconciler = _reconciler_with_costs(None)
+    alain_row = _entry_blocked(_make_model("alain-uuid"), "id-alain", blocked=True)
+    alain_row["model_info"].update({"oicm_source_name": "alain", "oicm_cluster": "alain"})
+    ad_row = _entry_blocked(_make_model("ad-uuid"), "id-ad", blocked=True)
+    ad_row["model_info"].update({"oicm_source_name": "abudhabi", "oicm_cluster": "abudhabi"})
+
+    plan = await reconciler.compute_plan(
+        {},
+        {"alain-uuid": [alain_row], "ad-uuid": [ad_row]},
+        allow_deletes=True,
+        failed_sources=frozenset({"abudhabi"}),
+        failed_clusters=frozenset({"abudhabi"}),
+    )
+
+    assert plan.deletes == ["id-alain"]
+
+
+@pytest.mark.asyncio
+async def test_delete_gate_reads_cluster_when_source_name_is_missing():
+    """Older rows carry only `oicm_cluster`; it still identifies their source."""
+    reconciler = _reconciler_with_costs(None)
+    legacy_alain = _entry_blocked(_make_model("legacy-alain"), "id-legacy-alain", blocked=True)
+    legacy_alain["model_info"].pop("oicm_source_name", None)
+    legacy_alain["model_info"]["oicm_cluster"] = "alain"
+    legacy_ad = _entry_blocked(_make_model("legacy-ad"), "id-legacy-ad", blocked=True)
+    legacy_ad["model_info"].pop("oicm_source_name", None)
+    legacy_ad["model_info"]["oicm_cluster"] = "abudhabi"
+
+    plan = await reconciler.compute_plan(
+        {},
+        {"legacy-alain": [legacy_alain], "legacy-ad": [legacy_ad]},
+        allow_deletes=True,
+        failed_sources=frozenset({"abudhabi"}),
+        failed_clusters=frozenset({"abudhabi"}),
+    )
+
+    assert plan.deletes == ["id-legacy-alain"]
+
+
+@pytest.mark.asyncio
+async def test_row_without_provenance_is_kept_when_a_source_failed():
+    """Unknown provenance cannot be proven to belong to the healthy source."""
+    reconciler = _reconciler_with_costs(None)
+    unknown = _entry_blocked(_make_model("unknown-uuid"), "id-unknown", blocked=True)
+    unknown["model_info"].pop("oicm_source_name", None)
+    unknown["model_info"].pop("oicm_cluster", None)
+
+    plan = await reconciler.compute_plan(
+        {},
+        {"unknown-uuid": [unknown]},
+        allow_deletes=True,
+        failed_sources=frozenset({"abudhabi"}),
+        failed_clusters=frozenset({"abudhabi"}),
+    )
+
+    assert plan.deletes == []
+
+
+@pytest.mark.asyncio
 async def test_cross_cluster_import_is_not_registered_twice():
     """Regression: a Submariner import must match its own gateway row.
 

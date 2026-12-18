@@ -85,6 +85,8 @@ def _controller(models, *, exclusions, snapshots=None, registered=None):
     poller = MagicMock()
     poller.snapshots = MappingProxyType(snapshots or {})
     poller.all_sources_ok = True
+    poller.failed_sources = frozenset()
+    poller.failed_clusters = frozenset()
 
     controller = DiscoveryController(
         sources=[source], litellm=litellm, status_poller=poller, exclusions=exclusions
@@ -168,6 +170,30 @@ async def test_full_sync_drops_the_oicm_placeholder_for_an_excluded_deployment()
     assert registers == []
     _, _, blocks, _ = controller.litellm.batch.await_args.args
     assert blocks == []
+
+
+@pytest.mark.asyncio
+async def test_full_sync_deletes_healthy_source_rows_while_another_source_fails():
+    """A failed source blocks only its own rows, not the healthy source's deletes."""
+    alain_row = _registered_entry("litellm-alain", "alain-uuid")
+    alain_row["model_info"].update({"oicm_source_name": "alain", "oicm_cluster": "alain"})
+    ad_row = _registered_entry("litellm-ad", "ad-uuid")
+    ad_row["model_info"].update(
+        {"oicm_source_name": "abudhabi", "oicm_cluster": "abudhabi"}
+    )
+    controller = _controller(
+        {},
+        exclusions=frozenset(),
+        registered={"alain-uuid": [alain_row], "ad-uuid": [ad_row]},
+    )
+    controller.status_poller.failed_sources = frozenset({"abudhabi"})
+    controller.status_poller.failed_clusters = frozenset({"abudhabi"})
+
+    await controller.full_sync()
+
+    deletes, registers, _, _ = controller.litellm.batch.await_args.args
+    assert deletes == ["litellm-alain"]
+    assert registers == []
 
 
 @pytest.mark.asyncio

@@ -250,7 +250,9 @@ class DiscoveryController:
             discovered,
             litellm_by_key,
             oicm_models,
-            allow_deletes=self.status_poller.all_sources_ok and not discovery_failed,
+            allow_deletes=not discovery_failed,
+            failed_sources=self.status_poller.failed_sources,
+            failed_clusters=self.status_poller.failed_clusters,
         )
         await self.reconciler.execute(plan)
 

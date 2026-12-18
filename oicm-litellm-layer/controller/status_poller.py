@@ -69,6 +69,24 @@ class StatusPoller:
         """
         return not self._failed_sources
 
+    @property
+    def failed_sources(self) -> frozenset[str]:
+        """Names of the sources that failed to poll in the last cycle.
+
+        The reconciler reads this to keep those sources' rows while still
+        removing rows proven gone by the sources that did answer.
+        """
+        return self._failed_sources
+
+    @property
+    def failed_clusters(self) -> frozenset[str]:
+        """Clusters served by the sources that failed to poll in the last cycle."""
+        return frozenset(
+            source.cluster
+            for source in self.sources
+            if source.name in self._failed_sources
+        )
+
     async def _fetch(self, source: StatusSource) -> tuple[StatusSource, Optional[tuple]]:
         """Fetch one source, returning ``None`` results on failure."""
         try:

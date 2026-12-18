@@ -307,9 +307,12 @@ uniqueness. The
 block, both strip
 it, so an import and its own OICM's snapshot land on one key. The reconciler's
 delete rule is
-scoped to rows carrying an `oicm_uuid` and gated on a complete poll, so an
-admin-added model
-is never deleted, and an unreachable OICM is never read as deletion.
+scoped to rows carrying an `oicm_uuid` and gated per source: a row is removed
+when the source that owns it answered the last status poll, so a failed source
+keeps its own rows while the healthy sources' deletions still run. A row with
+no source or cluster provenance stays protected while any source is failing, so
+an admin-added model is never deleted, and an unreachable OICM is never read as
+deletion.
 
 Liveness and health are no longer model rows. The controller POSTs per-model
 health to
