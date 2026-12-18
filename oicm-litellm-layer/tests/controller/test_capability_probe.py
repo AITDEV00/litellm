@@ -204,6 +204,91 @@ async def test_metadata_200_without_flags_falls_through_to_synthetic():
 
 
 @pytest.mark.asyncio
+async def test_declared_image_task_fills_an_inconclusive_probe():
+    """A pod with no metadata surface whose synthetic probe is inconclusive
+    still stamps the modality OICM's task declares."""
+    client = _Client(
+        {
+            "http://s-uuid-9.adeo.svc.cluster.local:8080/v1/chat/completions": (
+                503,
+                {},
+            ),
+        }
+    )
+    source = _source()
+    source._client = client
+
+    facts = await source._probe_capability_facts(
+        "uuid-9", "chat", "m", frozenset(), inference_task="Image-Text-to-Text"
+    )
+
+    assert facts == CapabilityFacts(accepts_image=True, accepts_audio=None)
+    assert "uuid-9" not in source._synthetic_probe_cache
+
+
+@pytest.mark.asyncio
+async def test_probe_rejection_overrides_declared_image_task():
+    """The declaration is a fallback, not a guarantee: a content refusal from
+    the server wins over the optimistic task name."""
+    client = _Client(
+        {
+            "http://s-uuid-10.adeo.svc.cluster.local:8080/v1/chat/completions": (
+                400,
+                {"error": "Model only supports text input"},
+            ),
+        }
+    )
+    source = _source()
+    source._client = client
+
+    facts = await source._probe_capability_facts(
+        "uuid-10", "chat", "m", frozenset(), inference_task="Image-Text-to-Text"
+    )
+
+    assert facts == CapabilityFacts(accepts_image=False, accepts_audio=False)
+
+
+@pytest.mark.asyncio
+async def test_unmodelled_task_claims_nothing_on_inconclusive_probe():
+    client = _Client(
+        {
+            "http://s-uuid-11.adeo.svc.cluster.local:8080/v1/chat/completions": (
+                503,
+                {},
+            ),
+        }
+    )
+    source = _source()
+    source._client = client
+
+    facts = await source._probe_capability_facts(
+        "uuid-11", "chat", "m", frozenset(), inference_task="Text Generation"
+    )
+
+    assert facts == CapabilityFacts(accepts_image=None, accepts_audio=None)
+
+
+@pytest.mark.asyncio
+async def test_ti2i_server_suppresses_a_declared_image_task():
+    """A server whose own task types say image generation gets no modality
+    stamp, even when the OICM task names image input."""
+    client = _Client({})
+    source = _source()
+    source._client = client
+
+    facts = await source._probe_capability_facts(
+        "uuid-12",
+        "chat",
+        "m",
+        frozenset({"TI2I"}),
+        inference_task="Image-Text-to-Text",
+    )
+
+    assert facts == CapabilityFacts()
+    assert all(kind != "POST" for kind, _ in client.requests)
+
+
+@pytest.mark.asyncio
 async def test_probe_error_on_metadata_falls_through_to_synthetic():
     """A connection error on /model_info is a probe failure, not a negative;
     the synthetic probe still runs."""

@@ -9,7 +9,10 @@ from kubernetes import client, config
 from ..capabilities import (
     CapabilityFacts,
     facts_from_sglang_model_info,
+    facts_from_task,
+    merge_capability_facts,
     probe_verdict_to_fact,
+    suppresses_capability_claim,
 )
 from ..config import (
     CLUSTER_DOMAIN,
@@ -194,7 +197,9 @@ class LocalDeploymentSource(ModelSource):
             )
         api_surface = detect_api_surface(provider, paths)
 
-        capability_facts = await self._probe_capability_facts(uuid, mode, model_ids[0], served_task_types)
+        capability_facts = await self._probe_capability_facts(
+            uuid, mode, model_ids[0], served_task_types, inference_task=inference_task
+        )
 
         model = build_model(
             uuid=uuid,
@@ -256,23 +261,32 @@ class LocalDeploymentSource(ModelSource):
             return None
 
     async def _probe_capability_facts(
-        self, uuid: str, mode: str, model_id: str, served_task_types: frozenset[str]
+        self,
+        uuid: str,
+        mode: str,
+        model_id: str,
+        served_task_types: frozenset[str],
+        inference_task: Optional[str] = None,
     ) -> Optional[CapabilityFacts]:
-        """What the deployment itself says it accepts as chat content.
+        """What the deployment accepts as chat content.
 
         Precedence: the backend's own modality metadata (sglang serves
-        ``/model_info`` with server-computed flags; free and authoritative),
-        then one synthetic image + audio chat request for servers whose
-        metadata surface is absent or silent (vLLM). A metadata probe that
-        fails or reports nothing falls through to the synthetic probe; a
-        synthetic probe that cannot classify leaves the facts unknown, which
-        claims nothing. Only the synthetic verdicts are memoized, since the
-        metadata probe is as cheap as the /v1/models one already running each
-        cycle.
+        ``/model_info`` with server-computed flags), then one synthetic image +
+        audio chat request for servers whose metadata surface is absent or
+        silent (vLLM). A metadata probe that fails or reports nothing falls
+        through to the synthetic probe; a synthetic probe that cannot classify
+        leaves the observed facts unknown. Runtime evidence is overlaid on the
+        modality facts OICM's declared task implies, so a task declaration fills
+        only the fields the probe could not observe. Only the synthetic verdicts
+        are memoized, since the metadata probe is as cheap as the /v1/models one
+        already running each cycle.
         """
         if mode != "chat":
             return None
+        if suppresses_capability_claim(served_task_types):
+            return CapabilityFacts()
 
+        declared = facts_from_task(inference_task)
         base = f"http://s-{uuid}.{NAMESPACE}.{CLUSTER_DOMAIN}:{MODEL_PORT}"
         for path in ("/model_info", "/get_model_info"):
             try:
@@ -283,23 +297,26 @@ class LocalDeploymentSource(ModelSource):
             if resp.status_code == 200:
                 facts = facts_from_sglang_model_info(resp.json(), served_task_types)
                 if facts.accepts_image is not None or facts.accepts_audio is not None:
-                    return facts
+                    return merge_capability_facts(declared, facts)
                 # A 200 with no modality flags is a metadata surface that has
                 # nothing to say; fall through to the synthetic probe.
                 break
 
         if uuid in self._synthetic_probe_cache:
             image, audio = self._synthetic_probe_cache[uuid]
-            return CapabilityFacts(accepts_image=image, accepts_audio=audio)
+            return merge_capability_facts(
+                declared, CapabilityFacts(accepts_image=image, accepts_audio=audio)
+            )
         image = await self._synthetic_content_probe(uuid, model_id, "image")
         audio = await self._synthetic_content_probe(uuid, model_id, "audio")
+        observed = CapabilityFacts(accepts_image=image, accepts_audio=audio)
         if image is None or audio is None:
             # An inconclusive verdict is not memoized: the cache is the
             # "do not pay the inference again" guard, and an unknown would
             # freeze as a permanent no-claim. Retry on the next cycle.
-            return CapabilityFacts(accepts_image=image, accepts_audio=audio)
+            return merge_capability_facts(declared, observed)
         self._synthetic_probe_cache[uuid] = (image, audio)
-        return CapabilityFacts(accepts_image=image, accepts_audio=audio)
+        return merge_capability_facts(declared, observed)
 
     async def _synthetic_content_probe(
         self, uuid: str, model_id: str, kind: str

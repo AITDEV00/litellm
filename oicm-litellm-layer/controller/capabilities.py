@@ -11,8 +11,13 @@ silently discards user content. The extension builds its own
 ``architecture`` block client-side from those flags, so the server stamps
 the flags alone.
 
-Facts come from the deployment itself, never a hand-maintained table:
+Facts come from the deployment itself or from the task OICM declares for it,
+never from model ids:
 
+- OICM's ``inference_task`` is the operator's deploy-time declaration. A task
+  whose taxonomy names an input modality (``Image-Text-to-Text``) contributes
+  that modality as a fallback fact; an unmodelled or ambiguous task claims
+  nothing.
 - sglang serves ``/model_info`` with server-computed flags
   (``has_image_understanding``, ``has_audio_understanding``) derived from
   the loaded model config, so they cannot disagree with what the
@@ -23,14 +28,19 @@ Facts come from the deployment itself, never a hand-maintained table:
   anything else -> unknown). The probe result is memoized per deployment for
   the controller's lifetime, so the cost is one request pair per restart.
 
+Runtime evidence outranks the declaration per field: a definitive probe verdict
+(acceptance or rejection) wins, and the declared task fills only the fields the
+probe left unknown.
+
 A stored ``model_info`` key wins per-key over the gateway's discovery, and
 the gateway's own refresh only fills token fields, so a stamped capability
 stays stamped (verified live on dev across a refresh cycle).
 """
 
-from dataclasses import dataclass
-from typing import Final
 from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Final
 
 # Servers whose /v1/models self-describes as a text-to-image (TI2I) surface
 # report has_image_understanding=true for their DiT's image-edit path, but
@@ -54,6 +64,59 @@ class CapabilityFacts:
     accepts_audio: bool | None = None
 
 
+_TASK_CAPABILITY_FACTS: Final[Mapping[str, CapabilityFacts]] = MappingProxyType(
+    {
+        "Image-Text-to-Text": CapabilityFacts(accepts_image=True),
+        "Audio-Text-to-Text": CapabilityFacts(accepts_audio=True),
+    }
+)
+
+
+def facts_from_task(inference_task: str | None) -> CapabilityFacts:
+    """The fallback modality facts OICM's declared task implies.
+
+    Only tasks whose name names an input modality map to a fact. A task with no
+    modality in its name (``Text Generation``) or one outside the taxonomy
+    claims nothing, leaving the runtime probe to decide.
+    """
+    if not inference_task:
+        return CapabilityFacts()
+    return _TASK_CAPABILITY_FACTS.get(inference_task, CapabilityFacts())
+
+
+def merge_capability_facts(
+    declared: CapabilityFacts, observed: CapabilityFacts | None
+) -> CapabilityFacts:
+    """Overlay runtime evidence on the declared task facts per field.
+
+    A definitive observed value wins over the declaration; an unknown observed
+    value (``None``) falls back to what the task declared.
+    """
+    if observed is None:
+        return declared
+    return CapabilityFacts(
+        accepts_image=(
+            observed.accepts_image
+            if observed.accepts_image is not None
+            else declared.accepts_image
+        ),
+        accepts_audio=(
+            observed.accepts_audio
+            if observed.accepts_audio is not None
+            else declared.accepts_audio
+        ),
+    )
+
+
+def suppresses_capability_claim(served_task_types: frozenset[str]) -> bool:
+    """True for a TI2I-only surface whose chat endpoint generates images.
+
+    Such a server reports image understanding for its edit path, not for chat,
+    so every modality claim is suppressed rather than guessed.
+    """
+    return bool(served_task_types) and served_task_types <= _IMAGE_GEN_TASK_TYPES
+
+
 def facts_from_sglang_model_info(payload: object, served_task_types: frozenset[str] = frozenset()) -> CapabilityFacts:
     """Derive the fact set from an sglang ``/model_info`` response.
 
@@ -64,7 +127,7 @@ def facts_from_sglang_model_info(payload: object, served_task_types: frozenset[s
     """
     if not isinstance(payload, dict):
         return CapabilityFacts()
-    if served_task_types and served_task_types <= _IMAGE_GEN_TASK_TYPES:
+    if suppresses_capability_claim(served_task_types):
         return CapabilityFacts()
 
     def flag(key: str) -> bool | None:

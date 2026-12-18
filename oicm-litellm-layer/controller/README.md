@@ -346,6 +346,18 @@ Text-to-speech models on non-native providers also get
 `health_check_voice: default` stamped, because the gateway's probe needs a voice
 name that those servers accept.
 
+## Capability metadata
+
+`supports_vision` and `supports_audio_input` are stamped on chat rows from
+runtime evidence overlaid on the task OICM declares. OICM's `inference_task`
+supplies fallback facts for tasks whose taxonomy names an input modality
+(`Image-Text-to-Text` adds image, `Audio-Text-to-Text` adds audio); a task with
+no modality in its name claims nothing. Runtime evidence from sglang
+`/model_info` or the synthetic image/audio chat probe wins per field, so a
+definitive probe rejection overrides a declared capability and an inconclusive
+probe falls back to the declaration. A TI2I-only served task-type list
+suppresses every capability claim. The declaration is never keyed on model ids.
+
 ## Running
 
 ```bash

@@ -4,6 +4,8 @@ from controller.capabilities import (
     CapabilityFacts,
     capability_metadata,
     facts_from_sglang_model_info,
+    facts_from_task,
+    merge_capability_facts,
     probe_verdict_to_fact,
 )
 
@@ -53,6 +55,42 @@ class TestFactsFromSglangModelInfo:
             {"has_image_understanding": False}, served_task_types=frozenset()
         )
         assert facts.accepts_image is False
+
+
+class TestFactsFromTask:
+    def test_image_text_to_text_declares_image_fallback(self):
+        assert facts_from_task("Image-Text-to-Text") == CapabilityFacts(accepts_image=True)
+
+    def test_audio_text_to_text_declares_audio_fallback(self):
+        assert facts_from_task("Audio-Text-to-Text") == CapabilityFacts(accepts_audio=True)
+
+    def test_task_without_a_modality_claims_nothing(self):
+        assert facts_from_task("Text Generation") == CapabilityFacts()
+
+    def test_absent_or_unknown_task_claims_nothing(self):
+        assert facts_from_task(None) == CapabilityFacts()
+        assert facts_from_task("") == CapabilityFacts()
+        assert facts_from_task("Brand New Task") == CapabilityFacts()
+
+
+class TestMergeCapabilityFacts:
+    def test_observed_values_win_per_field(self):
+        merged = merge_capability_facts(
+            CapabilityFacts(accepts_image=True, accepts_audio=False),
+            CapabilityFacts(accepts_image=False, accepts_audio=None),
+        )
+        assert merged == CapabilityFacts(accepts_image=False, accepts_audio=False)
+
+    def test_unknown_observed_field_falls_back_to_declaration(self):
+        merged = merge_capability_facts(
+            CapabilityFacts(accepts_image=True),
+            CapabilityFacts(accepts_image=None, accepts_audio=False),
+        )
+        assert merged == CapabilityFacts(accepts_image=True, accepts_audio=False)
+
+    def test_none_observation_keeps_declaration(self):
+        declared = CapabilityFacts(accepts_image=True)
+        assert merge_capability_facts(declared, None) == declared
 
 
 class TestProbeVerdictToFact:

@@ -101,6 +101,34 @@ async def test_declared_task_rides_the_row_without_overriding_when_surface_absen
     assert model.inference_task == "Automatic Speech Recognition"
 
 
+@pytest.mark.asyncio
+async def test_discovery_stamps_declared_image_task_when_probe_is_inconclusive():
+    class _InconclusiveProbeClient:
+        async def get(self, url):
+            return httpx.Response(404, json={}, request=httpx.Request("GET", url))
+
+        async def post(self, url, **_kwargs):
+            return httpx.Response(503, json={}, request=httpx.Request("POST", url))
+
+    source = LocalDeploymentSource.__new__(LocalDeploymentSource)
+    source._get_configmap_field = AsyncMock(return_value=None)
+    source._probe_openapi_paths = AsyncMock(
+        return_value=frozenset({"/v1/chat/completions"})
+    )
+    source._discover_model_ids = AsyncMock(
+        return_value=(["deepseek-ai/DeepSeek-V4.1-Flash"], "", 524288, frozenset())
+    )
+    source._task_lookup = lambda uuid: "Image-Text-to-Text"
+    source._synthetic_probe_cache = {}
+    source._client = _InconclusiveProbeClient()
+
+    models = await source.discover_for_deployment(_make_deployment("ds41h"))
+
+    model = models["ds41h"]
+    assert model.inference_task == "Image-Text-to-Text"
+    assert model.capability_stamp == {"supports_vision": True}
+
+
 _NIM_PATHS = frozenset({"/v1/audio/transcriptions", "/v1/audio/translations"})
 
 
