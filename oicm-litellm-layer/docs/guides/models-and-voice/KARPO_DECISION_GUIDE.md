@@ -2,9 +2,10 @@
 
 > **Scope**: How to call `MachinePulseAI/karpo-decision-31B` through the LiteLLM
 > gateway at `/v1/systemone` and `/v1/decisions`: policy and triage decisions,
-> structured state, multi-question fan-out, and images embedded in state.
-> Every response below was captured from the production gateway on 2026-12-18
-> and is shown as returned.
+> structured state, multi-question fan-out, and image inputs.
+> Responses below were captured from the production gateway on 2026-12-18, or
+> marked as local-gateway verification against the active pod, and are shown as
+> returned.
 >
 > **Related docs**: [GATEWAY_GUIDE.md](GATEWAY_GUIDE.md) (gateway auth), the
 > [model card](https://huggingface.co/MachinePulseAI/karpo-decision-31B) and
@@ -309,26 +310,34 @@ tokens; subsequent image calls take about 0.4 to 0.7 s):
 The first image request after the pod has been idle pays a ~3 s lazy vision
 initialisation on the server. Warm it before opening live vision traffic.
 
-### Current gateway gaps for images and structured parts
+### Image and structured part routing
 
-On this deployment the gateway routes through LiteLLM's `hosted_vllm`
-decisions config, which does not declare image, asset or JSON-input support.
-Because the gateway runs with `drop_params` enabled, unsupported fields are
-dropped silently rather than rejected, and the pod log shows `"images": 0`:
+The gateway routes through LiteLLM's `hosted_vllm` decisions config. After the
+`HostedVLLMDecisionsConfig` fix (`supports_images = True`,
+`inlines_remote_images = True`), top-level `images` on `/v1/systemone` and
+`input_image` on `/v1/decisions` are forwarded to the pod. `assets` and JSON
+input are still undeclared, so with `drop_params` enabled they are dropped
+silently:
 
 | Where you put the data | Reaches Karpo? |
 |---|---|
 | `image_url` part inside `state` (for example `state.viewport_screenshot`) or inside a question's `instructions` or `criteria` | **yes** (verified, pod log `images: 1`) |
 | `state` as a JSON object or array | **yes** |
-| top-level `images` array on `/v1/systemone` | no, silently dropped |
-| top-level `assets` map on `/v1/systemone` | no, silently dropped |
-| `/v1/decisions` `input_image` content part | no, silently dropped |
+| top-level `images` array on `/v1/systemone` | **yes** after the gateway image fix; local-gateway verification against the active pod returned 764 input tokens and `left_color: red` at 0.999769, matching the direct pod |
+| `/v1/decisions` `input_image` content part | **yes** after the gateway image fix; local-gateway verification returned `left_color: red` at 0.999848 on 670 input tokens |
+| top-level `assets` map on `/v1/systemone` | no, silently dropped by the gateway (the pod itself accepts assets at 764 input tokens, but `supports_assets` is false) |
 | `/v1/decisions` `input_json` content part | no, silently dropped |
 
-For structured facts or images, use `/v1/systemone` and place them in `state`.
-For `/v1/decisions`, send plain text `input` (or text message parts) and put the
-facts in that text; an `input_json` part returns 200 but the JSON never reaches
-the model.
+The image forwarding above was verified on 2026-12-21 with a local LiteLLM
+gateway running this branch against the port-forwarded active pod; the production
+gateway needs the updated gateway image before the same calls show top-level
+`images` or `input_image`
+
+For structured facts or images, use `/v1/systemone` with `state` (images in
+`state` remain valid); after the gateway image fix you can also send images as
+top-level `images` or as `/v1/decisions` `input_image`. For `/v1/decisions`,
+send plain text `input` (or text message parts) and put structured facts in that
+text; an `input_json` part returns 200 but the JSON never reaches the model
 
 ## 5. OpenAI Decisions format (`/v1/decisions`)
 

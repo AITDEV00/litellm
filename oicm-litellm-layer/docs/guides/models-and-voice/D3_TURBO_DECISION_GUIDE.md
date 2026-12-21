@@ -3,8 +3,9 @@
 > **Scope**: How to call `vllm-sr/d3-turbo` through the LiteLLM gateway at
 > `/v1/systemone` and `/v1/decisions`: text and JSON state, typed questions,
 > calibrated answers, and what currently does and does not reach the model for
-> media, box and asset inputs. Every response below was captured from the
-> production gateway on 2026-12-21 and is shown as returned.
+> image, box and asset inputs. Responses below were captured on 2026-12-21 from
+> the production gateway, or marked as local-gateway verification against the
+> active pod, and are shown as returned.
 >
 > **Related docs**: [GATEWAY_GUIDE.md](GATEWAY_GUIDE.md) (gateway auth),
 > [KARPO_DECISION_GUIDE.md](KARPO_DECISION_GUIDE.md) (the other SystemOne
@@ -181,7 +182,57 @@ tokens, with the issue named in the state (`issue 3 is billing`) scoring 0.99412
 and unrelated issue numbers staying below 0.09. A 128-question request was also
 accepted (200, 5,824 input tokens, 0.51 s), matching the gateway cap
 
-## 4. Media, box, track and the HF assets
+## 4. Images, the HF assets, and remaining media gaps
+
+### Working image request
+
+The gateway forwards top-level `images` on `/v1/systemone` and `input_image` on
+`/v1/decisions` to the `hosted_vllm` decision deployment now that
+`HostedVLLMDecisionsConfig` sets `supports_images = True` and
+`inlines_remote_images = True`. Flide d3 reads top-level images in the shared
+prefix, so every `noul`, `choice` and `score` question sees them. Remote http(s)
+URLs are fetched and inlined by LiteLLM
+
+Verified on 2026-12-21 with a local LiteLLM gateway running this branch against
+the port-forwarded active d3-turbo pod. The production gateway needs the updated
+gateway image before the same calls show image input
+
+```bash
+python3 - <<'PY'
+import base64, json
+
+panda = "data:image/jpeg;base64," + base64.b64encode(open("example-panda.jpg", "rb").read()).decode()
+body = {
+    "model": "vllm-sr/d3-turbo",
+    "state": "A photo of an animal.",
+    "images": [panda],
+    "questions": {
+        "animal": {"type": "noul", "instructions": "Does this photo show a panda?"},
+        "kind": {
+            "type": "choice",
+            "instructions": "What kind of animal is it?",
+            "criteria": {"panda": "A giant panda", "dog": "A dog", "cat": "A cat"},
+        },
+    },
+}
+open("d3_image_req.json", "w").write(json.dumps(body))
+PY
+
+curl -s -X POST "$BASE/v1/systemone" \
+  -H "$KEY" -H "Content-Type: application/json" \
+  --data-binary @d3_image_req.json
+```
+
+Live response (local-gateway verification against the active pod, 1,195 input
+tokens):
+
+```json
+{"model":"vllm-sr/d3-turbo","answers":{"animal":{"type":"noul","noul":0.945055},"kind":{"type":"choice","choice":"panda","confidence":0.78346,"probabilities":{"panda":0.85564,"dog":0.017558,"cat":0.126802}}},"usage":{"input_tokens":1195,"output_tokens":0},"meta":{"format":"d3","tokens":1195,"timing":{"plan_s":0.023995330557227135,"queue_s":0.00010855123400688171,"forward_s":0.08813161961734295,"gpu_wait_s":0.08884395658969879,"total_s":0.11404835432767868},"path":"graph","round":1}}
+```
+
+The `/v1/decisions` route forwards the same image as `input_image`: with the
+same panda and `predicate`/`choice` questions it returned `animal: 0.945055`
+and `kind: panda` at `0.83461` on 1,189 input tokens
 
 ### What the HF assets are for
 
@@ -201,35 +252,33 @@ quickstart, and what they test when run through a runtime that supports media:
 result figures, not model inputs. `banner.png`, `ask-once.png`,
 `index-areas.png`, and `index-rank.png` are documentation figures
 
-### Can the gateway replicate those tests today?
+### What still does not reach the model
 
-No. The assets are valid, but the media, box and track fields do not reach this
-model through the current gateway path. The gateway runs `hosted_vllm` with
-`drop_params: true`, its decisions config declares no image, asset or video
-support, and the deployment's `model_info` has no `supports_box_questions` flag.
-The Flide `d3` format serving the deployment also only renders `noul`, `choice`
-and `score`, reads top-level `images` only, and does not implement `assets`,
-`videos`, `box` or `track`
+The images-in-options, Box and video-tracking tests cannot be replicated through
+this gateway yet. `assets` and `videos` are still not declared by the
+`hosted_vllm` decisions config, `box` is still dropped or rejected, and `track`
+is not in the gateway schema. The Flide `d3` format also only renders `noul`,
+`choice` and `score`, ignores `assets` and `videos`, reads top-level `images`
+only (not `image_url` inside `state`), and rejects `box`
 
-Verified on the gateway:
+Verified before and after the image-forwarding fix:
 
 | Where you put the data | Reaches d3-turbo? | Evidence |
 |---|---|---|
-| `images` list on `/v1/systemone` (data URL or `{content_type, base64}`) | no, silently dropped | The same panda request with and without `images` returned byte-identical answers and `input_tokens: 153` |
-| `assets` map on `/v1/systemone` | no, silently dropped | The same images-in-options request with and without `assets` returned byte-identical answers and `input_tokens: 111` |
-| `videos` on `/v1/systemone` with a `noul` question | no, silently dropped | Returned 200 on 95 input tokens from the text-only state |
-| `box` question alone on `/v1/systemone` | no, rejected | 400 `hosted_vllm does not support parameters: ['images', 'box questions'], ... dropping them leaves no questions to answer` |
-| `box` plus a `noul` question | box dropped, `noul` answered on text only | Returned 200 with only `present` in `answers` and 98 input tokens |
+| `images` list on `/v1/systemone` (data URL or `{content_type, base64}`) | **yes**, after the fix | Before the fix, with and without `images` returned identical answers and `input_tokens: 153`; after the fix, `example-panda.jpg` returned 1,195 input tokens and the correct panda answer |
+| `/v1/decisions` `input_image` part | **yes**, after the fix | After the fix, panda input returned `animal: 0.945055` and `kind: panda` on 1,189 input tokens |
+| `assets` map on `/v1/systemone` | no, silently dropped | The same images-in-options request with and without `assets` returned identical answers and `input_tokens: 111`; Flide d3 ignores assets |
+| `videos` on `/v1/systemone` with a `noul` question | no, silently dropped | Returned 200 on 95 input tokens from the text-only state; when videos reach Flide d3 it returns 422 `d3: videos are not supported yet` |
+| `box` question alone on `/v1/systemone` | no, rejected | 400 `hosted_vllm does not support parameters: ['box questions'], ... dropping them leaves no questions to answer` |
+| `box` plus a `noul` question | box dropped, `noul` answered on the state | Returned 200 with only the `noul` key in `answers` |
 | `track` question | no, rejected by gateway schema | 400: input tag `track` does not match `noul`, `choice`, `score`, `box` |
-| `/v1/decisions` `input_image` part | no, silently dropped | With an image and a `box` question, the predicate was answered and the box came back as `{"type":"refusal"}`; with and without the image the answers and 94 input tokens were identical |
+| `state` `image_url` part | no | Flide d3 renders it as text, not an image: a small PNG produced 1,994 input tokens and a near-uniform wrong answer |
 | `state` as a JSON object or array | yes, as text | Verified in example 2 |
-| top-level `images` or `assets` on `/v1/decisions` | not exposed | The OpenAI Decisions request schema has no top-level `images` or `assets` field |
+| top-level `images` or `assets` on `/v1/decisions` | not exposed | Use `input_image` for images |
 
 To replicate the model card's Box, images-in-options and video-tracking tests,
-run them through a runtime that accepts media, such as the model's own
+run them through a runtime that accepts them, such as the model's own
 `AutoModel` / `load_d3` path or `vllm-srun serve`, rather than this gateway
-until the gateway passes media and box questions and the serving format supports
-them
 
 ## 5. OpenAI Decisions format (`/v1/decisions`)
 
@@ -274,9 +323,8 @@ Live response (measured 0.29 s, 232 input tokens):
 In this format `choices` entries are objects with `value` and optional
 `description`, not bare strings, and `levels` entries are objects with `label`
 and optional `description`. Sending bare strings returns a 400 validation error
-before the pod is called. `input_image` is accepted by the schema but dropped by
-the deployment; `input_json` and `track` are not usable paths for this model
-through the gateway
+before the pod is called. `input_image` is forwarded after the gateway image fix;
+`input_json` and `track` are not usable paths for this model through the gateway
 
 ## Limits
 
@@ -296,9 +344,10 @@ through the gateway
 - **`output_tokens` is always 0** on both formats because there are no generated
   tokens. Cost trackers must use `input_tokens`. The OpenAI format also reports
   `total_tokens` equal to `input_tokens`
-- **Media through the gateway**: `images`, `assets` and `videos` are dropped
-  silently, `box` is dropped or rejected, and `track` is not in the gateway
-  schema. See section 4 for the verified matrix
+- **Media through the gateway**: `images` on `/v1/systemone` and `input_image`
+  on `/v1/decisions` are forwarded (remote URLs inlined); `assets` and `videos`
+  are still dropped silently, `box` is dropped or rejected, and `track` is not in
+  the gateway schema. See section 4 for the verified matrix
 
 ## Error behaviour we verified
 
@@ -312,7 +361,7 @@ through the gateway
 | score with 1 level | 422 | `Hosted_vllmException - ... question 's': score criteria must be an ordered list of 2 to 10 levels` |
 | score with 11 levels | 400 | `Value should have at most 10 items after validation, not 11` |
 | choice with 0 or 256 options | 400 | `Dictionary should have at least 1 item after validation, not 0` / `at most 255 items after validation, not 256` |
-| `box` question alone | 400 | `hosted_vllm does not support parameters: ['images', 'box questions'], ... dropping them leaves no questions to answer` |
+| `box` question alone | 400 | `hosted_vllm does not support parameters: ['box questions'], ... dropping them leaves no questions to answer` |
 | `track` question | 400 | `Input tag 'track' found using 'type' does not match any of the expected tags: 'noul', 'choice', 'score', 'box'` |
 | `POST /v1/chat/completions`, `/v1/embeddings`, `/v1/rerank` | 404 | `Hosted_vllmException - {"detail":"Not Found"}` from the pod |
 | decision route while deployment is in cooldown | 429 | `No deployments available for selected model ... All deployments for selected model are in cooldown` |
@@ -344,7 +393,7 @@ only the top answer:
 | Long-form text generation or summarising | same |
 | Text embeddings or reranking | a dedicated embedding or rerank model |
 | Streaming voice or chat | a TTS / STT stack |
-| Box questions, images-in-options, video tracking, or any media input | a serving path that passes media and supports those question types; the current gateway drops them (section 4) |
+| Box questions, images-in-options, or video tracking | a serving path that supports those question types and inputs; the current gateway drops or rejects them (section 4) |
 
 This model is the decision layer. Pair it with a generative model for anything
 that writes prose
