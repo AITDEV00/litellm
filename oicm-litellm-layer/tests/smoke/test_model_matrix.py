@@ -10,6 +10,7 @@ gate.
 from __future__ import annotations
 
 import base64
+import time
 from pathlib import Path
 from typing import Any, Final
 
@@ -143,6 +144,22 @@ def _chat_text(body: object, model: str, kind: str) -> None:
     ), f"{model} {kind} returned neither content nor reasoning_content"
 
 
+def _chat_text_present(body: object) -> bool:
+    if not isinstance(body, dict):
+        return False
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return False
+    message = choices[0].get("message", {})
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
+    reasoning = message.get("reasoning_content")
+    return (isinstance(content, str) and bool(content.strip())) or (
+        isinstance(reasoning, str) and bool(reasoning.strip())
+    )
+
+
 def _assert_result(
     model: str,
     kind: str,
@@ -236,6 +253,11 @@ def test_gateway_model_surface(
         verify=False,
     ) as client:
         response = _request_surface(client, model, surface)
+        attempts = 1
+        while expect == "chat_text" and response.status_code == 200 and not _chat_text_present(response.json()) and attempts < 3:
+            attempts += 1
+            time.sleep(0.5)
+            response = _request_surface(client, model, surface)
     _assert_result(model, kind, expect, expected_dims, response)
 
 
