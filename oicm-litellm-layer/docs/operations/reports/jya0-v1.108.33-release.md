@@ -44,6 +44,8 @@ The broker control endpoint returned 200 for `/health` and 200 for authenticated
 
 Controller reconciliation: full sync completed with 26 models registered; heartbeats returned 200 every 30 seconds through the observed window. A 15-minute controller log scan from `2026-12-21T13:25Z` to `13:41Z` found zero delete/drop/remove lines. The only recurring controller errors are the pre-existing `Status poll failed for source abudhabi ... No address associated with hostname` lines and the related submariner abudhabi model fallback. The sidecar emits recurring `origin mcp probe did not receive a matching JSON-RPC result; retaining last verified catalog for 30s` lines while origin MCP workers fail their probes; broker health, peers, and sidecar readiness remain healthy.
 
+After the release validation, the controller full-sync interval was changed from 300 seconds to 60 seconds in both controller manifests (commit `0972332e7fb`). Dev was rolled out first and verified, then prod was applied with `make controller-apply-prod`. The prod controller `oicm-discovery-controller-56d99d46c7-2kqfj` runs with `SYNC_INTERVAL=60`; full syncs started at 13:42:04 and 13:43:22 and registered 26 models each. The new pod logs contain no delete/drop/remove lines; the only errors remain the abudhabi status-poll DNS failures.
+
 ## Rollback
 
 The one-line rollback command is:
@@ -52,7 +54,7 @@ The one-line rollback command is:
 cd /home/jyao/ADEO/service/litellm && KUBECONFIG="$HOME/.kube/oicm-alain.conf" ROLLBACK_API_KEY="<authorized key for /v1/models>" bash oicm-litellm-layer/deploy/rollback/prod-live-20261221/rollback.sh
 ```
 
-Before the rollout, the package passed `bash -n`, every `SHA256SUMS` entry verified, the 28-object inventory was validated, and `kubectl apply --dry-run=server` over the exact apply inputs exited 0 with only the harmless warning about `litellm-logo` lacking the last-applied annotation.
+Before the rollout, the package passed `bash -n`, every `SHA256SUMS` entry verified, the 28-object inventory was validated, and `kubectl apply --dry-run=server` over the exact apply inputs exited 0 with only the harmless warning about `litellm-logo` lacking the last-applied annotation. Because the package restores the pre-release controller manifest, rolling back also returns `SYNC_INTERVAL` to 300.
 
 ## Known limitations
 
