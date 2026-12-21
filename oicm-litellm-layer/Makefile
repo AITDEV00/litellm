@@ -120,6 +120,7 @@ OVERLAY_DEV  := deploy/overlays/dev
 # Python with PyYAML for the deploy scripts (system python3 on some boxes has
 # no yaml module; the repo venv always does).
 LAYER_PYTHON ?= $(LITELLM_SRC_DIR)/.venv/bin/python
+REPO_PYTHON  ?= $(LITELLM_SRC_DIR)/.venv/bin/python
 OVERLAY_PROD := deploy/overlays/prod
 
 GATEWAY_MANIFEST := deploy/base/gateway/proxy/deployment.yaml
@@ -216,7 +217,9 @@ endef
 	litellm-src-pin-dev litellm-src-pin-prod litellm-src-release-prod-image \
 	litellm-src-deploy-prod litellm-src-release-prod litellm-src-deploy-dev litellm-src-release-dev \
 	litellm-local-run litellm-local-datasource litellm-local-docker litellm-ui-dev litellm-local-stop \
-	smoke smoke-fast smoke-models smoke-leaks smoke-leaks-mutate \
+	smoke smoke-fast smoke-models smoke-matrix smoke-compute smoke-leaks smoke-leaks-mutate \
+	merge-verify-dev merge-tools-check \
+	smoke-openapi merge-openapi-snapshot merge-openapi-diff \
 	help clean clean-artifacts \
 	oicm-sa-config oicm-sa-provision oicm-sa-provision-abudhabi oicm-sa-secrets \
         docs litellm-logo port-forward-datasources \
@@ -269,6 +272,7 @@ help:
 	@echo "  tag: \$$(LITELLM_SRC_TAG)-dev, pinned by digest in the overlay."
 	@echo "  mcp-sidecar-release          build+push+pin sidecar, delete the dev broker pod to re-pull"
 	@echo "  mcp-broker-release-dev       build+push+pin control app on the running gateway digest, roll dev"
+	@echo "  merge-verify-dev             build+roll dev, run full matrix/feature contracts, write gate report"
 	@echo ""
 	@echo "Local + smoke.  make litellm-local-run | litellm-ui-dev | smoke-fast"
 	@echo "Overridable: BASE KEY TAG LITELLM_SRC_TAG BUILD NAMESPACE ROLLOUT_TIMEOUT"
@@ -1015,19 +1019,60 @@ litellm-local-stop:
 # restores what it changes, but it is excluded from `smoke` and `smoke-leaks`
 # on purpose: never point it at prod without reading the test first.
 # ---------------------------------------------------------------------------
-SMOKE_PYTEST := $(CURDIR)/.venv/bin/python -m pytest tests/smoke -p no:cacheprovider -q
+SMOKE_RUNNER := $(CURDIR)/scripts/run_smoke.sh
+OASDIFF_BIN ?= $(HOME)/.local/bin/oasdiff
+SCHEMATHESIS_RUN := uv tool run --from schemathesis==4.36.4 schemathesis
+OPENAPI_BASE ?= $(BASE)
+OPENAPI_SPEC ?= /tmp/litellm-openapi.json
 
 smoke-fast:
-	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) $(SMOKE_PYTEST) -m "contract and not mutating"
+	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) KEY=$(KEY) $(SMOKE_RUNNER) -m "contract and not mutating"
 
 smoke-models:
-	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) $(SMOKE_PYTEST) -m "(contract or model_contract) and not mutating"
+	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) KEY=$(KEY) $(SMOKE_RUNNER) -m "(contract or model_contract or compute_contract) and not mutating"
+
+smoke-matrix:
+	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) KEY=$(KEY) $(SMOKE_RUNNER) -m "(model_contract or compute_contract) and not mutating"
+
+smoke-compute:
+	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) KEY=$(KEY) $(SMOKE_RUNNER) -m "compute_contract and not mutating"
 
 smoke-leaks:
-	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) $(SMOKE_PYTEST) -m "soak and not mutating"
+	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) KEY=$(KEY) $(SMOKE_RUNNER) -m "soak and not mutating"
 
 smoke-leaks-mutate:
-	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) $(SMOKE_PYTEST) -m "soak and mutating"
+	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) KEY=$(KEY) $(SMOKE_RUNNER) -m "soak and mutating"
 
 smoke:
-	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) $(SMOKE_PYTEST) -m "not mutating"
+	BASE=$(BASE) MASTER_KEY=$(MASTER_KEY) KEY=$(KEY) $(SMOKE_RUNNER) -m "not mutating"
+
+# Full post-commit dev verification: builds/rolls the gateway, checks the built
+# image's frozen imports, rebuilds the broker when its base image changed, runs
+# the complete model/feature matrix, verifies prod stayed untouched, and writes
+# ../.git/upstream-merge-verification.json for upstream_merge.py to consume.
+merge-verify-dev:
+	$(REPO_PYTHON) $(LITELLM_SRC_DIR)/scripts/merge_dev_verify.py --repo $(LITELLM_SRC_DIR)
+
+merge-openapi-snapshot:
+	curl -fsS -H "Authorization: Bearer $(MASTER_KEY)" $(OPENAPI_BASE)/openapi.json -o $(OPENAPI_SPEC)
+
+merge-openapi-diff:
+	@test -n "$(BASE_SPEC)" -a -n "$(HEAD_SPEC)" || { echo "set BASE_SPEC and HEAD_SPEC"; exit 2; }
+	$(OASDIFF_BIN) breaking $(BASE_SPEC) $(HEAD_SPEC) --fail-on ERR
+
+# Deterministic, read-only Schemathesis pass over the safe GET metadata routes.
+# This complements the explicit per-model matrix; it does not replace it.
+smoke-openapi:
+	$(SCHEMATHESIS_RUN) run $(OPENAPI_SPEC) -u $(OPENAPI_BASE) \
+		-H "Authorization: Bearer $(MASTER_KEY)" \
+		--generation-deterministic --seed 20261221 \
+		--phases examples,coverage --checks not_a_server_error \
+		--include-path-regex '^/(health/liveness|v1/models|model/info)$$' \
+		-n 5 --workers 1 --suppress-health-check all --request-timeout 10 --warnings off
+
+merge-tools-check:
+	@for tool in oasdiff mergiraf; do \
+		command -v $$tool >/dev/null 2>&1 || { echo "missing $$tool; run scripts/install_merge_tools.sh"; exit 1; }; \
+	done
+	uv tool run --from deptry==0.25.1 deptry --version
+	uv tool run --from schemathesis==4.36.4 schemathesis --version

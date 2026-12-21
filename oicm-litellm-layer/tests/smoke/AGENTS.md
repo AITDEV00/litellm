@@ -14,7 +14,10 @@ Run from `oicm-litellm-layer/`:
 
 ```bash
 make smoke-fast         # Tier A: contract only, no inference, ~1-2 min
-make smoke-models       # Tier A + B: adds real model calls (costs tokens)
+make smoke-models       # Tier A + B + compute: adds real model calls (costs tokens)
+make smoke-matrix       # manifest-driven all-model + feature + compute contracts
+make smoke-compute      # presight direct-service compute contract
+make smoke-openapi      # deterministic GET-only Schemathesis complement
 make smoke-leaks        # Tier C read-only: task census + cache boundedness
 make smoke-leaks-mutate # Tier C mutating: writes routing_strategy_args, restores it
 make smoke              # all read-only tiers (excludes every mutating test)
@@ -61,8 +64,22 @@ Two keys are resolved by `conftest.py`:
   gateway (a key, a voice profile) registers a teardown with `resources.defer`.
   Teardown is LIFO and best-effort, and runs even when the test fails.
 - **Markers select the tier.** `contract` = Tier A, `model_contract` = Tier B,
-  `soak` = Tier C, `mutating` = writes live gateway state. The make targets
-  select by marker; an unmarked test never runs under any target.
+  `compute_contract` = direct-service compute, `soak` = Tier C, `mutating` =
+  writes live gateway state. The make targets select by marker; an unmarked test
+  never runs under any target.
+- **Model and feature contracts are data, not ad-hoc lists.**
+  `test_model_matrix.py` reads `oicm-litellm-layer/contracts/models.yaml` and
+  exercises every documented gateway model surface, injecting the model name
+  into each payload. `test_compute_contract.py` reads the `direct-service`
+  entry and drives presight's health/simulate/status/manifest/delete flow with
+  the checked-in `fixtures/flood_context.npz`. `test_live_catalog_is_covered`
+  fails when a live `/model/info` group has neither a model contract nor a
+  reviewed entry in `catalog_exceptions.yaml`. `test_feature_contract.py` covers
+  session-identity/sticky-deployment behavior and MCP broker readiness.
+- **Feature registry validation.** `tests/contracts/test_contract_registry.py`
+  checks the three contract manifests, every model guide, every origin heading,
+  and every declared code path. Add models/features there when a guide or
+  feature changes.
 
 ## Mutating tests
 
@@ -77,6 +94,15 @@ Anything marked `mutating` changes live gateway state and is excluded from
   `reject_config_owned_writes`) and upserts DB-owned ones permanently.
 - **Never point it at prod.** It persists through the DB, so a crash mid-run
   leaves prod altered.
+
+## Local environment setup
+
+For a local dev run through a port-forward, `scripts/run_smoke.sh` starts
+scratch port-forwards to the presight compute service and the MCP broker, reads
+the broker service token, and derives the master key when they are not already
+exported. `scripts/merge_dev_verify.py` does the same and also mints/deletes a
+temporary scoped key and writes the merge verification report. Never point
+`smoke-leaks-mutate` or the dev verifier's build/roll at prod.
 
 ## Adding a test
 

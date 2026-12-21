@@ -32,6 +32,10 @@ jobs:
         run: |
           uv sync --frozen
 
+      - name: Install dashboard dependencies
+        run: |
+          npm --prefix ui/litellm-dashboard ci --no-audit --no-fund
+
       - name: Audit merge commits in this push
         shell: bash
         run: |
@@ -52,5 +56,10 @@ jobs:
           for merge in "${merges[@]}"; do
             echo "Auditing merge commit $merge"
             uv run --no-sync python scripts/merge_content_audit.py --repo . --commit "$merge" || status=1
+            uv run --no-sync python scripts/merge_dependency_audit.py --repo . || status=1
+            uv run --no-sync python -m pytest tests/unit/proxy/test_oicm_drop_detection.py -q || status=1
+            uv run --no-sync python -m pytest oicm-litellm-layer/tests/contracts/test_contract_registry.py -q || status=1
+            uv run --no-sync python -m pytest oicm-litellm-layer/tests/controller/test_models.py -q || status=1
+            npm --prefix ui/litellm-dashboard run test:drop-detection || status=1
           done
           exit "$status"

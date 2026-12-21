@@ -167,7 +167,7 @@ class OicmModel:
         return capability_metadata(self.mode, self.capability_facts)
 
     @property
-    def health_check_stamp(self) -> Mapping[str, str]:
+    def health_check_stamp(self) -> Mapping[str, object]:
         """The model_info probe keys this deployment's health check needs.
 
         The gateway's audio_speech probe defaults voice="alloy" (an OpenAI
@@ -178,7 +178,13 @@ class OicmModel:
         requires a real speaker name, inception and omnivoice accept
         "alloy"), and a provider-scoped row that later gains a TTS task
         declaration must not silently inherit a voice its pod rejects.
+
+        A compute-service pod has no LiteLLM health-check mode handler, so its
+        row opts out of the background probe; the merge gate verifies its
+        native /health-check and /compute surface directly.
         """
+        if self.mode == "compute":
+            return {"disable_background_health_check": True}
         if (
             self.mode == "text_to_speech"
             and self.inference_task == "Text-to-Speech"
@@ -226,6 +232,7 @@ TTS_PATH = "/v1/audio/speech"
 EMBEDDING_PATH = "/v1/embeddings"
 OCR_PATH = "/v1/ocr"
 IMAGE_GENERATION_PATH = "/v1/images/generations"
+COMPUTE_PATH = "/compute/simulate"
 RERANK_PATHS: FrozenSet[str] = frozenset({"/v1/rerank", "/v2/rerank"})
 
 # Native (non-OpenAI) REST paths exposed by Hamsa pods.
@@ -251,6 +258,7 @@ _PATH_MODES: Final[Tuple[Tuple[object, str], ...]] = (
     (HAMSA_TTS_PATH, "text_to_speech"),
     (HAMSA_TRANSCRIPTION_PATH, "audio_transcription"),
     (OCR_PATH, "ocr"),
+    (COMPUTE_PATH, "compute"),
 )
 
 # Name fallback for pods whose openapi.json probe fails. Hyphen-delimited

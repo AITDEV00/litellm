@@ -1,0 +1,380 @@
+version: 1
+# Live model/API-surface contracts for the dev gateway and its direct services.
+# The smoke matrix reads this file; a model group in /model/info that is neither
+# listed here nor in catalog_exceptions.yaml fails coverage. Tests inject
+# `{model}` into every request, so payloads do not repeat the model name.
+
+shared_guides:
+  - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+  - oicm-litellm-layer/docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md
+
+models:
+  - id: adeo-auto
+    model: adeo/auto
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/ADEO_AUTO_GUIDE.md
+    surfaces:
+      - kind: chat
+        path: /v1/chat/completions
+        request:
+          messages:
+            - role: user
+              content: "Reply with one word: hello"
+          max_tokens: 256
+        expect: chat_text
+
+  - id: hamsa-stt
+    model: hamsa-stt
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/HAMSA_STT_GUIDE.md
+    surfaces:
+      - kind: transcription
+        path: /v1/audio/transcriptions
+        form:
+          model: "{model}"
+          language: auto
+        files:
+          file: audio_wav
+        expect: transcription_text
+
+  - id: qwen4-35b
+    model: Qwen/Qwen4-35B-A3B
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/QWEN_VISION_GUIDE.md
+      - oicm-litellm-layer/docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md
+    surfaces:
+      - kind: chat
+        path: /v1/chat/completions
+        request:
+          messages:
+            - role: user
+              content: "Say hello in one short sentence."
+          max_tokens: 256
+        expect: chat_text
+
+  - id: inception-tts
+    model: inception-tts
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/INCEPTION_TTS_STT_GUIDE.md
+    surfaces:
+      - kind: speech
+        path: /v1/audio/speech
+        request:
+          input: "Hello from the gateway smoke matrix."
+        expect: audio_bytes
+
+  - id: hamsa-tts-new
+    model: hamsa-tts-new
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/HAMSA-TTS-NEW-V1-GUIDE.md
+    surfaces:
+      - kind: speech
+        path: /v1/audio/speech
+        request:
+          input: "hello"
+          voice: Zeina
+          response_format: wav
+        expect: audio_wav
+
+  - id: karpo-decision
+    model: MachinePulseAI/karpo-decision-31B
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/KARPO_DECISION_GUIDE.md
+    surfaces:
+      - kind: systemone
+        path: /v1/systemone
+        request:
+          state: "Order 1182: customer asks to return a blender bought 45 days ago. Policy: returns within 30 days."
+          questions:
+            eligible:
+              type: noul
+              instructions: "Is the return eligible under the policy?"
+            severity:
+              type: score
+              instructions: "How urgent is this request?"
+              criteria:
+                - Can wait
+                - Normal
+                - Urgent
+                - Critical
+        expect: systemone_answers
+
+  - id: qwen-embedding-4b
+    model: Qwen/Qwen3-Embedding-4B
+    guides: []
+    surfaces:
+      - kind: embeddings
+        path: /v1/embeddings
+        request:
+          input: "hello world"
+        expect: embedding
+        expected_dims: 2560
+
+  - id: clef-flash
+    model: Cloudflare/clef-flash
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/CLEF_FLASH_SYSTEMONE_GUIDE.md
+    surfaces:
+      - kind: systemone
+        path: /v1/systemone
+        request:
+          state: "Checkout has been failing for every customer for the last hour."
+          questions:
+            urgent:
+              type: noul
+              instructions: "Is this support request urgent?"
+            severity:
+              type: score
+              instructions: "How severe is the customer impact?"
+              criteria:
+                - No impact
+                - Minor
+                - Major
+                - Critical
+        expect: systemone_answers
+
+  - id: paddleocr-vl
+    model: PaddlePaddle/PaddleOCR-VL-1.6
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/QWEN_VISION_GUIDE.md
+    surfaces:
+      - kind: chat_vision
+        path: /v1/chat/completions
+        request:
+          messages:
+            - role: user
+              content:
+                - type: text
+                  text: "Describe the image in one sentence."
+                - type: image_url
+                  image_url:
+                    url: "data:image/png;base64,{image_png_b64}"
+          max_tokens: 256
+        expect: chat_text
+
+  - id: kimi-k3-1-pro
+    model: moonshotai/Kimi-K3.1-Pro
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md
+    surfaces:
+      - kind: chat
+        path: /v1/chat/completions
+        request:
+          messages:
+            - role: user
+              content: "Say hello in one short sentence."
+          max_tokens: 512
+        expect: chat_text
+
+  - id: drama-3
+    model: fishaudio/drama-3
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/FISHAUDIO_DRAMA3_TTS_GUIDE.md
+    surfaces:
+      - kind: speech
+        path: /v1/audio/speech
+        request:
+          input: "Hello from the gateway smoke matrix."
+          voice: default
+          response_format: wav
+        expect: audio_wav
+
+  - id: glm-5-3
+    model: zai-org/GLM-5.3
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md
+    surfaces:
+      - kind: chat
+        path: /v1/chat/completions
+        request:
+          messages:
+            - role: user
+              content: "Say hello in one short sentence."
+          max_tokens: 512
+        expect: chat_text
+
+  - id: pyannote-community-1
+    model: pyannote/community-1
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/PYANNOTE_DIARIZATION_GUIDE.md
+    surfaces:
+      - kind: diarization
+        path: /v1/diarize
+        form:
+          model: "{model}"
+          exclusive: "true"
+        files:
+          file: audio_wav
+        expect: diarization_result
+
+  - id: qwen-embedding-0-6b
+    model: Qwen/Qwen3-Embedding-0.6B
+    guides: []
+    surfaces:
+      - kind: embeddings
+        path: /v1/embeddings
+        request:
+          input: "hello world"
+        expect: embedding
+        expected_dims: 1024
+
+  - id: qwen-image
+    model: Qwen/Qwen-Image-2.1
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/QWEN_IMAGE_GUIDE.md
+    surfaces:
+      - kind: image_generation
+        path: /v1/images/generations
+        request:
+          prompt: "A red circle on a white background"
+          size: "512x512"
+          response_format: b64_json
+        expect: image_b64
+
+  - id: deepseek-v4-1
+    model: deepseek-ai/DeepSeek-V4.1-Flash
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md
+    surfaces:
+      - kind: chat
+        path: /v1/chat/completions
+        request:
+          messages:
+            - role: user
+              content: "Say hello in one short sentence."
+          max_tokens: 512
+        expect: chat_text
+
+  - id: nemotron-transcribe
+    model: nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/NEMOTRON_TRANSCRIBE_GUIDE.md
+    surfaces:
+      - kind: transcription
+        path: /v1/audio/transcriptions
+        form:
+          model: "{model}"
+          response_format: json
+          language: en
+        files:
+          file: audio_wav
+        expect: transcription_text
+
+  - id: qwen3-8-flash
+    model: Qwen/Qwen3.8-Flash-Next-FP8
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/QWEN_VISION_GUIDE.md
+      - oicm-litellm-layer/docs/guides/models-and-voice/REASONING_CONTROL_GUIDE.md
+    surfaces:
+      - kind: chat
+        path: /v1/chat/completions
+        request:
+          messages:
+            - role: user
+              content: "Say hello in one short sentence."
+          max_tokens: 256
+        expect: chat_text
+
+  - id: presight-compute
+    model: 698c3cfd-55d5-40f7-a084-9f76d1b1fa5c
+    service: s-698c3cfd-55d5-40f7-a084-9f76d1b1fa5c
+    namespace: adeo
+    transport: direct-service
+    guides: []
+    surfaces:
+      - kind: compute
+        health_path: /health-check
+        simulate_path: /compute/simulate
+        fixture: flood_context
+        hyetograph: [10, 10]
+        poll_timeout_s: 120
+        expect: compute_run
+
+  - id: audio-transcribe-pool
+    model: 9c57bce9-0583-4bf7-9443-08825220a231
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/HAMSA_STT_GUIDE.md
+    surfaces:
+      - kind: transcription
+        path: /v1/audio/transcriptions
+        form:
+          model: "{model}"
+          response_format: json
+          language: en
+        files:
+          file: audio_wav
+        expect: transcription_text
+
+  - id: omnivoice
+    model: omnivoice
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/OMNIVOICE_TTS_GUIDE.md
+    surfaces:
+      - kind: speech
+        path: /v1/audio/speech
+        request:
+          input: "Hello from the gateway smoke matrix."
+        expect: audio_bytes
+
+  - id: vibevoice-asr
+    model: microsoft/VibeVoice-ASR
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/VIBEVOICE_ASR_GUIDE.md
+    surfaces:
+      - kind: chat_audio
+        path: /v1/chat/completions
+        request:
+          messages:
+            - role: system
+              content: "You are a helpful assistant that transcribes audio input into text output in JSON format."
+            - role: user
+              content:
+                - type: text
+                  text: "Transcribe this audio with keys: Start time, End time, Speaker ID, Content"
+                - type: input_audio
+                  input_audio:
+                    data: "{audio_wav_b64}"
+                    format: wav
+          max_tokens: 300
+        expect: chat_text
+
+  - id: cohere-transcribe-arabic
+    model: CohereLabs/cohere-transcribe-arabic-07-2026
+    guides: []
+    surfaces:
+      - kind: transcription
+        path: /v1/audio/transcriptions
+        form:
+          model: "{model}"
+          response_format: json
+          language: en
+        files:
+          file: audio_wav
+        expect: transcription_text
+
+  - id: pp-doclayout
+    model: PP-DocLayoutV3
+    guides: []
+    surfaces:
+      - kind: ocr
+        path: /v1/ocr
+        form:
+          model: "{model}"
+        files:
+          file: image_png
+        expect: ocr_result
+
+  - id: inception-stt
+    model: inception-stt
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/INCEPTION_TTS_STT_GUIDE.md
+    surfaces:
+      - kind: transcription
+        path: /v1/audio/transcriptions
+        form:
+          model: "{model}"
+          response_format: json
+          language: en
+        files:
+          file: audio_wav
+        expect: transcription_text

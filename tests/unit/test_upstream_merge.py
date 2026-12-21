@@ -92,7 +92,19 @@ def _branches(repo: Path) -> tuple[str, str, str]:
 
 
 def _invoke(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
-    monkeypatch.setattr(sys, "argv", ["upstream_merge.py", *args])
+    # Unit tests use a synthetic git repo with no OICM manifests or cluster.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "upstream_merge.py",
+            "--skip-static-gate",
+            "--skip-dev-gate",
+            "--skip-dev-gate-reason",
+            "unit-test",
+            *args,
+        ],
+    )
     return upstream_merge.main()
 
 
@@ -213,3 +225,76 @@ def test_conflicted_merge_can_be_completed_with_record(
     assert parents[1:] == [custom, upstream]
     message: Final = _git(repo, "log", "-1", "--format=%B")
     assert "upstream change accepted for this merge" in message
+
+
+def test_require_dev_gate_requires_passing_report_for_head(tmp_path: Path) -> None:
+    repo: Final = _repo(tmp_path)
+    head: Final = _git(repo, "rev-parse", "HEAD").strip()
+    report_path: Final = repo / ".git" / "upstream-merge-verification.json"
+    report_path.write_text(
+        json.dumps({"version": 1, "head": head, "status": "passed"}),
+        encoding="utf-8",
+    )
+
+    upstream_merge.require_dev_gate(repo, skip=False, reason=None)
+
+    with pytest.raises(upstream_merge.VerificationError, match="expected"):
+        report_path.write_text(
+            json.dumps({"version": 1, "head": "deadbeef", "status": "passed"}),
+            encoding="utf-8",
+        )
+        upstream_merge.require_dev_gate(repo, skip=False, reason=None)
+
+
+def test_require_dev_gate_rejects_missing_or_failed_report(tmp_path: Path) -> None:
+    repo: Final = _repo(tmp_path)
+    with pytest.raises(upstream_merge.VerificationError, match="no dev verification report"):
+        upstream_merge.require_dev_gate(repo, skip=False, reason=None)
+
+    report_path: Final = repo / ".git" / "upstream-merge-verification.json"
+    report_path.write_text(
+        json.dumps({"version": 1, "head": _git(repo, "rev-parse", "HEAD").strip(), "status": "failed"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(upstream_merge.VerificationError, match="did not pass"):
+        upstream_merge.require_dev_gate(repo, skip=False, reason=None)
+
+
+def test_require_dev_gate_records_explicit_bypass_reason(tmp_path: Path) -> None:
+    repo: Final = _repo(tmp_path)
+    with pytest.raises(upstream_merge.VerificationError, match="non-empty"):
+        upstream_merge.require_dev_gate(repo, skip=True, reason=" ")
+
+    upstream_merge.require_dev_gate(repo, skip=True, reason="cluster maintenance window")
+    bypass: Final = repo / ".git" / "upstream-merge-dev-gate-bypass.json"
+    assert bypass.exists()
+    text: Final = bypass.read_text(encoding="utf-8")
+    assert "reason=cluster maintenance window" in text
+    assert f"head={_git(repo, 'rev-parse', 'HEAD').strip()}" in text
+
+
+def test_ensure_dev_gate_runs_verifier_then_accepts_passing_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo: Final = _repo(tmp_path)
+    head: Final = _git(repo, "rev-parse", "HEAD").strip()
+    calls: Final[list[list[str]]] = []
+    real_run: Final = subprocess.run
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if not any("merge_dev_verify.py" in item for item in argv):
+            return real_run(argv, **kwargs)
+        calls.append(argv)
+        report_path: Final = repo / ".git" / "upstream-merge-verification.json"
+        report_path.write_text(
+            json.dumps({"version": 1, "head": head, "status": "passed"}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(upstream_merge.subprocess, "run", fake_run)
+
+    upstream_merge._ensure_dev_gate(repo, skip=False, reason=None)
+
+    assert len(calls) == 1
+    assert "scripts/merge_dev_verify.py" in calls[0]

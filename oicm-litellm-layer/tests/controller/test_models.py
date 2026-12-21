@@ -339,6 +339,37 @@ class TestToLitellmMode:
     def test_other_modes_passthrough(self):
         assert to_litellm_mode("chat") == "chat"
         assert to_litellm_mode("embedding") == "embedding"
+        assert to_litellm_mode("compute") == "compute"
+
+
+class TestComputeMode:
+    def test_detect_mode_from_compute_surface(self):
+        paths = frozenset({"/compute/simulate", "/health-check"})
+        assert detect_mode_from_paths(paths, "698c3cfd-55d5-40f7-a084-9f76d1b1fa5c", "") == "compute"
+
+    def test_compute_surface_does_not_override_chat(self):
+        paths = frozenset({"/compute/simulate", "/v1/chat/completions"})
+        assert detect_mode_from_paths(paths, "chat-plus-compute", "") == "chat"
+
+    def test_compute_row_disables_background_health_probe(self):
+        model = build_model(
+            uuid="698c3cfd-55d5-40f7-a084-9f76d1b1fa5c",
+            model_id="698c3cfd-55d5-40f7-a084-9f76d1b1fa5c",
+            ready_replicas=1,
+            total_replicas=1,
+            mode="compute",
+        )
+        assert model.health_check_stamp == {"disable_background_health_check": True}
+
+    def test_chat_row_keeps_background_health_probe(self):
+        model = build_model(
+            uuid="abc123",
+            model_id="Qwen/Qwen4-35B-A3B",
+            ready_replicas=1,
+            total_replicas=1,
+            mode="chat",
+        )
+        assert model.health_check_stamp == {}
 
 
 class TestDetectModeFromTask:

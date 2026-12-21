@@ -26,23 +26,38 @@
 > resolution silently drops a custom feature (a dropped argument, a deleted
 > slice, a lost re-export) that only surfaces later in tests or at runtime.
 
-> **Solution (current pipeline):** A deterministic two-layer workflow. The merge
-> gate is `scripts/merge_content_audit.py`, which compares the custom branch and
-> the merge result beyond same-path blobs, follows renames, compares patch IDs,
-> checks custom lines, added symbols, deletions, and dependency lockfiles, and
-> emits JSON for CI. The single orchestrator is `scripts/upstream_merge.py`,
-> which preflights the branch, weave driver, rerere, and zdiff3, invokes
-> `git merge` without a pipe, leaves conflicts in progress, runs `weave check`,
-> the audit, and `--verify-cmd`, applies a reviewed resolution record, and only
-> then creates and verifies the two-parent merge commit with the custom tip first.
-> `scripts/install_weave.sh` installs weave v0.7.1 with checksum verification,
-> and `weave setup` writes the merge attributes. The manual sequence below stays
-> as the detailed conflict-resolution and deployment reference; Steps 7 and 8 still
-> apply after the merge commit.
+> **Solution (current pipeline):** A deterministic three-layer workflow. The
+> merge-content gate is `scripts/merge_content_audit.py`, which compares the
+> custom branch and the merge result beyond same-path blobs, follows renames,
+> compares patch IDs, checks custom lines, added symbols, deletions, and
+> dependency lockfiles, and emits JSON for CI. The static gate is
+> `scripts/merge_dependency_audit.py` plus the declarative registry in
+> `oicm-litellm-layer/contracts/`: it checks the runtime dependency closure,
+> unguarded imports, a scoped deptry pass, built-image frozen-environment
+> imports, drop-detection tests, controller classification, and every model and
+> feature contract. The live gate is `scripts/merge_dev_verify.py` (also
+> `make -C oicm-litellm-layer merge-verify-dev`): it builds/rolls the dev
+> gateway, rebuilds the MCP broker when its gateway base image changes, runs the
+> complete matrix and feature/compute contracts through port-forwards with a
+> temporary scoped key, checks the broker and controller, verifies prod images
+> stayed unchanged, and writes `.git/upstream-merge-verification.json`.
 >
-> **Steps 7 and 8 are the only ones that test the deployed artifact.** Steps 0-6
-> prove the tree; only the container proves the gateway. A merge is not done
-> until `make smoke` passes against the dev deployment of the merged image.
+> The single orchestrator, `scripts/upstream_merge.py`, preflights the branch,
+> weave driver, rerere, and zdiff3, invokes `git merge` without a pipe, leaves
+> conflicts in progress, runs `weave check`, the static gate, and `--verify-cmd`,
+> applies a reviewed resolution record, creates and verifies the two-parent merge
+> commit with the custom tip first, then runs or reads the dev verification report
+> and refuses to complete without a matching `passed` report. Emergency bypass
+> requires a non-empty reason and is recorded in
+> `.git/upstream-merge-dev-gate-bypass.json`. `scripts/install_weave.sh` installs
+> weave v0.7.1 with checksum verification; `scripts/install_merge_tools.sh`
+> installs the pinned complements.
+>
+> **Static gates prove the tree; the live dev gate proves the deployed artifact.**
+> Steps 0-6 and the static gate prove the tree; only the built image and dev
+> deployment prove the gateway. A merge is not done until every model/API
+> contract and custom feature contract passes against dev and the report for the
+> merge commit says `passed`.
 
 ---
 
@@ -121,8 +136,12 @@ from the custom branch before resolving anything.
 | Merge attributes | `.gitattributes` plus local git config | `weave setup` writes `merge=weave` for supported source and config types. `merge.weave.driver` invokes `weave-driver %O %A %B %L %P`. Missing or stale drivers are refused in preflight because Git falls back to line merge without warning. |
 | Conflict helper config | `git config rerere.enabled true`, `merge.conflictstyle zdiff3` | `rerere` replays a reviewed conflict resolution on the next identical conflict; `zdiff3` shows the base revision inside the hunk so the resolution is reviewable. Both are required by preflight. |
 | Merge gate | `scripts/merge_content_audit.py` | Rename-aware and symbol-aware audit with Class A hard failure, Class B review list, partial loss, deletions, dependency lockfile loss, patch ID comparison, JSON output (`--json`), strict mode (`--strict`), and merge-commit mode (`--commit`). |
-| Merge orchestrator | `scripts/upstream_merge.py` | Preflight, unpiped `git merge`, direction check, `weave check`, audit, resolution record, commit message, and parent verification. |
-| CI gate | `.github/workflows/upstream-merge-audit.yml` | On pushes to `jya0-v**`, finds any new two-parent merge commit and runs `merge_content_audit.py --commit` over it. Class A findings fail the job. |
+| Contract registry | `oicm-litellm-layer/contracts/features.yaml`, `models.yaml`, `catalog_exceptions.yaml` | Source of truth for every custom feature, every gateway model/API surface and direct-service compute contract, and reviewed temporary catalog exceptions. Static validation fails if a feature, guide, model, or exception is missing or malformed. |
+| Dependency/import audit | `scripts/merge_dependency_audit.py` | Exports the gateway runtime dependency closure with `uv export --frozen`, AST-checks unguarded feature imports, runs a scoped deptry 0.25.1 pass, and checks every feature `image_imports` entry inside the built gateway image with its frozen interpreter. |
+| Merge orchestrator | `scripts/upstream_merge.py` | Preflight, unpiped `git merge`, direction check, `weave check`, content audit, static gate, resolution record, commit message, parent verification, and mandatory dev gate. |
+| Dev verifier | `scripts/merge_dev_verify.py` | Post-commit dev build/roll, built-image import check, conditional broker/sidecar/controller rebuild, gateway/compute/broker port-forwards, temporary scoped key lifecycle, full model/feature/compute smoke matrix, prod-image immutability check, and `.git/upstream-merge-verification.json` report. |
+| Merge tools | `scripts/install_merge_tools.sh` | Pinned weave complements: oasdiff 1.46.0 and Mergiraf 0.20.0 binaries with pinned SHA-256 checksums, plus exact-version deptry 0.25.1 and Schemathesis 4.36.4 through uv. |
+| CI gate | `.github/workflows/upstream-merge-audit.yml` | On pushes to `jya0-v**`, finds every new two-parent merge commit and runs content audit, dependency audit, Python/UI drop detection, contract registry validation, and controller model tests. Class A findings fail the job. |
 
 ### Quick start
 
@@ -131,13 +150,13 @@ scripts/install_weave.sh
 export PATH="$HOME/.local/bin:$PATH"
 weave setup
 
-python3 scripts/upstream_merge.py \
+.venv/bin/python scripts/upstream_merge.py \
   --custom-branch jya0-v1.108.21 \
   --upstream-tag v1.108.28
 
 # resolve the conflicts it leaves, using weave explain and weave check,
 # then stage the resolved files and finish:
-python3 scripts/upstream_merge.py \
+.venv/bin/python scripts/upstream_merge.py \
   --custom-branch jya0-v1.108.21 \
   --upstream-tag v1.108.28 \
   --continue \
@@ -174,13 +193,20 @@ accepted findings into the merge commit body before it commits.
   `MERGE_HEAD` is the recorded upstream tag. Unresolved paths leave the merge in
   progress and return exit code 2.
 - `--continue` refuses while unmerged paths remain, then runs `weave check`,
-  stages the tree, runs `--verify-cmd` when given, and audits the staged tree as a
-  tree object with `merge_content_audit.py`.
+  stages the tree, runs the static gate (dependency/import audit, Python/UI drop
+  detection, contract registry validation, controller model classification),
+  runs `--verify-cmd` when given, and audits the staged tree as a tree object
+  with `merge_content_audit.py`.
 - The audit must leave no finding outside the resolution record, or the merge is
   refused before commit.
 - The merge commit gets the custom tip as first parent and upstream as second
-  parent; the orchestrator verifies both parents after committing and removes the
-  state file.
+  parent; the orchestrator verifies both parents after committing. It then
+  requires a `passed` dev verification report for that commit; when the report is
+  missing or stale it runs `scripts/merge_dev_verify.py` itself. A failed or
+  missing report blocks completion and leaves the state file in place so the run
+  can be retried with `--continue` after the fix. Only a matching passing report
+  (or explicit reason-bearing `--skip-dev-gate --skip-dev-gate-reason`) clears the
+  state file and returns success.
 
 ### Audit report classes
 
@@ -683,85 +709,103 @@ human accepts the red.
 > removes violations, and here it would push several limits further below head.
 > Clear the violations or accept the red explicitly.
 
-### Step 7 — Update the smoke suite, deploy to dev, run it (mandatory)
+### Step 7 — Update the registry and contracts, then run the live dev gate (mandatory)
 
 The smoke suite is the only check that exercises the **deployed** gateway
 instead of the source tree. It lives in `tests/smoke/` and runs via the
-`smoke-*` make targets. See `tests/smoke/AGENTS.md` for its conventions.
+`smoke-*` make targets. The declarative registry in
+`oicm-litellm-layer/contracts/` is the source of truth it reads:
 
-**7a — Update the suite for anything the merge changed.** Do this *before*
-deploying, while the diff is in front of you. For each conflict you resolved or
-file the merge rewrote, ask whether a documented behavior changed:
+- `models.yaml` lists every gateway model group and API surface (chat, vision,
+  audio-in-chat, systemone, embeddings, transcription, speech, image generation,
+  OCR, diarization) plus direct-service compute contracts such as presight.
+- `features.yaml` lists every OICM custom feature, its code paths, image import
+  list, owner doc, guides, drop tests, smoke contracts, and origin headings.
+- `catalog_exceptions.yaml` lists reviewed temporary exceptions (owner, reason,
+  review date, issue) for model groups that are expected unavailable. Any live
+  `/model/info` group that matches neither a model contract nor an exception
+  fails coverage.
 
-- A route moved, was renamed, or disappeared → update the path in
-  `test_contract.py`.
-- A response field was renamed or an error status changed → update the
-  assertion.
-- A new OICM feature landed → add its contract to the matching feature class.
-- A feature was retired → delete its test and its doc, in the same commit.
+**7a — Update the registry and suite for anything the merge changed.** Do this
+before deploying, while the diff is in front of you. For each conflict you
+resolved or file the merge rewrote, ask whether a documented behavior changed:
 
-The suite must describe the gateway as it **is after the merge**, never as it
-was before. A suite left asserting the old contract is worse than no suite: it
-fails for the wrong reason and trains the reader to ignore it.
+- A model was added, removed, or changed its surface or payload -> update
+  `contracts/models.yaml` (or add a reviewed exception with an owner and review
+  date in `contracts/catalog_exceptions.yaml`).
+- A new OICM feature landed or a path moved -> update
+  `contracts/features.yaml` and its drop-detection/smoke contract.
+- A route was renamed or disappeared, or a response field/status changed ->
+  update the matching contract in `docs/guides/models-and-voice/` and the test.
+- A feature was retired -> delete its contract, test, and doc together.
 
-```bash
-cd oicm-litellm-layer
-.venv/bin/python -m pytest tests/smoke --collect-only -q   # must collect cleanly
-```
-
-**7b — Build and deploy the merged image to dev only.** Before this step, require every target-release path to exist in the merge commit and every intended source edit to be tracked:
-
-```bash
-git ls-tree -r --name-only "$UPSTREAM_TAG" | sort > /tmp/upstream-files.txt
-git ls-tree -r --name-only HEAD | sort > /tmp/merged-files.txt
-comm -23 /tmp/upstream-files.txt /tmp/merged-files.txt
-git status --short --untracked-files=all
-```
-
-Review every path reported by `comm`. A blank result means all target-release paths are present. Deliberately removed paths need an explicit reason. `git add -u` excludes new upstream files left untracked by `git restore`. A successful build from a populated working directory is not evidence that those files are in the commit
-
-Never prod (see the
-lessons at the bottom).
+The registry test enforces that every model guide under
+`docs/guides/models-and-voice/`, every origin heading in
+`additional-features-origin.md`, every declared code path, and every declared
+image import is present and well-formed:
 
 ```bash
-cd oicm-litellm-layer
-make litellm-src-release-dev     # build + push + pin the dev overlay + roll dev
-KUBECONFIG=~/.kube/alain-oicm.conf kubectl -n adeo-litellm rollout status deployment/litellm-proxy-dev
+.venv/bin/python -m pytest oicm-litellm-layer/tests/contracts/test_contract_registry.py -q
+.venv/bin/python scripts/merge_dependency_audit.py --repo .
+.venv/bin/python -m pytest oicm-litellm-layer/tests/controller/test_models.py -q
 ```
 
-**7c — Point the suite at dev and run every tier.**
+**7b — Run the automated dev verifier.** This is the executable gate. It builds
+and rolls the merged image to **dev only**, runs the built-image frozen import
+check, rebuilds the MCP broker when its gateway base image changed, rolls the
+controller when controller inputs changed, opens temporary port-forwards to the
+gateway, presight compute service, and MCP broker, mints and deletes a temporary
+scoped `llm_api` key, runs the complete model matrix + feature/compute contracts,
+checks broker health/peers and controller readiness, compares all prod images to
+the pre-run baseline, and writes `.git/upstream-merge-verification.json`:
 
 ```bash
-KUBECONFIG=~/.kube/alain-oicm.conf \
-  kubectl -n adeo-litellm port-forward deploy/litellm-proxy-dev 14001:4000 &
-
-cd oicm-litellm-layer
-export KEY=sk-...                # a scoped llm_api key; master alone cannot
-                                # prove a customer key works
-make smoke                      # Tier A + B + C, read-only
+make -C oicm-litellm-layer merge-verify-dev
 ```
 
-`make smoke` covers contract, model-contract, and the read-only leak census. If
-the merge touched router settings, routing-strategy rebuilds, or anything that
-spawns periodic tasks, also run the mutating leak probe **on dev only**:
+`scripts/upstream_merge.py --continue` runs this automatically after creating
+the merge commit when no matching report exists. The standalone target is for
+rerunning after a fix; rerun `--continue` to consume the new report and clear
+the merge state.
+
+For a quick manual read-only probe against an existing dev port-forward (use
+`kubectl port-forward`, never the public dev host, because the dev gateway has
+no ingress):
 
 ```bash
-make smoke-leaks-mutate          # writes routing_strategy_args, restores it
+kubectl -n adeo-litellm port-forward svc/litellm-proxy-dev 14001:4000 &
+make -C oicm-litellm-layer smoke-matrix      # all gateway models + compute + feature contracts
+make -C oicm-litellm-layer smoke-compute      # presight direct-service compute contract
+make -C oicm-litellm-layer smoke-fast         # Tier A contract only
 ```
 
-**7d — A failure here is a merge blocker.** Distinguish a real regression from a
+`smoke-matrix` and `smoke-models` require a scoped `KEY`; the verifier mints and
+deletes one automatically. `make smoke` remains the full read-only suite;
+`smoke-leaks-mutate` is dev-only and remains opt-in.
+
+The tooling complements are opt-in and pinned:
+
+```bash
+scripts/install_merge_tools.sh                      # oasdiff, Mergiraf, deptry, Schemathesis
+make -C oicm-litellm-layer merge-openapi-snapshot   # capture dev /openapi.json
+make -C oicm-litellm-layer merge-openapi-diff BASE_SPEC=/tmp/before.json HEAD_SPEC=/tmp/after.json
+make -C oicm-litellm-layer smoke-openapi            # deterministic GET-only Schemathesis pass
+```
+
+**7c — A failure here is a merge blocker.** Distinguish a real regression from a
 pre-existing failure with the two worktree baselines in the next section. If the
-behavior changed on purpose, the fix is to update the test and the doc that
-documents it, not to loosen the assertion.
+behavior changed on purpose, the fix is to update the test, contract, and doc
+that documents it, not to loosen the assertion.
 
 > **`smoke-leaks-mutate` never runs against prod.** It writes a live router
 > setting, and `POST /config/update` persists to the DB. The read-only targets
 > are safe on prod; this one is not, and the Makefile excludes it from every
 > target except its own for that reason.
 
-> **The suite must not rot.** Adding a documented gateway behavior without
-> adding its contract here means the next merge can drop it silently. When you
-> add a feature, add the test in the same PR; when you retire one, delete both.
+> **The registry and suite must not rot.** Adding a documented gateway behavior
+> without adding its contract here means the next merge can drop it silently.
+> When you add a feature, add the contract and test in the same PR; when you
+> retire one, delete both.
 
 ### Step 8 — Commit the merge & push
 
@@ -799,6 +843,12 @@ Merge direction section above and redo before pushing.
 If Step 7 changed anything, include those changes in the merge commit (or a
 follow-up commit on the same push) and make sure `git status --short` is empty
 before you call the merge done.
+
+If this merge was created manually instead of through `upstream_merge.py`, run
+`make -C oicm-litellm-layer merge-verify-dev` and confirm
+`.git/upstream-merge-verification.json` has `head` equal to the merge commit and
+`status: passed` before pushing. A failure or missing report is a merge blocker;
+an emergency bypass must be recorded with a reason.
 
 ---
 
@@ -1228,3 +1278,30 @@ signals when one is silently reverted.
    GPLv3 question should be settled first.
 
 Items 2-5 need no new dependencies and no licensing decision beyond Mergiraf.
+
+## Overhaul status (2026-12-21)
+
+The 2026-12-21 overhaul wired deterministic verification around the existing
+content audit:
+
+- **weave 0.7.1 stays the primary merge driver.** `merge_content_audit.py`
+  remains the only gate that catches dropped custom work; no third-party merge
+  tool was found that understands custom intent.
+- **Mergiraf 0.20.0 is installed for a trial, not enabled.** Trial it with
+  `mergiraf solve <file>` in a disposable worktree on the next real upstream
+  merge and compare conflict counts and lost lines against weave before
+  considering `.gitattributes` changes. GPL-3.0 acceptance is still required.
+- **oasdiff 1.46.0** compares pre/post OpenAPI snapshots through
+  `make merge-openapi-diff`.
+- **Schemathesis 4.36.4** runs in deterministic mode
+  (`--generation-deterministic`, fixed seed, safe metadata GET routes only) via
+  `make smoke-openapi`; it complements, never replaces, the explicit per-model
+  pytest matrix.
+- **deptry 0.25.1** runs inside `scripts/merge_dependency_audit.py` against a
+  staging tree of feature sources with the exported runtime closure.
+- **uv** remains the lockfile/runtime closure authority (`uv export --frozen`);
+  the built-image frozen-environment import check catches host-venv drift such
+  as a dependency removed upstream but still present in `.venv`.
+- **Not adopted:** fork-sync tools that hard-reset or only target default
+  branches (`wei/pull`, `gh repo sync --force`), archival/dormant merge tools,
+  and LLM-based merge tools as gates.

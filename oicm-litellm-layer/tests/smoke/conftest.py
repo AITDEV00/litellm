@@ -18,6 +18,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "contract: Tier A, no inference")
     config.addinivalue_line("markers", "model_contract: Tier B, costs tokens")
     config.addinivalue_line("markers", "soak: Tier C, slow leak census")
+    config.addinivalue_line("markers", "compute_contract: direct-service compute surfaces")
     config.addinivalue_line("markers", "mutating: changes live gateway state; never in a routine run")
 
 

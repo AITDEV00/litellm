@@ -1,0 +1,441 @@
+version: 1
+# Declarative OICM custom-feature contract registry.
+# Each entry names the code that must survive an upstream merge, the tests that
+# pin it, the built-image imports to verify in the deployed Python environment,
+# and the live smoke contracts that exercise it through a deployed gateway.
+
+features:
+  - id: voice-routes
+    title: OICM voice routes
+    code_paths:
+      - litellm/proxy/voice_routes.py
+      - litellm/proxy/proxy_server.py
+      - litellm/proxy/audio_response_helpers.py
+    image_imports:
+      - litellm.proxy.voice_routes
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/OMNIVOICE_TTS_GUIDE.md
+      - oicm-litellm-layer/docs/guides/models-and-voice/FISHAUDIO_DRAMA3_TTS_GUIDE.md
+      - oicm-litellm-layer/docs/guides/models-and-voice/HAMSA-TTS-NEW-V1-GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestVoiceReadEndpoints
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestVoiceProfileCrud
+      - oicm-litellm-layer/tests/smoke/test_model_contract.py::TestTextToSpeech
+    origin_headings:
+      - "### Voice routes — `litellm/proxy/voice_routes.py`"
+
+  - id: voice-script-sdk
+    title: Voice and script SDK slice
+    code_paths:
+      - litellm/endpoints/voice/
+      - litellm/__init__.py
+    image_imports:
+      - litellm.endpoints.voice
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/OMNIVOICE_TTS_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/test_litellm/endpoints/voice/test_voice_sdk_slice.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_contract.py::TestTextToSpeech
+    origin_headings:
+      - "### Voice / script SDK — `litellm/endpoints/voice/`"
+
+  - id: oicm-provider-config
+    title: OICM provider configuration dispatch
+    code_paths:
+      - litellm/llms/oicm_providers/
+      - litellm/llms/hamsa/
+      - litellm/llms/drama3/
+      - litellm/llms/inception/
+      - litellm/llms/omnivoice/
+      - litellm/llms/pyannote/
+      - litellm/utils.py
+    image_imports:
+      - litellm.llms.oicm_providers.registry
+      - litellm.llms.hamsa
+      - litellm.llms.drama3
+      - litellm.llms.inception
+      - litellm.llms.omnivoice
+      - litellm.llms.pyannote
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/HAMSA_STT_GUIDE.md
+      - oicm-litellm-layer/docs/guides/models-and-voice/INCEPTION_TTS_STT_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/test_litellm/llms/oicm_providers/test_oicm_provider_registry.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_matrix.py
+    origin_headings:
+      - "### OICM provider config dispatch — `litellm/llms/oicm_providers/`"
+
+  - id: prometheus-inflight-gauge
+    title: Prometheus in-flight deployment gauge
+    code_paths:
+      - litellm/integrations/prometheus_helpers/
+      - litellm/integrations/prometheus.py
+    image_imports:
+      - litellm.integrations.prometheus_helpers.deployment_in_flight
+      - litellm.integrations.prometheus
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/unit/integrations/test_prometheus_deployment_in_progress_requests.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestModelPerformance
+    origin_headings:
+      - "### Prometheus in-flight deployment gauge — `litellm/integrations/prometheus_helpers/`"
+
+  - id: htb-rate-limiter
+    title: HTB rate limiter
+    code_paths:
+      - litellm/proxy/hooks/dynamic_rate_limiter_v3_htb.py
+      - litellm/proxy/hooks/__init__.py
+    image_imports:
+      - litellm.proxy.hooks.dynamic_rate_limiter_v3_htb
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides: []
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestRouterSettings
+    origin_headings:
+      - "### HTB rate limiter — `litellm/proxy/hooks/dynamic_rate_limiter_v3_htb.py`"
+
+  - id: team-cache-invalidation
+    title: Team key-cache invalidation slice
+    code_paths:
+      - litellm/proxy/management_helpers/team_cache_invalidation.py
+      - litellm/proxy/management_endpoints/team_endpoints.py
+      - litellm/proxy/management_endpoints/model_management_endpoints.py
+    image_imports:
+      - litellm.proxy.management_helpers.team_cache_invalidation
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides: []
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/unit/proxy/management_helpers/test_team_cache_invalidation.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestKeyCrud
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestTeamCrud
+    origin_headings:
+      - "### Team key-cache invalidation — `litellm/proxy/management_helpers/`"
+
+  - id: model-performance-rollup
+    title: Model Performance rollup and API
+    code_paths:
+      - litellm/proxy/proxy_server.py
+      - litellm/proxy/model_metrics_endpoints/model_performance_endpoints.py
+      - litellm/proxy/model_metrics_endpoints/per_model_endpoints.py
+    image_imports:
+      - litellm.proxy.model_metrics_endpoints.model_performance_endpoints
+      - litellm.proxy.model_metrics_endpoints.per_model_endpoints
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestModelPerformance
+    origin_headings:
+      - "### Model Performance rollup (proxy scheduler) — `litellm/proxy/proxy_server.py`"
+
+  - id: hamsa-api-surface
+    title: Hamsa api_surface passthrough
+    code_paths:
+      - litellm/litellm_core_utils/get_litellm_params.py
+    image_imports:
+      - litellm.litellm_core_utils.get_litellm_params
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/HAMSA_STT_GUIDE.md
+      - oicm-litellm-layer/docs/guides/models-and-voice/HAMSA-TTS-NEW-V1-GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_matrix.py
+    origin_headings:
+      - "### Hamsa `api_surface` passthrough — `litellm/litellm_core_utils/get_litellm_params.py`"
+
+  - id: rust-ocr-paddlex
+    title: Rust OCR PaddleX provider gate
+    code_paths:
+      - litellm/ocr/dispatch.py
+      - litellm/rust_bridge/catalog.py
+      - litellm-rust/crates/llms/src/paddlex/ocr/transformation.rs
+      - litellm-rust/crates/inference-ocr/src/provider_config.rs
+      - litellm-rust/crates/core-utils/src/get_llm_provider_logic.rs
+      - litellm-rust/crates/inference-ocr/tests/ocr/mistral.rs
+    image_imports:
+      - litellm.ocr.dispatch
+      - litellm.rust_bridge.catalog
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/unit/rust_bridge/test_catalog.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_matrix.py
+    origin_headings:
+      - "### Rust OCR provider gate — `litellm/ocr/dispatch.py`"
+
+  - id: stream-tracing
+    title: Per-request stream tracing
+    code_paths:
+      - litellm/litellm_core_utils/stream_tracer.py
+      - litellm/litellm_core_utils/streaming_handler.py
+    image_imports:
+      - litellm.litellm_core_utils.stream_tracer
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_contract.py::TestTextToSpeech
+    origin_headings:
+      - "### Per-request stream tracing — `litellm/litellm_core_utils/stream_tracer.py`"
+
+  - id: ui-model-performance
+    title: Frontend Model Performance slice
+    code_paths:
+      - ui/litellm-dashboard/src/components/UsagePage/components/ModelPerformance/
+      - ui/litellm-dashboard/src/components/networking.tsx
+      - ui/litellm-dashboard/src/app/(dashboard)/usage/_components/components/UsagePageView.tsx
+      - ui/litellm-dashboard/src/app/(dashboard)/usage/_components/components/EntityUsage/EntityUsage.tsx
+      - ui/litellm-dashboard/src/app/(dashboard)/hooks/models/useModelPerformance.ts
+    image_imports: []
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides: []
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - ui/litellm-dashboard/src/components/UsagePage/components/ModelPerformance/slice_wiring.test.ts
+      - ui/litellm-dashboard/src/components/UsagePage/components/ModelPerformance/drop_detection.test.ts
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestModelPerformance
+    origin_headings:
+      - "## Frontend slice — Model Performance (UI)"
+
+  - id: session-identity
+    title: Session identity resolution and lineage
+    code_paths:
+      - litellm/router_utils/session_identity/
+    image_imports:
+      - litellm.router_utils.session_identity.resolver
+      - litellm.router_utils.session_identity.store
+      - litellm.router_utils.session_identity.lineage
+    owner_doc: oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - tests/unit/router_utils/test_session_identity_resolver.py
+      - tests/unit/router_utils/test_session_identity_lineage.py
+      - tests/unit/router_utils/test_session_identity_cross_pod.py
+      - tests/unit/router_utils/test_session_identity_fuzz.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_feature_contract.py::TestSessionIdentity
+
+  - id: deployment-affinity
+    title: Sticky deployment affinity routing
+    code_paths:
+      - litellm/router_utils/pre_call_checks/deployment_affinity_check.py
+      - litellm/caching/affinity_cache.py
+    image_imports:
+      - litellm.router_utils.pre_call_checks.deployment_affinity_check
+      - litellm.caching.affinity_cache
+    owner_doc: oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - tests/unit/router_utils/pre_call_checks/test_deployment_affinity_check.py
+      - tests/unit/router_utils/test_session_identity_resolver.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_feature_contract.py::TestSessionIdentity
+
+  - id: diarization
+    title: Diarization routes and SDK
+    code_paths:
+      - litellm/proxy/diarization_routes.py
+      - litellm/endpoints/diarization/
+      - litellm/llms/pyannote/
+    image_imports:
+      - litellm.proxy.diarization_routes
+      - litellm.endpoints.diarization
+      - litellm.llms.pyannote.diarization.transformation
+    owner_doc: oicm-litellm-layer/docs/guides/models-and-voice/PYANNOTE_DIARIZATION_GUIDE.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/PYANNOTE_DIARIZATION_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/test_litellm/llms/pyannote/test_pyannote_diarization_transformation.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_matrix.py
+
+  - id: audio-translation
+    title: Audio translation routes and SDK
+    code_paths:
+      - litellm/proxy/audio_translation_routes.py
+      - litellm/endpoints/audio_translation/
+      - litellm/llms/nvidia_nim/audio_translation/
+      - litellm/llms/nvidia_nim/audio_transcription/
+    image_imports:
+      - litellm.proxy.audio_translation_routes
+      - litellm.endpoints.audio_translation
+    owner_doc: oicm-litellm-layer/docs/guides/models-and-voice/NEMOTRON_TRANSCRIBE_GUIDE.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/NEMOTRON_TRANSCRIBE_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/unit/endpoints/audio_translation/test_audio_translation_sdk.py
+      - tests/unit/llms/nvidia_nim/audio_translation/test_nvidia_nim_audio_translation_transformation.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_contract.py::TestNemotronNativeAudio
+
+  - id: client-distribution
+    title: Client distribution and source-agent routes
+    code_paths:
+      - litellm/proxy/client_distribution/
+    image_imports:
+      - litellm.proxy.client_distribution.routes
+      - litellm.proxy.client_distribution.source_agent_distribution
+    owner_doc: oicm-litellm-layer/docs/platform/additional-features-origin.md
+    guides: []
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/unit/proxy/client_distribution/test_routes.py
+      - tests/unit/proxy/client_distribution/test_generator.py
+      - tests/unit/proxy/client_distribution/test_source_agent_distribution.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestClientDistribution
+
+  - id: openrouter-catalog
+    title: OpenRouter-compatible model catalog
+    code_paths:
+      - litellm/proxy/openrouter_compat/
+    image_imports:
+      - litellm.proxy.openrouter_compat.routes
+      - litellm.proxy.openrouter_compat.service
+      - litellm.proxy.openrouter_compat.models_service
+    owner_doc: oicm-litellm-layer/docs/platform/openrouter/litellm_openrouter_models_design.md
+    guides: []
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+      - tests/unit/proxy/openrouter_compat/test_endpoints_route.py
+      - tests/unit/proxy/openrouter_compat/test_integration.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestModelListing
+
+  - id: oicm-status
+    title: OICM status and admin routes
+    code_paths:
+      - litellm/proxy/oicm_routes.py
+      - oicm-litellm-layer/controller/status/
+      - oicm-litellm-layer/controller/status_sources.py
+    image_imports:
+      - litellm.proxy.oicm_routes
+    owner_doc: oicm-litellm-layer/docs/platform/oicm-status/oicm-write-access-blocked.md
+    guides: []
+    drop_tests:
+      - tests/unit/proxy/test_oicm_drop_detection.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestOicmStatus
+
+  - id: lens-billing
+    title: Lens API and billing
+    code_paths:
+      - litellm/proxy/lens/
+    image_imports:
+      - litellm.proxy.lens.endpoints
+      - litellm.proxy.lens.billing
+    owner_doc: oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - tests/unit/proxy/lens/test_endpoints.py
+      - tests/unit/proxy/lens/test_buffering.py
+      - tests/unit/proxy/lens/test_inference.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_contract.py::TestRouterSettings
+
+  - id: controller-discovery
+    title: OICM discovery controller
+    code_paths:
+      - oicm-litellm-layer/controller/
+      - oicm-litellm-layer/deploy/dev/discovery-controller-dev.yaml
+      - oicm-litellm-layer/deploy/dev/oicm-exclusions-dev.yaml
+      - oicm-litellm-layer/deploy/oicm/sources.yaml
+    image_imports: []
+    owner_doc: oicm-litellm-layer/controller/README.md
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - oicm-litellm-layer/tests/controller/test_models.py
+      - oicm-litellm-layer/tests/controller/test_reconciler.py
+      - oicm-litellm-layer/tests/controller/test_litellm_client.py
+      - oicm-litellm-layer/tests/controller/test_sources_config.py
+      - oicm-litellm-layer/tests/controller/test_status.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_matrix.py
+
+  - id: gateway-hooks
+    title: Gateway hooks (priority, switchyard, KEDA, vLLM injector)
+    code_paths:
+      - oicm-litellm-layer/hooks/
+      - oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml
+    image_imports:
+      - litellm_hooks.priority_bridge
+      - litellm_hooks.switchyard_forward_auth
+      - litellm_hooks.keda_metrics
+      - litellm_hooks.vllm_param_injector
+    owner_doc: oicm-litellm-layer/hooks/__init__.py
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/GATEWAY_GUIDE.md
+    drop_tests:
+      - oicm-litellm-layer/tests/hooks/test_priority_bridge.py
+      - oicm-litellm-layer/tests/hooks/test_switchyard_forward_auth.py
+      - oicm-litellm-layer/tests/hooks/test_keda_metrics.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_model_matrix.py
+
+  - id: mcp-source-broker
+    title: MCP source broker and remote tunnel
+    code_paths:
+      - litellm/proxy/mcp_source_broker/
+      - oicm-litellm-layer/mcp-source-link/
+      - oicm-litellm-layer/deploy/overlays/dev/mcp-source-broker/
+    image_imports:
+      - litellm.proxy.mcp_source_broker.main
+      - litellm.proxy.mcp_source_broker.gateway
+      - litellm.proxy.mcp_source_broker.store
+    owner_doc: oicm-litellm-layer/docs/mcp/source-broker/README.md
+    guides: []
+    drop_tests:
+      - oicm-litellm-layer/tests/deploy/test_source_link_ingress.py
+      - tests/unit/proxy/mcp_source_broker/test_gateway.py
+      - tests/unit/proxy/mcp_source_broker/test_store.py
+      - tests/unit/proxy/mcp_source_broker/test_remote_gateway.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_feature_contract.py::TestMcpBroker
+
+  - id: presight-compute
+    title: Presight flood-compute model and contract
+    code_paths:
+      - oicm-litellm-layer/controller/models.py
+      - oicm-litellm-layer/controller/sources/local_deployments.py
+      - oicm-litellm-layer/contracts/models.yaml
+    image_imports: []
+    owner_doc: oicm-litellm-layer/contracts/models.yaml
+    guides: []
+    drop_tests:
+      - oicm-litellm-layer/tests/controller/test_models.py
+      - oicm-litellm-layer/tests/controller/test_reconciler.py
+    smoke_contracts:
+      - oicm-litellm-layer/tests/smoke/test_compute_contract.py

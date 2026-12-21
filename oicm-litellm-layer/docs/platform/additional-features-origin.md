@@ -327,3 +327,22 @@ The structural lesson from both recurrences: a fork fix with no pin is a fix
 with no owner. Everything in this document's slice list that has a
 `test_oicm_drop_detection.py` assertion survived every 1.108 merge; the OCR slice,
 which the document itself noted had no assertion, did not.
+
+---
+
+## Feature contract registry (2026-12-21)
+
+Every feature on this page has a machine-readable entry in
+`oicm-litellm-layer/contracts/features.yaml`: stable id, code paths, image
+imports that must resolve in the built gateway image, owner doc, model guides,
+drop-detection tests, smoke contracts, origin headings, and deployment target.
+`tests/contracts/test_contract_registry.py` validates the manifest, enforces
+that every origin heading above is covered, that every model guide under
+`docs/guides/models-and-voice/` is referenced by `contracts/models.yaml`, and
+that every declared code path and guide exists.
+
+When a feature is added, moved, or retired, update `features.yaml` in the same
+change. `scripts/merge_dependency_audit.py` runs the unguarded-import and
+image-import checks over these entries, and `scripts/merge_dev_verify.py` runs
+the listed smoke contracts against the dev deployment before the merge is
+considered complete.

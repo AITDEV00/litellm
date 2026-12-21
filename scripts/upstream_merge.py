@@ -13,9 +13,11 @@ merge commit only when the gate is clean.
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import merge_content_audit
@@ -24,6 +26,8 @@ from pydantic import BaseModel, ConfigDict
 _WEAVE_VERSION: str = "weave 0.7.1"
 _STATE_NAME: str = "upstream-merge-state.json"
 _MESSAGE_NAME: str = "upstream-merge-message.txt"
+_DEV_REPORT_NAME: str = "upstream-merge-verification.json"
+_DEV_BYPASS_NAME: str = "upstream-merge-dev-gate-bypass.json"
 
 
 class MergeState(BaseModel):
@@ -75,6 +79,11 @@ def _message_path(repo: Path) -> Path:
 
 def _resolve(repo: Path, ref: str) -> str:
     return _git(repo, "rev-parse", "--verify", ref).strip()
+
+
+def _repo_python(repo: Path) -> str:
+    venv_python = repo / ".venv" / "bin" / "python"
+    return str(venv_python) if venv_python.exists() else sys.executable
 
 
 def _ensure_clean(repo: Path) -> None:
@@ -145,6 +154,18 @@ def _merge_in_progress(repo: Path) -> tuple[str, str]:
     return head, merge_head
 
 
+def _completed_merge_commit(repo: Path, state: MergeState) -> bool:
+    head = _resolve(repo, "HEAD")
+    if head == state.ours:
+        return False
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    if parents[1:] != [state.ours, state.theirs]:
+        raise VerificationError(
+            f"HEAD {head} is not the expected merge commit of {state.ours} and {state.theirs}"
+        )
+    return True
+
+
 def _verify_direction(repo: Path, state: MergeState) -> None:
     head, merge_head = _merge_in_progress(repo)
     if head != state.ours or merge_head != state.theirs:
@@ -177,6 +198,103 @@ def _run_verify_cmd(repo: Path, command: str) -> None:
         raise VerificationError(f"verify command failed with exit {result.returncode}: {command}")
 
 
+def _run_static_gate(repo: Path) -> None:
+    """Run the required static merge gates on the staged tree.
+
+    The hosted CI workflow runs these gates on merge commits without a cluster;
+    local merges run them here before the merge commit is created. The live dev
+    matrix is a separate post-commit requirement.
+    """
+    python = _repo_python(repo)
+    commands: tuple[tuple[tuple[str, ...], str], ...] = (
+        ((python, "scripts/merge_dependency_audit.py", "--repo", "."), "dependency audit"),
+        (
+            (python, "-m", "pytest", "tests/unit/proxy/test_oicm_drop_detection.py", "-q"),
+            "Python drop detection",
+        ),
+        (
+            (python, "-m", "pytest", "oicm-litellm-layer/tests/contracts/test_contract_registry.py", "-q"),
+            "contract registry",
+        ),
+        (
+            (python, "-m", "pytest", "oicm-litellm-layer/tests/controller/test_models.py", "-q"),
+            "controller model detection",
+        ),
+    )
+    for argv, label in commands:
+        result = subprocess.run(argv, cwd=repo, check=False)
+        if result.returncode != 0:
+            raise VerificationError(f"{label} failed with exit {result.returncode}")
+    if shutil.which("npm") is not None:
+        ui_dir = repo / "ui" / "litellm-dashboard"
+        if not (ui_dir / "node_modules").is_dir():
+            raise VerificationError(
+                "UI drop detection needs ui/litellm-dashboard/node_modules; run npm ci in that directory"
+            )
+        result = subprocess.run(
+            ["npm", "--prefix", str(ui_dir), "run", "test:drop-detection"],
+            cwd=repo,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise VerificationError(f"UI drop detection failed with exit {result.returncode}")
+    else:
+        raise VerificationError("npm is required for UI drop detection")
+
+
+def require_dev_gate(repo: Path, *, skip: bool, reason: str | None) -> None:
+    """Require a passing dev verification report for the commit just created.
+
+    The live dev gate cannot run on hosted CI runners (no cluster kubeconfig).
+    An emergency bypass is explicit, reason-bearing, and recorded next to the
+    merge state so the omission stays auditable.
+    """
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    if skip:
+        if not reason or not reason.strip():
+            raise VerificationError("--skip-dev-gate requires a non-empty --skip-dev-gate-reason")
+        bypass_path = _git_dir(repo) / _DEV_BYPASS_NAME
+        bypass_path.write_text(
+            f"head={head}\nreason={reason.strip()}\nrecorded_at={datetime.now(timezone.utc).isoformat()}\n",
+            encoding="utf-8",
+        )
+        return
+    report_path = _git_dir(repo) / _DEV_REPORT_NAME
+    if not report_path.exists():
+        raise VerificationError(
+            f"no dev verification report for {head}; run `make merge-verify-dev` in oicm-litellm-layer, then retry"
+        )
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise VerificationError(f"dev verification report is not valid JSON: {exc}") from exc
+    if not isinstance(report, dict) or report.get("head") != head:
+        raise VerificationError(
+            f"dev verification report is for {report.get('head') if isinstance(report, dict) else None!r}, expected {head!r}"
+        )
+    if report.get("status") != "passed":
+        raise VerificationError(f"dev verification did not pass: {report.get('error', report.get('status'))}")
+
+
+def _ensure_dev_gate(repo: Path, *, skip: bool, reason: str | None) -> None:
+    if skip:
+        require_dev_gate(repo, skip=True, reason=reason)
+        return
+    try:
+        require_dev_gate(repo, skip=False, reason=None)
+        return
+    except VerificationError as missing_or_failed:
+        sys.stdout.write(f"{missing_or_failed}; running live dev verification now...\n")
+    result = subprocess.run(
+        [_repo_python(repo), "scripts/merge_dev_verify.py", "--repo", "."],
+        cwd=repo,
+        check=False,
+    )
+    if result.returncode != 0:
+        require_dev_gate(repo, skip=False, reason=None)
+    require_dev_gate(repo, skip=False, reason=None)
+
+
 def _resolution_record(path: Path | None) -> tuple[merge_content_audit.AllowedFinding, ...]:
     if path is None:
         return ()
@@ -201,9 +319,21 @@ def _commit_message(
     return "\n".join(lines)
 
 
-def finalize(repo: Path, record_path: Path | None, verify_cmd: str | None) -> int:
+def finalize(
+    repo: Path,
+    record_path: Path | None,
+    verify_cmd: str | None,
+    *,
+    skip_static_gate: bool = False,
+    skip_dev_gate: bool = False,
+    skip_dev_gate_reason: str | None = None,
+) -> int:
     state = MergeState.model_validate_json(_state_path(repo).read_text(encoding="utf-8"))
     _ensure_branch(repo, state.custom_branch)
+    if _completed_merge_commit(repo, state):
+        _ensure_dev_gate(repo, skip=skip_dev_gate, reason=skip_dev_gate_reason)
+        _state_path(repo).unlink(missing_ok=True)
+        return 0
     _verify_direction(repo, state)
 
     unmerged = _unmerged(repo)
@@ -215,6 +345,8 @@ def finalize(repo: Path, record_path: Path | None, verify_cmd: str | None) -> in
 
     _run_weave_check(repo)
     _git(repo, "add", "-A")
+    if not skip_static_gate:
+        _run_static_gate(repo)
     if verify_cmd is not None:
         _run_verify_cmd(repo, verify_cmd)
 
@@ -242,6 +374,7 @@ def finalize(repo: Path, record_path: Path | None, verify_cmd: str | None) -> in
     parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()
     if parents[1:] != [state.ours, state.theirs]:
         raise VerificationError(f"merge commit parents are {parents[1:]}, expected {[state.ours, state.theirs]}")
+    _ensure_dev_gate(repo, skip=skip_dev_gate, reason=skip_dev_gate_reason)
     _state_path(repo).unlink(missing_ok=True)
     return 0
 
@@ -277,15 +410,32 @@ def main() -> int:
     parser.add_argument("--continue", dest="continue_merge", action="store_true", help="finalize an in-progress merge")
     parser.add_argument("--record", type=Path, help="JSON resolution record for accepted audit findings")
     parser.add_argument("--verify-cmd", help="command to run on the staged merged tree before commit")
+    parser.add_argument("--skip-static-gate", action="store_true", help="skip the static gate (tests only)")
+    parser.add_argument("--skip-dev-gate", action="store_true", help="bypass the post-commit dev verification gate")
+    parser.add_argument("--skip-dev-gate-reason", help="reason recorded for a dev gate bypass")
     parser.add_argument("--repo", default=".", type=Path, help="repository root")
     args = parser.parse_args()
 
     try:
         if args.continue_merge:
-            return finalize(args.repo, args.record, args.verify_cmd)
+            return finalize(
+                args.repo,
+                args.record,
+                args.verify_cmd,
+                skip_static_gate=args.skip_static_gate,
+                skip_dev_gate=args.skip_dev_gate,
+                skip_dev_gate_reason=args.skip_dev_gate_reason,
+            )
         status = start(args.repo, args.custom_branch, args.upstream_tag)
         if status == 0:
-            return finalize(args.repo, args.record, args.verify_cmd)
+            return finalize(
+                args.repo,
+                args.record,
+                args.verify_cmd,
+                skip_static_gate=args.skip_static_gate,
+                skip_dev_gate=args.skip_dev_gate,
+                skip_dev_gate_reason=args.skip_dev_gate_reason,
+            )
         return status
     except (PreflightError, VerificationError) as error:
         sys.stderr.write(f"ERROR: {error}\n")

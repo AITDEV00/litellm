@@ -14,7 +14,6 @@ import os
 import struct
 import wave
 from pathlib import Path
-from typing import Final
 
 import pytest
 
@@ -428,46 +427,18 @@ class TestReasoningControl:
 class TestChatCompletions:
     def test_simple_chat_returns_content(self, gw: Gateway) -> None:
         key = _need_scoped(gw)
-        # Any chat model the gateway actually serves proves the contract; a
-        # hard-coded deployment name 400s the moment that backend is retired
-        # from the environment, failing the suite for a reason no code
-        # change caused. The scoped key's model list is the source of truth.
-        # The /model/info mode filters out non-chat surfaces; a fixed
-        # max_tokens budget keeps an always-on reasoning model from spending
-        # it all on reasoning_content and returning an empty content string.
-        # Try served candidates until one responds, since the model list can
-        # retain an entry whose backing deployment is currently unavailable.
-        listing = gw.get("/v1/models", key=key)
-        assert isinstance(listing, Success), f"model listing failed: {error_detail(listing)}"
-        served: set[str] = {m["id"] for m in listing.body["data"]}
-        info = gw.get("/model/info")
-        assert isinstance(info, Success), f"/model/info failed: {error_detail(info)}"
-        chat_models: list[str] = [
-            item["model_name"]
-            for item in info.body.get("data", [])
-            if item.get("model_info", {}).get("mode") == "chat" and item["model_name"] in served
-        ]
-        assert chat_models, "no chat deployment serves this key"
-
-        def _chat_attempt(model: str) -> tuple[str, Success] | None:
-            result: Final = gw.post(
-                "/v1/chat/completions",
-                key=key,
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": "Say hello in one word."}],
-                    "max_tokens": 256,
-                },
-            )
-            if not isinstance(result, Success):
-                return None
-            choices: Final = result.body.get("choices")
-            if choices and choices[0].get("message", {}).get("content"):
-                return (model, result)
-            return None
-
-        succeeded: Final = next(filter(None, map(_chat_attempt, chat_models)), None)
-        assert succeeded is not None, f"no chat candidate returned content; tried {chat_models}"
+        result = gw.post(
+            "/v1/chat/completions",
+            key=key,
+            json={
+                "model": "adeo/auto",
+                "messages": [{"role": "user", "content": "Say hello in one word."}],
+                "max_tokens": 256,
+            },
+        )
+        assert isinstance(result, Success), f"adeo/auto chat failed: {error_detail(result)}"
+        choices = result.body.get("choices")
+        assert choices and choices[0].get("message", {}).get("content"), "adeo/auto returned no content"
 
 
 class TestImageGeneration:

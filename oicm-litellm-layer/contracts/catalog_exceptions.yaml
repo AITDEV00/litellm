@@ -1,0 +1,16 @@
+version: 1
+# Reviewed exceptions to the live /model/info coverage gate. Every model group
+# returned by the gateway must be in models.yaml or here; an unlisted group is
+# an unclassified catalog drift failure.
+exceptions:
+  - model: 7ec325bf-0033-4a97-a688-e8ac30334349
+    owner: alain-platform
+    reason: >-
+      Submariner import from the abudhabi cluster is under maintenance and
+      reports serving_available=false; unreachable at 242.0.0.253:8080.
+      Re-check when the abudhabi cluster returns to service.
+    review_date: "2027-01-21"
+    issue: ""
+    related_paths:
+      - oicm-litellm-layer/deploy/oicm/sources.yaml
+      - oicm-litellm-layer/deploy/dev/oicm-exclusions-dev.yaml
