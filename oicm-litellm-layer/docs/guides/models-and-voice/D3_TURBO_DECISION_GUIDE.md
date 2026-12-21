@@ -3,9 +3,8 @@
 > **Scope**: How to call `vllm-sr/d3-turbo` through the LiteLLM gateway at
 > `/v1/systemone` and `/v1/decisions`: text and JSON state, typed questions,
 > calibrated answers, and what currently does and does not reach the model for
-> image, box and asset inputs. Responses below were captured on 2026-12-21 from
-> the production gateway, or marked as local-gateway verification against the
-> active pod, and are shown as returned.
+> image, box and asset inputs. Responses below were captured from the production
+> gateway on 2026-12-21 and are shown as returned.
 >
 > **Related docs**: [GATEWAY_GUIDE.md](GATEWAY_GUIDE.md) (gateway auth),
 > [KARPO_DECISION_GUIDE.md](KARPO_DECISION_GUIDE.md) (the other SystemOne
@@ -123,10 +122,10 @@ curl -s -X POST "$BASE/v1/systemone" \
   }'
 ```
 
-Live response (measured 0.56 s through the gateway):
+Live response (measured 0.13 s through the gateway, 236 input tokens):
 
 ```json
-{"model":"vllm-sr/d3-turbo","answers":{"eligible":{"type":"noul","noul":0.000051},"action":{"type":"choice","choice":"decline","confidence":0.995417,"probabilities":{"refund":0.000044,"decline":0.996945,"escalate":0.003012}},"severity":{"type":"score","score":0.511077,"confidence":0.488923,"legend":{"0":"Can wait","1":"Normal","2":"Urgent","3":"Critical"},"probabilities":{"0":0.525294,"1":0.443413,"2":0.026216,"3":0.005077}}},"usage":{"input_tokens":236,"output_tokens":0},"meta":{"format":"d3","tokens":236,"timing":{"plan_s":0.0048748403787612915,"queue_s":0.00020088069140911102,"forward_s":0.02132808230817318,"gpu_wait_s":0.02215438149869442,"total_s":0.028536351397633553},"path":"graph","round":1}}
+{"model":"vllm-sr/d3-turbo","answers":{"eligible":{"type":"noul","noul":5.1e-05},"action":{"type":"choice","choice":"decline","confidence":0.995417,"probabilities":{"refund":4.4e-05,"decline":0.996945,"escalate":0.003012}},"severity":{"type":"score","score":0.511077,"confidence":0.488923,"legend":{"0":"Can wait","1":"Normal","2":"Urgent","3":"Critical"},"probabilities":{"0":0.525294,"1":0.443413,"2":0.026216,"3":0.005077}}},"usage":{"input_tokens":236,"output_tokens":0},"meta":{"format":"d3","tokens":236,"timing":{"plan_s":0.005200503394007683,"queue_s":0.0002065896987915039,"forward_s":0.021305164322257042,"gpu_wait_s":0.022118043154478073,"total_s":0.028825942426919937},"path":"graph","round":1}}
 ```
 
 Reading it: the model puts essentially zero probability on eligibility, is 99.5%
@@ -168,19 +167,19 @@ curl -s -X POST "$BASE/v1/systemone" \
   }'
 ```
 
-Live response (measured 0.25 s, 256 input tokens):
+Live response (measured 0.14 s through the gateway, 256 input tokens):
 
 ```json
-{"model":"vllm-sr/d3-turbo","answers":{"overdue":{"type":"noul","noul":0.999903},"above_1000":{"type":"noul","noul":0.999913},"priority":{"type":"choice","choice":"high","confidence":0.732329,"probabilities":{"low":0.001336,"normal":0.016479,"high":0.799247,"urgent":0.182939}}},"usage":{"input_tokens":256,"output_tokens":0},"meta":{"format":"d3","tokens":256,"timing":{"plan_s":0.003950443118810654,"queue_s":0.00015578977763652802,"forward_s":0.02104777656495571,"gpu_wait_s":0.02178863249719143,"total_s":0.026949254795908928},"path":"graph","round":1}}
+{"model":"vllm-sr/d3-turbo","answers":{"overdue":{"type":"noul","noul":0.999903},"above_1000":{"type":"noul","noul":0.999913},"priority":{"type":"choice","choice":"high","confidence":0.732329,"probabilities":{"low":0.001336,"normal":0.016479,"high":0.799247,"urgent":0.182939}}},"usage":{"input_tokens":256,"output_tokens":0},"meta":{"format":"d3","tokens":256,"timing":{"plan_s":0.004043161869049072,"queue_s":0.00015391036868095398,"forward_s":0.020871661603450775,"gpu_wait_s":0.021673478186130524,"total_s":0.026904325932264328},"path":"graph","round":1}}
 ```
 
 ## 3. Multi-question fan-out
 
 One state read serves many questions in one round trip. A 16-question `noul`
-batch over a billing complaint returned all 16 answers in 0.25 s from 857 input
-tokens, with the issue named in the state (`issue 3 is billing`) scoring 0.994123
-and unrelated issue numbers staying below 0.09. A 128-question request was also
-accepted (200, 5,824 input tokens, 0.51 s), matching the gateway cap
+batch over a billing complaint returned all 16 answers in 0.18 s from 888 input
+tokens, with the issue named in the state (`issue 3 is billing`) scoring 0.999304
+and unrelated issue numbers staying below 0.009. A 128-question request was also
+accepted (200, 6,228 input tokens, 0.47 s), matching the gateway cap
 
 ## 4. Images, the HF assets, and remaining media gaps
 
@@ -190,14 +189,19 @@ The gateway forwards top-level `images` on `/v1/systemone` and `input_image` on
 `/v1/decisions` to the `hosted_vllm` decision deployment now that
 `HostedVLLMDecisionsConfig` sets `supports_images = True` and
 `inlines_remote_images = True`. Flide d3 reads top-level images in the shared
-prefix, so every `noul`, `choice` and `score` question sees them. Remote http(s)
-URLs are fetched and inlined by LiteLLM
+prefix, so every `noul`, `choice` and `score` question sees them
+
+Images must be strings: a `data:image/<type>;base64,<bytes>` data URL or an
+http(s) URL, which the gateway fetches and inlines. Two other forms do not work.
+A `{content_type, base64}` object passes the gateway schema but the pod rejects
+it with 422 `images: each image is a data URL or base64 string`, and a bare
+base64 string without the `data:` prefix is dropped as if no image was sent
 
 Verified on 2026-12-21 through the production gateway after the `jya0-v1.108.33`
-rollout: `example-panda.jpg` returned 200 on 1,195 input tokens with
-`animal: 0.944068` and `kind: panda` at 0.757129 confidence. The same request was
-also verified earlier through a local gateway built from this branch against the
-active pod
+rollout: `example-panda.jpg` as a data URL returned 200 on 1,195 input tokens with
+`animal: 0.945055` and `kind: panda` at 0.78346 confidence. The same image passed
+as the Hugging Face `http(s)` URL returned the same answer on 1,195 tokens after
+the gateway inlined it
 
 ```bash
 python3 - <<'PY'
@@ -225,16 +229,16 @@ curl -s -X POST "$BASE/v1/systemone" \
   --data-binary @d3_image_req.json
 ```
 
-Live response (local-gateway verification against the active pod, 1,195 input
-tokens):
+Live response (production gateway, 1,195 input tokens):
 
 ```json
-{"model":"vllm-sr/d3-turbo","answers":{"animal":{"type":"noul","noul":0.945055},"kind":{"type":"choice","choice":"panda","confidence":0.78346,"probabilities":{"panda":0.85564,"dog":0.017558,"cat":0.126802}}},"usage":{"input_tokens":1195,"output_tokens":0},"meta":{"format":"d3","tokens":1195,"timing":{"plan_s":0.023995330557227135,"queue_s":0.00010855123400688171,"forward_s":0.08813161961734295,"gpu_wait_s":0.08884395658969879,"total_s":0.11404835432767868},"path":"graph","round":1}}
+{"model":"vllm-sr/d3-turbo","answers":{"animal":{"type":"noul","noul":0.945055},"kind":{"type":"choice","choice":"panda","confidence":0.78346,"probabilities":{"panda":0.85564,"dog":0.017558,"cat":0.126802}}},"usage":{"input_tokens":1195,"output_tokens":0},"meta":{"format":"d3","tokens":1195,"timing":{"plan_s":0.01954779587686062,"queue_s":0.0002241171896457672,"forward_s":0.0895511656999588,"gpu_wait_s":0.090444166213274,"total_s":0.11112389899790287},"path":"graph","round":1}}
 ```
 
 The `/v1/decisions` route forwards the same image as `input_image`: with the
 same panda and `predicate`/`choice` questions it returned `animal: 0.945055`
-and `kind: panda` at `0.83461` on 1,189 input tokens
+and `kind: panda` at `0.78346` on 1,195 input tokens, for both a data URL and an
+http(s) URL
 
 ### What the HF assets are for
 
@@ -267,14 +271,17 @@ Verified before and after the image-forwarding fix:
 
 | Where you put the data | Reaches d3-turbo? | Evidence |
 |---|---|---|
-| `images` list on `/v1/systemone` (data URL or `{content_type, base64}`) | **yes**, verified on prod | Before the fix, with and without `images` returned identical answers and `input_tokens: 153`; after the fix, `example-panda.jpg` returned 1,195 input tokens on the production gateway with `animal: 0.944068` and `kind: panda` at 0.757129 |
-| `/v1/decisions` `input_image` part | **yes**, verified on prod | Production gateway returned `animal: 0.944068` and `kind: panda` at 0.757129 on 1,195 input tokens |
-| `assets` map on `/v1/systemone` | no, silently dropped | The same images-in-options request with and without `assets` returned identical answers and `input_tokens: 111`; Flide d3 ignores assets |
-| `videos` on `/v1/systemone` with a `noul` question | no, silently dropped | Returned 200 on 95 input tokens from the text-only state; when videos reach Flide d3 it returns 422 `d3: videos are not supported yet` |
+| `images` list on `/v1/systemone` as a data URL or http(s) URL | **yes**, verified on prod | Before the fix, with and without `images` returned identical answers and `input_tokens: 153`; after the fix, `example-panda.jpg` returned 1,195 input tokens on the production gateway with `animal: 0.945055` and `kind: panda` at 0.78346 |
+| `images` entry as `{content_type, base64}` object | no, rejected | 422 `images: each image is a data URL or base64 string` from the pod |
+| `images` entry as a bare base64 string (no `data:` prefix) | no, silently dropped | Returned 200 on 153 input tokens, identical to the text-only baseline with the same answers |
+| `/v1/decisions` `input_image` part (data URL or http(s) URL) | **yes**, verified on prod | Production gateway returned `animal: 0.945055` and `kind: panda` at 0.78346 on 1,195 input tokens |
+| `assets` map on `/v1/systemone` | no, silently dropped | The same images-in-options request with and without `assets` returned identical answers and `input_tokens: 110`; Flide d3 ignores assets |
+| `videos` on `/v1/systemone` with a `noul` question | no, silently dropped | Returned 200 on 99 input tokens, identical to the 99-token text-only baseline; when videos reach Flide d3 it returns 422 `d3: videos are not supported yet` |
 | `box` question alone on `/v1/systemone` | no, rejected | 400 `hosted_vllm does not support parameters: ['box questions'], ... dropping them leaves no questions to answer` |
 | `box` plus a `noul` question | box dropped, `noul` answered on the state | Returned 200 with only the `noul` key in `answers` |
 | `track` question | no, rejected by gateway schema | 400: input tag `track` does not match `noul`, `choice`, `score`, `box` |
-| `state` `image_url` part | no | Flide d3 renders it as text, not an image: a small PNG produced 1,994 input tokens and a near-uniform wrong answer |
+| `state` `image_url` part (data URL or http(s) URL) | no | Flide d3 renders it as text, not an image: a 336x336 two-tone PNG produced 1,978 input tokens and a near-uniform red 0.5166 answer |
+| `/v1/decisions` `input_json` part | no | Alone it returns 400 `dropping them leaves no input to decide on`; alongside `input_text` it returns 200 but the JSON is ignored (94 tokens, identical to the 94-token text-only baseline) |
 | `state` as a JSON object or array | yes, as text | Verified in example 2 |
 | top-level `images` or `assets` on `/v1/decisions` | not exposed | Use `input_image` for images |
 
@@ -316,17 +323,18 @@ curl -s -X POST "$BASE/v1/decisions" \
   }'
 ```
 
-Live response (measured 0.29 s, 232 input tokens):
+Live response (measured 0.12 s through the gateway, 236 input tokens):
 
 ```json
-{"model":"vllm-sr/d3-turbo","answers":[{"type":"predicate","name":"eligible","probability":0.000063},{"type":"choice","name":"action","choice":"decline","probabilities":[{"value":"refund","probability":0.000033},{"value":"decline","probability":0.997392},{"value":"escalate","probability":0.002575}],"confidence":0.996088},{"type":"score","name":"severity","score":0.370836,"probabilities":[{"value":0,"label":"low","probability":0.659124},{"value":1,"label":"normal","probability":0.315329},{"value":2,"label":"urgent","probability":0.021134},{"value":3,"label":"critical","probability":0.004413}],"confidence":0.629164}],"usage":{"input_tokens":232,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":232}}
+{"model":"vllm-sr/d3-turbo","answers":[{"type":"predicate","name":"eligible","probability":5.1e-05},{"type":"choice","name":"action","choice":"decline","probabilities":[{"value":"refund","probability":4.4e-05},{"value":"decline","probability":0.996945},{"value":"escalate","probability":0.003012}],"confidence":0.995417},{"type":"score","name":"severity","score":0.674264,"probabilities":[{"value":0,"label":"low","probability":0.362526},{"value":1,"label":"normal","probability":0.606218},{"value":2,"label":"urgent","probability":0.02572},{"value":3,"label":"critical","probability":0.005535}],"confidence":0.600683}],"usage":{"input_tokens":236,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":236}}
 ```
 
 In this format `choices` entries are objects with `value` and optional
 `description`, not bare strings, and `levels` entries are objects with `label`
 and optional `description`. Sending bare strings returns a 400 validation error
-before the pod is called. `input_image` is forwarded (verified on prod);
-`input_json` and `track` are not usable paths for this model through the gateway
+before the pod is called. `input_image` is forwarded as a data URL or http(s)
+URL (both verified on prod); `input_json` alone is rejected with 400 and
+alongside text is ignored; `track` is not usable through the gateway
 
 ## Limits
 
@@ -347,9 +355,11 @@ before the pod is called. `input_image` is forwarded (verified on prod);
   tokens. Cost trackers must use `input_tokens`. The OpenAI format also reports
   `total_tokens` equal to `input_tokens`
 - **Media through the gateway**: `images` on `/v1/systemone` and `input_image`
-  on `/v1/decisions` are forwarded (remote URLs inlined); `assets` and `videos`
-  are still dropped silently, `box` is dropped or rejected, and `track` is not in
-  the gateway schema. See section 4 for the verified matrix
+  on `/v1/decisions` are forwarded as `data:image/...;base64,...` data URLs or
+  http(s) URLs (the gateway inlines remote URLs). `{content_type, base64}`
+  objects and bare base64 strings do not work. `assets` and `videos` are still
+  dropped silently, `box` is dropped or rejected, and `track` is not in the
+  gateway schema. See section 4 for the verified matrix
 
 ## Error behaviour we verified
 
@@ -358,6 +368,7 @@ before the pod is called. `input_image` is forwarded (verified on prod);
 | unknown question `type` | 400 | `Invalid Decisions request: ... Input tag 'magic' found using 'type' does not match any of the expected tags: 'noul', 'choice', 'score', 'box'` |
 | `noul` with neither `instructions` nor `criteria` | 400 | `A noul question requires instructions or criteria` |
 | `/v1/decisions` with only `input_json` | 400 | `hosted_vllm does not support parameters: ['input_json'], ... dropping them leaves no input to decide on` |
+| `/v1/systemone` `images` entry as `{content_type, base64}` | 422 | `Hosted_vllmException - ... images: each image is a data URL or base64 string` |
 | model `vllm-sr/d3` rather than `vllm-sr/d3-turbo` | 403 | `The requested model 'vllm-sr/d3' is not available for this API key, or the model name is invalid` |
 | 129 questions | 400 | `Dictionary should have at most 128 items after validation, not 129` |
 | score with 1 level | 422 | `Hosted_vllmException - ... question 's': score criteria must be an ordered list of 2 to 10 levels` |

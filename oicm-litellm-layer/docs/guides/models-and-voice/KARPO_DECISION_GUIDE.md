@@ -3,10 +3,8 @@
 > **Scope**: How to call `MachinePulseAI/karpo-decision-31B` through the LiteLLM
 > gateway at `/v1/systemone` and `/v1/decisions`: policy and triage decisions,
 > structured state, multi-question fan-out, and image inputs.
-> Responses below were captured from the production gateway on 2026-12-18, or
-> marked as local-gateway verification against the active pod, and are shown as
-> returned. Image forwarding was re-verified through the production gateway on
-> 2026-12-21.
+> Responses below were captured from the production gateway on 2026-12-21 and
+> are shown as returned.
 >
 > **Related docs**: [GATEWAY_GUIDE.md](GATEWAY_GUIDE.md) (gateway auth), the
 > [model card](https://huggingface.co/MachinePulseAI/karpo-decision-31B) and
@@ -80,7 +78,8 @@ Send decision requests only to the four routes above.
 - `choice`: `{"type": "choice", "instructions": "...", "criteria": {"<label>": "<description or null>"}}`.
   The `criteria` map holds 1 to 255 options.
 - `score`: `{"type": "score", "instructions": "...", "criteria": ["lowest", "...", "highest"]}`.
-  The `criteria` array holds 1 to 10 levels from lowest to highest.
+  The gateway schema accepts 1 to 10 levels, but the pod requires at least 2:
+  one level returns 422 `a score needs at least two levels`.
 - `box` questions are not supported by Karpo and are rejected by the gateway on
   this hosted_vllm deployment.
 
@@ -118,7 +117,7 @@ curl -s -X POST "$BASE/v1/systemone" \
   }'
 ```
 
-Live response (measured 0.35 s through the gateway):
+Live response (captured on the production gateway, 328 input tokens):
 
 ```json
 {
@@ -152,7 +151,7 @@ Live response (measured 0.35 s through the gateway):
     }
   },
   "usage": {"input_tokens": 328, "output_tokens": 0},
-  "id": "decision-8f91c2c28e5e43c1b8185eacaf840d2e"
+  "id": "decision-a8d9a9d635f540c094a38df314c71d0c"
 }
 ```
 
@@ -195,7 +194,7 @@ curl -s -X POST "$BASE/v1/systemone" \
   }'
 ```
 
-Live response (measured 0.34 s, 345 input tokens):
+Live response (captured on the production gateway, 345 input tokens):
 
 ```json
 {
@@ -216,7 +215,7 @@ Live response (measured 0.34 s, 345 input tokens):
     }
   },
   "usage": {"input_tokens": 345, "output_tokens": 0},
-  "id": "decision-a78a8fc1a0c640a685fae3874a9d4ac0"
+  "id": "decision-fc5920de6d8e4796bcc072ebee02a279"
 }
 ```
 
@@ -224,16 +223,21 @@ Live response (measured 0.34 s, 345 input tokens):
 
 One state read by the schema head can answer many decisions in one round trip.
 A 16-question `noul` batch over a billing complaint returned all 16 answers in
-0.43 s with 1,541 input tokens, and the question matching the issue called out
-in the state (`issue 3 is billing`) scored 0.9929 while unrelated aspects stayed
-below 0.002.
+0.20 s with 1,386 input tokens, and the question matching the issue called out
+in the state (`issue 3 is billing`) scored 0.998294 while unrelated aspects
+stayed below 0.003. A 128-question request was accepted too: 200 in 3.1 s on
+9,715 input tokens, matching the gateway cap.
 
 ## 4. Images in state (`/v1/systemone`)
 
 Karpo reads data URL images embedded as OpenAI-style `image_url` parts in the
 state (and in question instructions or criteria). For a page or screen capture,
 put the part at `state.viewport_screenshot`. The `image_url` value is an object
-with `url`; a plain string there makes the pod fail with a 500 encode error.
+with `url`, and `url` must be a `data:image/<type>;base64,<bytes>` URL: a remote
+http(s) URL in a state part returns 400 `an image must be a data:image/... URL`,
+and a plain string in place of the object makes the pod fail with a 500 encode
+error. Top-level `images` on `/v1/systemone` accept http(s) URLs, and the gateway
+fetches and inlines them before calling the pod.
 
 ```bash
 python3 - <<'PY'
@@ -283,8 +287,7 @@ curl -s -X POST "$BASE/v1/systemone" \
   --data-binary @/tmp/karpo_image_req.json
 ```
 
-Live response (measured 3.66 s on the first image call after idle, 764 input
-tokens; subsequent image calls take about 0.4 to 0.7 s):
+Live response (captured on the production gateway, 764 input tokens):
 
 ```json
 {
@@ -304,7 +307,7 @@ tokens; subsequent image calls take about 0.4 to 0.7 s):
     "has_text": {"type": "noul", "noul": 0.00010646530305575583}
   },
   "usage": {"input_tokens": 764, "output_tokens": 0},
-  "id": "decision-e9f84be2f0da4f1586cf9c9ac305a8f7"
+  "id": "decision-392edd1c61884b8d812cb09d1d920765"
 }
 ```
 
@@ -316,29 +319,30 @@ initialisation on the server. Warm it before opening live vision traffic.
 The gateway routes through LiteLLM's `hosted_vllm` decisions config. After the
 `HostedVLLMDecisionsConfig` fix (`supports_images = True`,
 `inlines_remote_images = True`), top-level `images` on `/v1/systemone` and
-`input_image` on `/v1/decisions` are forwarded to the pod. `assets` and JSON
-input are still undeclared, so with `drop_params` enabled they are dropped
-silently:
+`input_image` on `/v1/decisions` are forwarded to the pod. `assets` is still
+undeclared and dropped silently; `input_json` is dropped when accompanied by
+text and rejected with 400 when it is the only input:
 
 | Where you put the data | Reaches Karpo? |
 |---|---|
-| `image_url` part inside `state` (for example `state.viewport_screenshot`) or inside a question's `instructions` or `criteria` | **yes** (verified, pod log `images: 1`) |
+| `image_url` part inside `state` (for example `state.viewport_screenshot`) or inside a question's `instructions` or `criteria`, with a `data:image/...` URL | **yes**; production returned 764 input tokens and `left_color: red` at 0.999692 |
+| `image_url` part inside `state` with a remote http(s) URL, or a plain string instead of the `{url}` object | no; causes 400 `an image must be a data:image/... URL` or a 500 encode error |
 | `state` as a JSON object or array | **yes** |
-| top-level `images` array on `/v1/systemone` | **yes**; verified on the production gateway on 2026-12-21, returning 759 input tokens and `left_color: red` at 0.999758 |
-| `/v1/decisions` `input_image` content part | **yes**; verified on the production gateway, returning `left_color: red` at 0.999758 on 759 input tokens |
-| top-level `assets` map on `/v1/systemone` | no, silently dropped by the gateway (the pod itself accepts assets at 764 input tokens, but `supports_assets` is false) |
-| `/v1/decisions` `input_json` content part | no, silently dropped |
+| top-level `images` array on `/v1/systemone` as a data URL or http(s) URL | **yes**; production returned 759 input tokens and `left_color: red` at 0.999758 (770 tokens with the remote-URL panda image) |
+| top-level `images` entry as a `{content_type, base64}` object | no; rejected with 400 `an image must be a data:image/... URL` |
+| `/v1/decisions` `input_image` content part as a data URL or http(s) URL | **yes**; production returned `left_color: red` at 0.999758 on 759 input tokens |
+| top-level `assets` map on `/v1/systemone` | no, silently dropped by the gateway; the assets-only request returned 232 input tokens and the same answers as the 232-token text-only baseline, while the state image returned 764 tokens |
+| `/v1/decisions` `input_json` content part | no; alone it returns 400 `dropping them leaves no input to decide on`, and alongside `input_text` it returns 200 with the JSON ignored (128 tokens, identical to the 128-token text-only baseline) |
 
-The image forwarding above was verified through the production gateway on
-2026-12-21 after the `jya0-v1.108.33` rollout, and earlier through a local gateway
-built from this branch against the active pod. `state` `image_url` on production
-returned 764 input tokens and `left_color: red` at 0.999692
+The image routing above was verified through the production gateway on
+2026-12-21 after the `jya0-v1.108.33` rollout.
 
 For structured facts or images, use `/v1/systemone` with `state` (images in
 `state` remain valid); the gateway also forwards images as top-level `images` or
 as `/v1/decisions` `input_image`. For `/v1/decisions`,
 send plain text `input` (or text message parts) and put structured facts in that
-text; an `input_json` part returns 200 but the JSON never reaches the model
+text; an `input_json` part alone is rejected with 400 and alongside text returns
+200 with the JSON ignored
 
 ## 5. OpenAI Decisions format (`/v1/decisions`)
 
@@ -375,7 +379,7 @@ curl -s -X POST "$BASE/v1/decisions" \
   }'
 ```
 
-Live response (measured 0.40 s, 327 input tokens):
+Live response (captured on the production gateway, 327 input tokens):
 
 ```json
 {
@@ -419,18 +423,23 @@ Live response (measured 0.40 s, 327 input tokens):
 In this format `choices` entries are objects with `value` and optional
 `description`, not bare strings, and `levels` entries are objects with `label`
 and optional `description`. Sending bare strings returns a 400 validation error
-before the pod is called.
+before the pod is called. `input_image` works with a `data:image/...` URL or an
+http(s) URL, which the gateway inlines (verified: 759 tokens for the two-tone PNG,
+770 tokens for the Hugging Face panda URL).
 
 ## Limits
 
-- **Questions per request**: 1 to 128. Over 128 is a 400 from the gateway.
+- **Questions per request**: 1 to 128. 128 was accepted (9,715 input tokens,
+  3.1 s); over 128 is a 400 from the gateway.
 - **Length**: 32,768 tokens per sequence. A request over that limit is split
   into sequences of its questions, each repeating the whole state and images.
 - **Request totals**: 120,000 tokens and 64 images across all sequences of one
   request (server defaults, no env override on this deployment). Past either
   limit the pod returns 422 before waiting for a GPU.
 - **Images**: each image is scaled to at most 560 tokens. Inline data URLs must
-  be base64 PNG/JPEG/WebP; remote URLs are not fetched. The JSON body limit is
+  be base64 PNG/JPEG/WebP. In `state` or question parts the pod takes only
+  `data:image/...` URLs (a remote URL returns 400); top-level `images` accept
+  http(s) URLs and the gateway fetches and inlines them. The JSON body limit is
   32 MiB, and base64 image data counts toward it.
 - **No generation parameters**: temperature, seed, top_p and streaming are not
   supported. Repeated identical calls are not byte-identical.
@@ -446,6 +455,10 @@ before the pod is called.
 | `noul` with neither `instructions` nor `criteria` | 400 | `A noul question requires instructions or criteria` |
 | 129 questions | 400 | `Dictionary should have at most 128 items after validation, not 129` |
 | `box` question | 400 | `hosted_vllm does not support parameters: ['box questions'] ...` |
+| `score` with 1 level | 422 | `Hosted_vllmException - Question 's': a score needs at least two levels` |
+| `state` `image_url` with a remote http(s) URL | 400 | `Hosted_vllmException - an image must be a data:image/... URL` |
+| top-level `images` entry as `{content_type, base64}` | 400 | `Hosted_vllmException - an image must be a data:image/... URL` |
+| `/v1/decisions` with only `input_json` | 400 | `hosted_vllm does not support parameters: ['input_json'], ... dropping them leaves no input to decide on` |
 | `POST /v1/chat/completions`, `/v1/embeddings`, `/v1/rerank` | 404 | `Hosted_vllmException - not found` from the pod |
 | decision route while deployment is in cooldown | 429 | `No deployments available for selected model ... All deployments for selected model are in cooldown` |
 
