@@ -10,6 +10,24 @@ use litellm_core_utils::{call_arguments::CallArguments, params::OpaqueParams};
 use litellm_http::request::has_header;
 use litellm_llms_types::formats::ocr::{LiteLLMOcrResponse, OcrDocument, OcrResponseFormat};
 
+static PADDLEX_SUPPORTED_OCR_PARAMS: &[&str] = &[
+    "pages",
+    "include_image_base64",
+    "image_limit",
+    "image_min_size",
+    "bbox_annotation_format",
+    "document_annotation_format",
+    "document_annotation_prompt",
+    "extract_header",
+    "extract_footer",
+    "table_format",
+    "confidence_scores_granularity",
+    "include_blocks",
+    "id",
+    "include_native_labels",
+    "threshold",
+];
+
 #[derive(Clone, Debug, Default)]
 pub struct PaddlexOcrConfig;
 
@@ -18,8 +36,8 @@ impl BaseOcrConfig for PaddlexOcrConfig {
     type ProviderRequest = MistralOcrRequest;
     type Environment = Vec<(String, String)>;
 
-    fn get_supported_ocr_params(&self, model: &str) -> &'static [&'static str] {
-        MistralOcrConfig.get_supported_ocr_params(model)
+    fn get_supported_ocr_params(&self, _model: &str) -> &'static [&'static str] {
+        PADDLEX_SUPPORTED_OCR_PARAMS
     }
 
     fn secret_names(&self) -> Vec<&'static str> {

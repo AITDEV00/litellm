@@ -210,6 +210,42 @@ def test_client_distribution_module_has_router() -> None:
     assert len(router.routes) > 0, "client_distribution router is empty"
 
 
+def test_source_agent_distribution_routes_are_mounted_on_app() -> None:
+    from litellm.proxy.proxy_server import app
+
+    mounted_paths = {getattr(route, "path", "") for route in app.routes}
+    required = {
+        "/install",
+        "/install/manifest.json",
+        "/install/providers/{provider}/{harness}/v{version}.json",
+        "/install/source-agent",
+        "/install/source-agent/{version}/{asset}",
+        "/install/admin/v1/source-agent/activate",
+        "/install/admin/v1/source-agent/state",
+    }
+    missing = sorted(required - mounted_paths)
+    assert not missing, f"client-distribution route(s) {missing} are not mounted"
+
+
+# ---------------------------------------------------------------------------
+# Slice: PaddleX OCR (Rust provider + Python enum routing)
+# ---------------------------------------------------------------------------
+
+
+def test_paddlex_ocr_routes_to_native_core() -> None:
+    from litellm.rust_bridge import catalog
+    from litellm.rust_bridge.configuration import Decision, Rollout
+    from litellm.types.utils import LlmProviders
+
+    context = catalog.RouteContext(
+        catalog.Route.OCR,
+        provider=LlmProviders.PADDLEX.value,
+        model="paddlex/PP-DocLayoutV3",
+    )
+    assert catalog.rollout(context) is Rollout.RUST_REQUIRED
+    assert catalog.decision(context) is Decision.RUST_REQUIRED
+
+
 # ---------------------------------------------------------------------------
 # Slice: diarization route (litellm/proxy/diarization_routes.py)
 # ---------------------------------------------------------------------------

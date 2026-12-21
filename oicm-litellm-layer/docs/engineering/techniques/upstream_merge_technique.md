@@ -26,17 +26,19 @@
 > resolution silently drops a custom feature (a dropped argument, a deleted
 > slice, a lost re-export) that only surfaces later in tests or at runtime.
 
-> **Solution:** A deterministic sequence of git commands that (0) keeps
-> regenerable `out/` artifacts out of the branch, (1) records the pre-merge
-> SHAs and refreshes the staging branch from upstream if it still exists,
-> (2) merges the upstream **tag directly into the existing custom branch while
-> the custom branch is checked out** (never the reverse), (3) resolves each
-> conflict by class, (4) verifies compile + drop-detection wiring, (5) audits
-> files the merge deleted, (6) ratchets lint budgets on the custom branch,
-> (7) **updates the smoke suite to cover anything the merge changed, then
-> deploys the merged image to dev and runs that suite against it**, and
-> (8) commits a proper two-parent merge commit (first parent = custom)
-> and pushes.
+> **Solution (current pipeline):** A deterministic two-layer workflow. The merge
+> gate is `scripts/merge_content_audit.py`, which compares the custom branch and
+> the merge result beyond same-path blobs, follows renames, compares patch IDs,
+> checks custom lines, added symbols, deletions, and dependency lockfiles, and
+> emits JSON for CI. The single orchestrator is `scripts/upstream_merge.py`,
+> which preflights the branch, weave driver, rerere, and zdiff3, invokes
+> `git merge` without a pipe, leaves conflicts in progress, runs `weave check`,
+> the audit, and `--verify-cmd`, applies a reviewed resolution record, and only
+> then creates and verifies the two-parent merge commit with the custom tip first.
+> `scripts/install_weave.sh` installs weave v0.7.1 with checksum verification,
+> and `weave setup` writes the merge attributes. The manual sequence below stays
+> as the detailed conflict-resolution and deployment reference; Steps 7 and 8 still
+> apply after the merge commit.
 >
 > **Steps 7 and 8 are the only ones that test the deployed artifact.** Steps 0-6
 > prove the tree; only the container proves the gateway. A merge is not done
@@ -106,6 +108,111 @@ prints `<old-head>` even when the direction is flipped, because both parents
 are ancestors of the merge, so it proves nothing. If the first parent resolves
 to an upstream/BerriAI commit, the direction flipped: stop and redo the merge
 from the custom branch before resolving anything.
+
+---
+
+## Deterministic pipeline (current)
+
+### Components
+
+| Component | Path | Purpose |
+|---|---|---|
+| Merge driver | `scripts/install_weave.sh` | Downloads weave v0.7.1 from the pinned release URL, verifies the published SHA-256 for the platform archive, and installs `weave` plus `weave-driver` into `~/.local/bin` unless `WEAVE_INSTALL_DIR` overrides it. |
+| Merge attributes | `.gitattributes` plus local git config | `weave setup` writes `merge=weave` for supported source and config types. `merge.weave.driver` invokes `weave-driver %O %A %B %L %P`. Missing or stale drivers are refused in preflight because Git falls back to line merge without warning. |
+| Conflict helper config | `git config rerere.enabled true`, `merge.conflictstyle zdiff3` | `rerere` replays a reviewed conflict resolution on the next identical conflict; `zdiff3` shows the base revision inside the hunk so the resolution is reviewable. Both are required by preflight. |
+| Merge gate | `scripts/merge_content_audit.py` | Rename-aware and symbol-aware audit with Class A hard failure, Class B review list, partial loss, deletions, dependency lockfile loss, patch ID comparison, JSON output (`--json`), strict mode (`--strict`), and merge-commit mode (`--commit`). |
+| Merge orchestrator | `scripts/upstream_merge.py` | Preflight, unpiped `git merge`, direction check, `weave check`, audit, resolution record, commit message, and parent verification. |
+| CI gate | `.github/workflows/upstream-merge-audit.yml` | On pushes to `jya0-v**`, finds any new two-parent merge commit and runs `merge_content_audit.py --commit` over it. Class A findings fail the job. |
+
+### Quick start
+
+```bash
+scripts/install_weave.sh
+export PATH="$HOME/.local/bin:$PATH"
+weave setup
+
+python3 scripts/upstream_merge.py \
+  --custom-branch jya0-v1.108.21 \
+  --upstream-tag v1.108.28
+
+# resolve the conflicts it leaves, using weave explain and weave check,
+# then stage the resolved files and finish:
+python3 scripts/upstream_merge.py \
+  --custom-branch jya0-v1.108.21 \
+  --upstream-tag v1.108.28 \
+  --continue \
+  --record /tmp/merge-resolution.json \
+  --verify-cmd 'make smoke-fast'
+```
+
+`--record` is a JSON array of accepted findings:
+
+```json
+[
+  {
+    "kind": "class_b",
+    "path": "tests/test_example.py",
+    "reason": "upstream renamed this test and its replacement covers the same contract"
+  }
+]
+```
+
+The allowed kinds are `class_a`, `class_b`, `partial_loss`, `deletion`, and
+`symbol_loss`. Every entry needs a non-empty reason. The orchestrator writes the
+accepted findings into the merge commit body before it commits.
+
+### What the orchestrator enforces
+
+- Preflight refuses a dirty tree, the wrong checked-out branch, a missing
+  `weave` or `weave-driver` binary, a weave version other than `weave 0.7.1`,
+  a missing `merge.weave.driver` config, a tracked `.py` file not assigned
+  `merge=weave`, and rerere or conflict style not set as required.
+- It records the custom tip, upstream tag, and merge base in
+  `.git/upstream-merge-state.json`, then invokes
+  `git merge --no-commit --no-ff <upstream-tag>` without a pipe.
+- While the merge is in progress it asserts `HEAD` is the recorded custom tip and
+  `MERGE_HEAD` is the recorded upstream tag. Unresolved paths leave the merge in
+  progress and return exit code 2.
+- `--continue` refuses while unmerged paths remain, then runs `weave check`,
+  stages the tree, runs `--verify-cmd` when given, and audits the staged tree as a
+  tree object with `merge_content_audit.py`.
+- The audit must leave no finding outside the resolution record, or the merge is
+  refused before commit.
+- The merge commit gets the custom tip as first parent and upstream as second
+  parent; the orchestrator verifies both parents after committing and removes the
+  state file.
+
+### Audit report classes
+
+| Kind | Meaning | Gate behavior |
+|---|---|---|
+| `class_a` | A file upstream never changed since the base was resolved to upstream's blob. | Hard failure in every mode. |
+| `class_b` | Both sides changed a file, or upstream renamed it, and the merge result took upstream's blob wholesale. | Needs a resolution record entry with a reason. |
+| `partial_loss` | The result differs from both sides but has lost custom added lines. | Needs a resolution record entry with a reason. |
+| `deletion` | A file changed on the custom side is absent from the result. | Needs a resolution record entry with a reason. |
+| `symbol_loss` | A function, class, type, or constant added on the custom side is absent from the result. | Needs a resolution record entry with a reason. |
+
+The audit follows renames through `git diff -M`, compares stable patch IDs
+between the pre-merge and post-merge diffs, checks significant added lines and
+symbol declarations, and treats `uv.lock`, `pyproject.toml`, `Cargo.toml`, and
+`Cargo.lock` as ordinary in-scope files. It skips generated
+`litellm/proxy/_experimental/out/` paths.
+
+### Branch hygiene
+
+- Keep one live custom branch per fork line. Delete merge and handoff branches as
+  soon as their work is recovered, rather than leaving two custom tips that can be
+  merged from the wrong base.
+- Fetch all refs and prune before starting:
+  `git fetch --all --tags --prune`. Give the live custom branch an upstream with
+  `git branch --set-upstream-to origin/<branch>` when it lacks one.
+- Verify before deleting an obsolete branch that no non-merge fork work exists only
+  on it:
+  `git log --no-merges <live>..<obsolete>` and
+  `git log --no-merges <obsolete>..<live>`, plus
+  `git diff <live>..<obsolete>` for the merge-only delta.
+- Delete both local and remote refs, prune, and remove any stale worktree. Never
+  delete a branch that still has uncommitted work or unique custom commits.
 
 ---
 

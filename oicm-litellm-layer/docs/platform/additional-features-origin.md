@@ -151,7 +151,9 @@ the native `/tts/stream` surface, which the current hamsa pod does not expose
 
 ### Rust OCR provider gate — `litellm/ocr/dispatch.py`
 
-**Re-verified 2026-11-18: this slice was replaced, and the current wiring is not pinned.** The original `litellm/ocr/main.py` with its `_RUST_OCR_PROVIDERS` frozenset and `_should_use_native()` gate no longer exists anywhere in the tree. OCR now dispatches through the Rust bridge: `litellm/ocr/dispatch.py` binds a request and calls `NATIVE_OCR` / `NATIVE_AOCR` from `litellm.rust_bridge.ocr.entrypoints`, so provider gating lives in the bridge catalog rather than in a Python frozenset. The historical bug is preserved for context: the v1.99.1 merge dropped the gate and every OCR request hit rust, raising `invalid provider: paddlex`; restored in commit `031043b779`. **Known gap: `test_oicm_drop_detection.py` contains no OCR assertion,** and the tests named here earlier (`tests/test_litellm/ocr/`) do not exist. Current OCR coverage is `tests/test_litellm_rust/ocr/` plus `tests/test_litellm/llms/paddlex/ocr/`. Adding an OCR case to the drop-detection suite is listed in Known gaps of the MCP broker record's sibling concerns, and until it exists this slice is the one entry in this map whose wiring a merge could drop silently
+**Re-verified 2026-12-21: the OCR slice is wired through the Rust bridge and now has a drop-detection assertion.** The original `litellm/ocr/main.py`, its `_RUST_OCR_PROVIDERS` frozenset, and `_should_use_native()` are gone after upstream made OCR Rust-only. The provider gate now lives in `litellm/rust_bridge/catalog.py`, and `litellm/ocr/dispatch.py` binds a request and calls `NATIVE_OCR` / `NATIVE_AOCR` from `litellm.rust_bridge.ocr.entrypoints`. The fork restored PaddleX in Rust in `542a8511915`: `PaddlexOcrConfig` in `litellm-rust/crates/llms/src/paddlex/ocr/transformation.rs`, its `OcrConfigKind::Paddlex` registration in `litellm-rust/crates/inference-ocr/src/provider_config.rs`, `LlmProviders::Paddlex` in `litellm-rust/crates/core-utils/src/get_llm_provider_logic.rs`, and the Rust OCR test in `litellm-rust/crates/inference-ocr/tests/ocr/mistral.rs`. The Python-only catalog rule is not restored because the native core now supports PaddleX, so routing PaddleX to Rust is correct.
+
+The PaddleX extension fields `include_native_labels` and `threshold` are back in `PaddlexOcrConfig.get_supported_ocr_params`, so Python kwarg projection and `consumed_optional_param_names` see the same allow-list as the old Python provider. The stale Python PaddleX test and the stale Azure Document Intelligence Python test were deleted because their modules no longer exist. `test_oicm_drop_detection.py` now pins PaddleX OCR routing as `RUST_REQUIRED`, while the Rust tests pin the PaddleX wire shape and extension params.
 
 ### Per-request stream tracing — `litellm/litellm_core_utils/stream_tracer.py`
 
@@ -300,6 +302,17 @@ The router strategy-task leak fix keeps all three parts: the
 `routing_args_updated` rebuild guard, `cancel_sync_task`, and `selector.retire()`
 at `router.py:1780`. The premium check moved from an inline `_is_premium` to an
 injected `license_verifier: LicenseCheck`.
+
+### Follow-up 2026-12-21
+
+The 2026-12-08 findings were resolved as follows:
+
+- **PaddleX OCR:** the Python path is superseded by the Rust provider restored in `542a8511915`. `PaddlexOcrConfig` now keeps the Mistral params plus `include_native_labels` and `threshold`, and `test_oicm_drop_detection.py` pins the catalog decision. The stale Python Paddlex and Azure OCR test modules were removed; the Rust tests cover the wire shape and extension params.
+- **Client distribution:** the wheelhouse route and Python build pin were retired deliberately in `5ecb44c24f3`, not dropped by a merge. `test_pypi_index_route_gone` pins the retirement, and `test_oicm_drop_detection.py` now pins the mounted `/install` and source-agent routes.
+
+The structural lesson from both recurrences stands: a fork fix with no pin is a fix
+with no owner. `scripts/merge_content_audit.py` and `scripts/upstream_merge.py` now
+enforce the pins and loss classes before a merge commit is created.
 
 ### Audit method, for the next merge
 

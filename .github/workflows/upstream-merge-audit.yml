@@ -1,0 +1,56 @@
+name: Upstream merge audit
+
+on:
+  push:
+    branches:
+      - "jya0-v**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+
+      - name: Install dependencies
+        run: |
+          uv sync --frozen
+
+      - name: Audit merge commits in this push
+        shell: bash
+        run: |
+          set -euo pipefail
+          before="${{ github.event.before }}"
+          after="${{ github.sha }}"
+          if [ "$before" = "0000000000000000000000000000000000000000" ]; then
+            range="$after"
+          else
+            range="$before..$after"
+          fi
+          mapfile -t merges < <(git rev-list --merges "$range")
+          if [ "${#merges[@]}" -eq 0 ]; then
+            echo "No merge commits in $range; audit skipped."
+            exit 0
+          fi
+          status=0
+          for merge in "${merges[@]}"; do
+            echo "Auditing merge commit $merge"
+            uv run --no-sync python scripts/merge_content_audit.py --repo . --commit "$merge" || status=1
+          done
+          exit "$status"

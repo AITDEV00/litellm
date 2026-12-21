@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use litellm_http::{HttpSettings, Resolution};
+use litellm_inference_ocr::arguments::consumed_optional_param_names;
 use litellm_inference_testing::{RecordingSecrets, http_config, no_secrets, resources};
 use litellm_llms::{
     base_llm::ocr::transformation::{BaseOcrConfig, OCR_RESPONSE_MAX_BYTES},
     mistral::ocr::transformation::MistralOcrConfig,
+    paddlex::ocr::transformation::PaddlexOcrConfig,
 };
 use rstest::rstest;
 
@@ -85,7 +87,11 @@ async fn paddlex_reuses_the_mistral_shape_without_external_credentials() {
             json!({
                 "type": "image_url", "image_url": "data:image/png;base64,"
             }),
-            json!({"layout_nms": true, "include_native_labels": true}),
+            json!({
+                "layout_nms": true,
+                "include_native_labels": true,
+                "threshold": 0.35
+            }),
         )
     };
 
@@ -99,6 +105,21 @@ async fn paddlex_reuses_the_mistral_shape_without_external_credentials() {
     assert_eq!(sent.json()["model"], "PP-DocLayoutV3");
     assert_eq!(sent.json()["layout_nms"], true);
     assert_eq!(sent.json()["include_native_labels"], true);
+    assert_eq!(sent.json()["threshold"], 0.35);
+}
+
+#[test]
+fn paddlex_consumes_mistral_and_extension_ocr_params() {
+    let mistral = MistralOcrConfig.get_supported_ocr_params("PP-DocLayoutV3");
+    let paddlex = PaddlexOcrConfig.get_supported_ocr_params("PP-DocLayoutV3");
+    for name in mistral {
+        assert!(paddlex.contains(name), "{name} missing from PaddlexOcrConfig");
+    }
+    for name in ["include_native_labels", "threshold"] {
+        assert!(paddlex.contains(&name), "{name} missing from PaddlexOcrConfig");
+        let consumed = consumed_optional_param_names("paddlex/PP-DocLayoutV3", None).unwrap();
+        assert!(consumed.contains(&name), "{name} missing from consumed OCR params");
+    }
 }
 
 #[rstest]
