@@ -35,7 +35,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: broker
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-mcp-broker:jya0-v1.108.5-dev@sha256:92468df7632ec9b58e205ba0ab38b0c5cd5aae7b4c102b4bfce1d6fd84be0fed
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-mcp-broker:jya0-v1.108.33-dev@sha256:c700d21ab79fd9df2138a7055c17dca049959b3589c12d012173ae299691c57f
           imagePullPolicy: Always
           command: ["python", "-m", "litellm.proxy.mcp_source_broker.main"]
           env:
