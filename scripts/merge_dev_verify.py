@@ -203,6 +203,36 @@ def _dev_pod_image(env: dict[str, str], deployment: str) -> str:
     ).strip()
 
 
+def _manifest_images(path: Path) -> set[str]:
+    text = path.read_text(encoding="utf-8")
+    return {match.group(1) for match in re.finditer(r"^\s*image:\s+(\S+)", text, re.MULTILINE)}
+
+
+def _dev_deployment_images(env: dict[str, str], deployment: str) -> dict[str, str]:
+    output = _must(
+        f"dev deployment image read {deployment}",
+        [
+            "kubectl",
+            "-n",
+            NAMESPACE_DEV,
+            "get",
+            "deployment",
+            deployment,
+            "-o",
+            "jsonpath={range .spec.template.spec.containers[*]}{.name}={.image}{\"\\n\"}{end}",
+        ],
+        cwd=Path.cwd(),
+        env=env,
+        timeout=60,
+    )
+    return dict(
+        (name, image)
+        for line in output.splitlines()
+        if "=" in line
+        for name, image in (line.split("=", 1),)
+    )
+
+
 def _manifest_gateway_image(repo: Path) -> str:
     manifest = repo / "oicm-litellm-layer" / "deploy" / "base" / "gateway" / "proxy" / "deployment.yaml"
     match = re.search(r"^\s*image:\s+(\S+)", manifest.read_text(encoding="utf-8"), re.MULTILINE)
@@ -392,6 +422,14 @@ def verify(
                 env=make_env,
                 timeout=1800,
             )[-1000:]
+        if rebuild_broker or rebuild_sidecar:
+            report["broker_overlay_apply"] = _must(
+                "mcp broker overlay apply",
+                ["kubectl", "apply", "-k", str(layer / "deploy" / "overlays" / "dev" / "mcp-source-broker")],
+                cwd=repo,
+                env=env,
+                timeout=180,
+            )[-1000:]
         _must(
             "mcp broker rollout status",
             [
@@ -408,6 +446,17 @@ def verify(
             timeout=360,
         )
         report["broker_pod_image_ids"] = _dev_pod_image(env, BROKER_SERVICE_DEV)
+        broker_actual = _dev_deployment_images(env, BROKER_SERVICE_DEV)
+        broker_expected = _manifest_images(layer / "deploy" / "overlays" / "dev" / "mcp-source-broker" / "broker.yaml")
+        broker_expected |= _manifest_images(
+            layer / "deploy" / "overlays" / "dev" / "mcp-source-broker" / "source-link-patch.yaml"
+        )
+        report["broker_deployment_images"] = broker_actual
+        if set(broker_actual.values()) != broker_expected:
+            raise RuntimeError(
+                f"dev broker deployment images do not match the pinned overlay: "
+                f"cluster={broker_actual} manifest={sorted(broker_expected)}"
+            )
 
         if rebuild_controller:
             report["controller_release"] = _must(
