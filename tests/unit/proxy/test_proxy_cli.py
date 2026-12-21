@@ -406,7 +406,12 @@ class TestProxyInitializationHelpers:
         mock_server = MagicMock()
         mock_granian_cls.return_value = mock_server
         fake_interfaces = SimpleNamespace(ASGI="asgi")
-        with patch("granian.constants.Interfaces", fake_interfaces):
+        with (
+            patch("granian.constants.Interfaces", fake_interfaces),
+            patch(
+                "litellm.proxy.proxy_cli.start_query_engine_reaper"
+            ) as mock_start_reaper,
+        ):
             ProxyInitializationHelpers._init_granian_server(
                 host="0.0.0.0",
                 port=4000,
@@ -426,6 +431,7 @@ class TestProxyInitializationHelpers:
         assert call_kwargs["interface"] == "asgi"
         assert call_kwargs["websockets"] is True
         assert "runtime_threads" not in call_kwargs
+        mock_start_reaper.assert_called_once()
         mock_server.serve.assert_called_once()
 
     @patch("granian.Granian")
@@ -435,7 +441,10 @@ class TestProxyInitializationHelpers:
         mock_server = MagicMock()
         mock_granian_cls.return_value = mock_server
         fake_interfaces = SimpleNamespace(ASGI="asgi")
-        with patch("granian.constants.Interfaces", fake_interfaces):
+        with (
+            patch("granian.constants.Interfaces", fake_interfaces),
+            patch("litellm.proxy.proxy_cli.start_query_engine_reaper"),
+        ):
             ProxyInitializationHelpers._init_granian_server(
                 host="0.0.0.0",
                 port=4000,
@@ -455,7 +464,10 @@ class TestProxyInitializationHelpers:
         mock_server = MagicMock()
         mock_granian_cls.return_value = mock_server
         fake_interfaces = SimpleNamespace(ASGI="asgi")
-        with patch("granian.constants.Interfaces", fake_interfaces):
+        with (
+            patch("granian.constants.Interfaces", fake_interfaces),
+            patch("litellm.proxy.proxy_cli.start_query_engine_reaper"),
+        ):
             ProxyInitializationHelpers._init_granian_server(
                 host="0.0.0.0",
                 port=4000,

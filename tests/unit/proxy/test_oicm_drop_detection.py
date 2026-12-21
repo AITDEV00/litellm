@@ -644,6 +644,19 @@ def test_routing_strategy_sync_key_set_is_drained_and_capped() -> None:
     assert "self.in_memory_keys_to_update - synced" in sync_src, "successful sync no longer drains the key set"
 
 
+def test_granian_supervisor_starts_query_engine_reaper() -> None:
+    """Granian worker-lifetime recycling must not strand orphaned query engines.
+
+    ``--granian_workers_lifetime`` recycles workers every 12h in prod; each
+    worker's query engine reparents to the supervisor and is only reaped if the
+    supervisor runs the orphan reaper. Without this call, engines accumulate
+    across worker generations until the pod OOMs."""
+    from litellm.proxy.proxy_cli import ProxyInitializationHelpers
+
+    src: Final = inspect.getsource(ProxyInitializationHelpers._init_granian_server)
+    assert "start_query_engine_reaper()" in src, "granian supervisor lost its query-engine reaper"
+
+
 def test_stream_tracer_records_chunk_and_terminal_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.litellm_core_utils import stream_tracer
 

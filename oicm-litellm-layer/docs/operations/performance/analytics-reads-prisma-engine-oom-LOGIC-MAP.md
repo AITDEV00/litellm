@@ -240,7 +240,10 @@ silently OOMing prod again.
 3. **Extra-engine pattern stopped.** The module-cached heavy PrismaClient
    singleton is gone; `_heavy_query_prisma_client()` is now a per-call
    `@asynccontextmanager` that connects on entry and disconnects in a
-   `finally`, so no query-engine subprocess outlives the request.
+   `finally`, so no query-engine subprocess outlives the request. The Granian
+   supervisor now also starts the orphan query-engine reaper so
+   `--granian_workers_lifetime` recycling cannot strand engines across worker
+   generations.
 4. **Defense-in-depth shipped.** `MALLOC_ARENA_MAX=2`,
    `MALLOC_TRIM_THRESHOLD_=65536`, `MALLOC_MMAP_THRESHOLD_=65536` on the
    gateway container env (engines inherit it; shrinks arena sprawl), plus

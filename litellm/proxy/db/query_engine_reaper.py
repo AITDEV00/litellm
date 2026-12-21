@@ -184,10 +184,11 @@ def start_query_engine_reaper() -> threading.Thread | None:
     """Start the reaper daemon thread in the supervisor process.
 
     Must only be called from a process that never hosts the proxy app
-    itself (uvicorn with ``workers > 1``, the gunicorn arbiter): with a
-    single in-process uvicorn worker the query engine is a legitimate
-    direct child and must not be touched. Idempotent: a reaper already
-    running in this process is returned instead of starting a second one.
+    itself (uvicorn with ``workers > 1``, the gunicorn arbiter, the Granian
+    supervisor): with a single in-process uvicorn worker the query engine is a
+    legitimate direct child and must not be touched. Idempotent: a reaper
+    already running in this process is returned instead of starting a second
+    one.
     """
     if not sys.platform.startswith("linux"):
         return None

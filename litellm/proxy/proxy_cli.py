@@ -558,6 +558,7 @@ class ProxyInitializationHelpers:
         elif ssl_certfile_path is not None or ssl_keyfile_path is not None:
             raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
 
+        start_query_engine_reaper()
         Granian(**kwargs).serve()
 
     _init_granian_server = init_granian_server
