@@ -38,8 +38,17 @@ REPORT_NAME: Final = "upstream-merge-verification.json"
 DEFAULT_BUILD_ARGS: Final = "--add-host=codeload.github.com:20.233.83.150"
 BROKER_REBUILD_PREFIXES: Final = (
     "litellm/proxy/mcp_source_broker/",
-    "oicm-litellm-layer/deploy/overlays/dev/mcp-source-broker/",
-    "oicm-litellm-layer/mcp-source-link/",
+    "oicm-litellm-layer/deploy/overlays/dev/mcp-source-broker/Dockerfile",
+)
+SIDECAR_REBUILD_PREFIXES: Final = ("oicm-litellm-layer/mcp-source-link/",)
+CONTROLLER_SOURCE_PREFIXES: Final = (
+    "oicm-litellm-layer/controller/",
+    "oicm-litellm-layer/hooks/",
+)
+CONTROLLER_DEPLOY_PREFIXES: Final = (
+    "oicm-litellm-layer/deploy/dev/discovery-controller-dev.yaml",
+    "oicm-litellm-layer/deploy/dev/oicm-exclusions-dev.yaml",
+    "oicm-litellm-layer/deploy/oicm/sources.yaml",
 )
 
 
@@ -318,23 +327,9 @@ def verify(
         report["gateway_pod_image_id_before"] = gateway_pod_image_before
 
         changed = _changed_paths(repo, previous_report, head)
-        rebuild_sidecar = _needs_rebuild(
-            changed,
-            (
-                "oicm-litellm-layer/mcp-source-link/",
-                "oicm-litellm-layer/deploy/overlays/dev/mcp-source-broker/source-link-patch.yaml",
-            ),
-        )
-        rebuild_controller = _needs_rebuild(
-            changed,
-            (
-                "oicm-litellm-layer/controller/",
-                "oicm-litellm-layer/hooks/",
-                "oicm-litellm-layer/deploy/dev/discovery-controller-dev.yaml",
-                "oicm-litellm-layer/deploy/dev/oicm-exclusions-dev.yaml",
-                "oicm-litellm-layer/deploy/oicm/sources.yaml",
-            ),
-        )
+        rebuild_sidecar = _needs_rebuild(changed, SIDECAR_REBUILD_PREFIXES)
+        rebuild_controller = _needs_rebuild(changed, CONTROLLER_SOURCE_PREFIXES)
+        deploy_controller = _needs_rebuild(changed, CONTROLLER_DEPLOY_PREFIXES)
 
         make_env = env.copy()
         make_env.setdefault("LITELLM_SRC_BUILD_ARGS", DEFAULT_BUILD_ARGS)
@@ -421,6 +416,14 @@ def verify(
                 cwd=repo,
                 env=make_env,
                 timeout=1800,
+            )[-1000:]
+        elif deploy_controller:
+            report["controller_config_apply"] = _must(
+                "controller manifest apply",
+                ["make", "-C", str(layer), "dev-controller"],
+                cwd=repo,
+                env=make_env,
+                timeout=600,
             )[-1000:]
         report["controller_ready"] = _must(
             "controller rollout status",

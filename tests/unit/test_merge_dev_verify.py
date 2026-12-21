@@ -38,3 +38,34 @@ def test_broker_is_reused_when_digest_and_source_are_unchanged() -> None:
         )
         is None
     )
+
+
+def test_manifest_pin_updates_do_not_trigger_image_rebuilds() -> None:
+    assert (
+        merge_dev_verify._needs_rebuild(
+            {"oicm-litellm-layer/deploy/overlays/dev/mcp-source-broker/broker.yaml"},
+            merge_dev_verify.BROKER_REBUILD_PREFIXES,
+        )
+        is False
+    )
+    assert (
+        merge_dev_verify._needs_rebuild(
+            {"oicm-litellm-layer/deploy/overlays/dev/mcp-source-broker/source-link-patch.yaml"},
+            merge_dev_verify.SIDECAR_REBUILD_PREFIXES,
+        )
+        is False
+    )
+    assert (
+        merge_dev_verify._needs_rebuild(
+            {"oicm-litellm-layer/deploy/dev/discovery-controller-dev.yaml"},
+            merge_dev_verify.CONTROLLER_SOURCE_PREFIXES,
+        )
+        is False
+    )
+    assert (
+        merge_dev_verify._needs_rebuild(
+            {"oicm-litellm-layer/deploy/dev/discovery-controller-dev.yaml"},
+            merge_dev_verify.CONTROLLER_DEPLOY_PREFIXES,
+        )
+        is True
+    )
