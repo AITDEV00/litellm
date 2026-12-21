@@ -5,7 +5,8 @@
 > structured state, multi-question fan-out, and image inputs.
 > Responses below were captured from the production gateway on 2026-12-18, or
 > marked as local-gateway verification against the active pod, and are shown as
-> returned.
+> returned. Image forwarding was re-verified through the production gateway on
+> 2026-12-21.
 >
 > **Related docs**: [GATEWAY_GUIDE.md](GATEWAY_GUIDE.md) (gateway auth), the
 > [model card](https://huggingface.co/MachinePulseAI/karpo-decision-31B) and
@@ -323,19 +324,19 @@ silently:
 |---|---|
 | `image_url` part inside `state` (for example `state.viewport_screenshot`) or inside a question's `instructions` or `criteria` | **yes** (verified, pod log `images: 1`) |
 | `state` as a JSON object or array | **yes** |
-| top-level `images` array on `/v1/systemone` | **yes** after the gateway image fix; local-gateway verification against the active pod returned 764 input tokens and `left_color: red` at 0.999769, matching the direct pod |
-| `/v1/decisions` `input_image` content part | **yes** after the gateway image fix; local-gateway verification returned `left_color: red` at 0.999848 on 670 input tokens |
+| top-level `images` array on `/v1/systemone` | **yes**; verified on the production gateway on 2026-12-21, returning 759 input tokens and `left_color: red` at 0.999758 |
+| `/v1/decisions` `input_image` content part | **yes**; verified on the production gateway, returning `left_color: red` at 0.999758 on 759 input tokens |
 | top-level `assets` map on `/v1/systemone` | no, silently dropped by the gateway (the pod itself accepts assets at 764 input tokens, but `supports_assets` is false) |
 | `/v1/decisions` `input_json` content part | no, silently dropped |
 
-The image forwarding above was verified on 2026-12-21 with a local LiteLLM
-gateway running this branch against the port-forwarded active pod; the production
-gateway needs the updated gateway image before the same calls show top-level
-`images` or `input_image`
+The image forwarding above was verified through the production gateway on
+2026-12-21 after the `jya0-v1.108.33` rollout, and earlier through a local gateway
+built from this branch against the active pod. `state` `image_url` on production
+returned 764 input tokens and `left_color: red` at 0.999692
 
 For structured facts or images, use `/v1/systemone` with `state` (images in
-`state` remain valid); after the gateway image fix you can also send images as
-top-level `images` or as `/v1/decisions` `input_image`. For `/v1/decisions`,
+`state` remain valid); the gateway also forwards images as top-level `images` or
+as `/v1/decisions` `input_image`. For `/v1/decisions`,
 send plain text `input` (or text message parts) and put structured facts in that
 text; an `input_json` part returns 200 but the JSON never reaches the model
 

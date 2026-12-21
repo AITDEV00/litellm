@@ -193,9 +193,11 @@ The gateway forwards top-level `images` on `/v1/systemone` and `input_image` on
 prefix, so every `noul`, `choice` and `score` question sees them. Remote http(s)
 URLs are fetched and inlined by LiteLLM
 
-Verified on 2026-12-21 with a local LiteLLM gateway running this branch against
-the port-forwarded active d3-turbo pod. The production gateway needs the updated
-gateway image before the same calls show image input
+Verified on 2026-12-21 through the production gateway after the `jya0-v1.108.33`
+rollout: `example-panda.jpg` returned 200 on 1,195 input tokens with
+`animal: 0.944068` and `kind: panda` at 0.757129 confidence. The same request was
+also verified earlier through a local gateway built from this branch against the
+active pod
 
 ```bash
 python3 - <<'PY'
@@ -265,8 +267,8 @@ Verified before and after the image-forwarding fix:
 
 | Where you put the data | Reaches d3-turbo? | Evidence |
 |---|---|---|
-| `images` list on `/v1/systemone` (data URL or `{content_type, base64}`) | **yes**, after the fix | Before the fix, with and without `images` returned identical answers and `input_tokens: 153`; after the fix, `example-panda.jpg` returned 1,195 input tokens and the correct panda answer |
-| `/v1/decisions` `input_image` part | **yes**, after the fix | After the fix, panda input returned `animal: 0.945055` and `kind: panda` on 1,189 input tokens |
+| `images` list on `/v1/systemone` (data URL or `{content_type, base64}`) | **yes**, verified on prod | Before the fix, with and without `images` returned identical answers and `input_tokens: 153`; after the fix, `example-panda.jpg` returned 1,195 input tokens on the production gateway with `animal: 0.944068` and `kind: panda` at 0.757129 |
+| `/v1/decisions` `input_image` part | **yes**, verified on prod | Production gateway returned `animal: 0.944068` and `kind: panda` at 0.757129 on 1,195 input tokens |
 | `assets` map on `/v1/systemone` | no, silently dropped | The same images-in-options request with and without `assets` returned identical answers and `input_tokens: 111`; Flide d3 ignores assets |
 | `videos` on `/v1/systemone` with a `noul` question | no, silently dropped | Returned 200 on 95 input tokens from the text-only state; when videos reach Flide d3 it returns 422 `d3: videos are not supported yet` |
 | `box` question alone on `/v1/systemone` | no, rejected | 400 `hosted_vllm does not support parameters: ['box questions'], ... dropping them leaves no questions to answer` |
@@ -323,7 +325,7 @@ Live response (measured 0.29 s, 232 input tokens):
 In this format `choices` entries are objects with `value` and optional
 `description`, not bare strings, and `levels` entries are objects with `label`
 and optional `description`. Sending bare strings returns a 400 validation error
-before the pod is called. `input_image` is forwarded after the gateway image fix;
+before the pod is called. `input_image` is forwarded (verified on prod);
 `input_json` and `track` are not usable paths for this model through the gateway
 
 ## Limits

@@ -1,11 +1,10 @@
 # Deploy folder: what is here, and the state it describes
 
-State prepared for the **jya0-v1.108.33** production release (2026-12-21),
-before that release is applied. Live prod still runs the preceding release
-until the gated rollout; this file records what the manifests say, how they are
-applied, and the parts that are not obvious from reading them. When live and
-these files disagree, live wins and one of them is wrong; find out which before
-changing anything.
+State of the **jya0-v1.108.33** release (2026-12-21), rolled out to dev and
+prod. This file records what the manifests say, how they are applied, and the
+parts that are not obvious from reading them. When live and these files
+disagree, live wins and one of them is wrong; find out which before changing
+anything.
 
 ## Layout
 
