@@ -133,6 +133,28 @@ models:
                 - Critical
         expect: systemone_answers
 
+  - id: d3-turbo
+    model: vllm-sr/d3-turbo
+    guides: []
+    surfaces:
+      - kind: systemone
+        path: /v1/systemone
+        request:
+          state: "Checkout has been failing for every customer for the last hour."
+          questions:
+            urgent:
+              type: noul
+              instructions: "Is this support request urgent?"
+            severity:
+              type: score
+              instructions: "How severe is the customer impact?"
+              criteria:
+                - No impact
+                - Minor
+                - Major
+                - Critical
+        expect: systemone_answers
+
   - id: paddleocr-vl
     model: PaddlePaddle/PaddleOCR-VL-1.6
     guides:
