@@ -298,10 +298,12 @@ but the wheelhouse install path no longer exists.
 `_DeploymentInFlightLedger` moved to
 `litellm/integrations/prometheus_helpers/deployment_in_flight.py` and is still
 wired (`self._deployment_in_flight_ledger`, `_release_deployment_in_flight`).
-The router strategy-task leak fix keeps all three parts: the
+The router strategy-task leak fix keeps the
 `routing_args_updated` rebuild guard, `cancel_sync_task`, and `selector.retire()`
-at `router.py:1780`. The premium check moved from an inline `_is_premium` to an
-injected `license_verifier: LicenseCheck`.
+at `router.py:1780`, and the sync key set is drained after each successful pass
+and capped at `ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX`. `test_oicm_drop_detection.py`
+pins the guard, retirement, drain, and cap. The premium check moved from an
+inline `_is_premium` to an injected `license_verifier: LicenseCheck`.
 
 ### Follow-up 2026-12-21
 

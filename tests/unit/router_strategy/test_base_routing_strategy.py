@@ -128,8 +128,9 @@ async def test_sync_in_memory_spend_with_redis(base_strategy, mock_dual_cache):
         for call in set_cache_calls
     )
 
-    # Verify cache keys still exist
-    assert len(base_strategy.in_memory_keys_to_update) == 1
+    # A successful sync consumes the keys it processed; keys added concurrently
+    # or left behind by a failed pass survive for the next tick.
+    assert len(base_strategy.in_memory_keys_to_update) == 0
 
 
 @pytest.mark.asyncio
@@ -147,6 +148,23 @@ async def test_cache_keys_management(base_strategy):
     # Test resetting cache keys
     base_strategy.reset_in_memory_keys_to_update()
     assert len(base_strategy.get_in_memory_keys_to_update()) == 0
+
+
+@pytest.mark.asyncio
+async def test_key_set_survives_failed_sync_and_caps_at_limit(base_strategy, mock_dual_cache):
+    from litellm.constants import ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX
+
+    base_strategy.in_memory_keys_to_update = {"key1"}
+    mock_dual_cache.in_memory_cache.async_batch_get_cache.side_effect = RuntimeError("redis down")
+
+    await base_strategy._sync_in_memory_spend_with_redis()
+
+    assert "key1" in base_strategy.in_memory_keys_to_update
+
+    for i in range(ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX + 5):
+        base_strategy.add_to_in_memory_keys_to_update(f"key{i}")
+
+    assert len(base_strategy.in_memory_keys_to_update) <= ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX
 
 
 @pytest.mark.asyncio

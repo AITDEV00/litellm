@@ -11,7 +11,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_cache import RedisPipelineIncrementOperation, log_redis_failure
-from litellm.constants import DEFAULT_REDIS_SYNC_INTERVAL
+from litellm.constants import DEFAULT_REDIS_SYNC_INTERVAL, ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX
 
 
 class BaseRoutingStrategy(ABC):
@@ -169,6 +169,8 @@ class BaseRoutingStrategy(ABC):
             self.redis_increment_operation_queue = []
 
     def add_to_in_memory_keys_to_update(self, key: str):
+        if len(self.in_memory_keys_to_update) >= ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX:
+            return
         self.in_memory_keys_to_update.add(key)
 
     def get_key_pattern_to_sync(self) -> str | None:
@@ -243,6 +245,9 @@ class BaseRoutingStrategy(ABC):
                 #     os._exit(1)
                 #     raise Exception(f"Redis is behind in-memory cache for key: {key}. This should not happen, since we should be updating redis with in-memory cache.")
                 await self.dual_cache.in_memory_cache.async_set_cache(key=key, value=merged)
+
+            synced: Final = frozenset(cache_keys_list)
+            self.in_memory_keys_to_update = self.in_memory_keys_to_update - synced
 
         except Exception as e:
             verbose_router_logger.exception("Error syncing in-memory cache with Redis: %s", e)

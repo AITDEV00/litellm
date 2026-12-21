@@ -626,6 +626,24 @@ def test_heavy_query_client_is_per_call_not_cached() -> None:
         )
 
 
+def test_routing_strategy_sync_key_set_is_drained_and_capped() -> None:
+    """The per-minute routing key set must drain after a successful sync and stay capped.
+
+    BaseRoutingStrategy adds every rpm/tpm key it touches to
+    ``in_memory_keys_to_update``. Without draining, each 0.1s sync pass
+    re-reads every key seen for the selector's lifetime; without the cap, a
+    failing sync (Redis down) can grow it without bound."""
+    from litellm.constants import ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX
+    from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
+
+    assert ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX > 0
+    add_src: Final = inspect.getsource(BaseRoutingStrategy.add_to_in_memory_keys_to_update)
+    assert "ROUTING_STRATEGY_IN_MEMORY_KEYS_MAX" in add_src, "key set lost its cap"
+    sync_src: Final = inspect.getsource(BaseRoutingStrategy._sync_in_memory_spend_with_redis)
+    assert "frozenset(cache_keys_list)" in sync_src, "sync no longer snapshots the keys it processed"
+    assert "self.in_memory_keys_to_update - synced" in sync_src, "successful sync no longer drains the key set"
+
+
 def test_stream_tracer_records_chunk_and_terminal_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.litellm_core_utils import stream_tracer
 
