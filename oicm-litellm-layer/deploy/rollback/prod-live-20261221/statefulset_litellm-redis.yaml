@@ -1,0 +1,157 @@
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app: litellm-redis
+  name: litellm-redis
+  namespace: redis
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  podManagementPolicy: OrderedReady
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: litellm-redis
+  serviceName: litellm-redis
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/restartedAt: '2026-07-07T16:21:34+04:00'
+      labels:
+        app: litellm-redis
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - /bin/bash
+        - -ec
+        - "export REDIS_PASSWORD=\"$(< $REDIS_PASSWORD_FILE)\"\nexec redis-server\
+          \ \\\n  --port \"$REDIS_PORT\" \\\n  --requirepass \"$REDIS_PASSWORD\" \\\
+          \n  --include /opt/bitnami/redis/mounted-etc/redis.conf\n"
+        env:
+        - name: REDIS_REPLICATION_MODE
+          value: master
+        - name: ALLOW_EMPTY_PASSWORD
+          value: 'no'
+        - name: REDIS_PASSWORD_FILE
+          value: /opt/bitnami/redis/secrets/redis-password
+        - name: REDIS_TLS_ENABLED
+          value: 'no'
+        - name: REDIS_PORT
+          value: '6379'
+        image: docker.io/bitnamilegacy/redis:7.4.3-debian-12-r0
+        imagePullPolicy: IfNotPresent
+        livenessProbe:
+          exec:
+            command:
+            - /bin/bash
+            - -ec
+            - 'export REDIS_PASSWORD="$(< $REDIS_PASSWORD_FILE)"
+
+              export REDISCLI_AUTH="$REDIS_PASSWORD"
+
+              redis-cli -h localhost -p "$REDIS_PORT" ping
+
+              '
+          failureThreshold: 3
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 5
+        name: redis
+        ports:
+        - containerPort: 6379
+          name: redis
+          protocol: TCP
+        readinessProbe:
+          exec:
+            command:
+            - /bin/bash
+            - -ec
+            - 'export REDIS_PASSWORD="$(< $REDIS_PASSWORD_FILE)"
+
+              export REDISCLI_AUTH="$REDIS_PASSWORD"
+
+              redis-cli -h localhost -p "$REDIS_PORT" ping
+
+              '
+          failureThreshold: 3
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 3
+        resources:
+          limits:
+            cpu: '1'
+            memory: 1Gi
+          requests:
+            cpu: 200m
+            memory: 512Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsGroup: 1001
+          runAsNonRoot: true
+          runAsUser: 1001
+          seccompProfile:
+            type: RuntimeDefault
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /opt/bitnami/redis/secrets/
+          name: redis-password
+          readOnly: true
+        - mountPath: /opt/bitnami/redis/mounted-etc
+          name: config
+          readOnly: true
+        - mountPath: /data
+          name: redis-data
+        - mountPath: /tmp
+          name: tmp
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: redis-password
+        secret:
+          defaultMode: 420
+          items:
+          - key: password
+            path: redis-password
+          secretName: litellm-redis-password
+      - configMap:
+          defaultMode: 420
+          name: litellm-redis-config
+        name: config
+      - emptyDir: {}
+        name: tmp
+  updateStrategy:
+    rollingUpdate:
+      partition: 0
+    type: RollingUpdate
+  volumeClaimTemplates:
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      name: redis-data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 5Gi
+      storageClassName: longhorn-rwx-crypto-retain
+      volumeMode: Filesystem
+    status:
+      phase: Pending

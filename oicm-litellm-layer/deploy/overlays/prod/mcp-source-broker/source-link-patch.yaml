@@ -8,7 +8,7 @@ spec:
     spec:
       containers:
         - name: source-link
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/mcp-source-link-worker:jya0-v1.108.5-prod@sha256:ce3c214c205b32aaa34010fff1466ef9f8b790c7e45fc27f836d9c2b9091242c
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/mcp-source-link-worker:jya0-v1.108.33-prod@sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c
           imagePullPolicy: Always
           command: ["/source-link", "worker"]
           env:

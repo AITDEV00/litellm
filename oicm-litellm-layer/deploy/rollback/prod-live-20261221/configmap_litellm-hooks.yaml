@@ -1,0 +1,239 @@
+---
+apiVersion: v1
+data:
+  keda_metrics.py: "\"\"\"\nKEDA Metrics Callback \u2014 emits ml_model_concurrent_requests\
+    \ Prometheus gauge.\n\nThis is Component #4 of the OICM\u2192LiteLLM integration\
+    \ layer.\nIt plugs into LiteLLM via `litellm_settings.callbacks` in config.yaml.\n\
+    \nHow it works:\n1. On each incoming request (log_pre_api_call): increment gauge\n\
+    2. On each completed request (async_log_success_event): decrement gauge\n3. On\
+    \ each failed request (async_log_failure_event): decrement gauge\n4. The gauge\
+    \ is exposed on LiteLLM's /metrics endpoint alongside other Prometheus metrics\n\
+    \nKEDA integration:\n  The existing KEDA ScaledObject for 0f8674c2 (MinerU) uses:\n\
+    \    sum(ml_model_concurrent_requests{model_id=\"<uuid>\"})\n\n  This callback\
+    \ emits the exact same metric name and label, so the existing\n  KEDA ScaledObject\
+    \ continues to work without modification.\n\nModel ID resolution:\n  LiteLLM uses\
+    \ model_name (e.g., \"Qwen/Qwen3-Next-80B-A3B-Instruct\") internally,\n  but KEDA\
+    \ uses the OICM UUID (e.g., \"0f8674c2-5fb8-43c7-bf2d-a6e5db2c0ff4\").\n  We resolve\
+    \ model_name \u2192 oicm_uuid from the model_info metadata stored by\n  the discovery\
+    \ controller.\n\"\"\"\n\nimport logging\nfrom typing import Optional\n\nfrom litellm.integrations.custom_logger\
+    \ import CustomLogger\n\nlogger = logging.getLogger(\"oicm-keda\")\n\n# \u2500\
+    \u2500\u2500 Prometheus gauge \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\ntry:\n    from prometheus_client\
+    \ import Gauge\n\n    CONCURRENT_REQUESTS = Gauge(\n        \"ml_model_concurrent_requests\"\
+    ,\n        \"Number of concurrent requests currently being processed\",\n    \
+    \    [\"model_id\"],\n    )\n    PROMETHEUS_AVAILABLE = True\nexcept ImportError:\n\
+    \    logger.warning(\"prometheus_client not installed, KEDA metrics disabled\"\
+    )\n    PROMETHEUS_AVAILABLE = False\n\n\n# \u2500\u2500\u2500 Model name \u2192\
+    \ OICM UUID resolution \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\n\n# Cache: model_name \u2192 oicm_uuid\n# Populated from model_info metadata\
+    \ (set by discovery controller)\n_uuid_cache: dict = {}\n\n\ndef _resolve_uuid(model_name:\
+    \ str, kwargs: dict) -> Optional[str]:\n    \"\"\"\n    Resolve a LiteLLM model_name\
+    \ to an OICM UUID.\n\n    Strategy:\n    1. Check the kwargs metadata (litellm_params.model_info.oicm_uuid)\n\
+    \    2. Check the in-memory cache\n    3. Return None if not found (gauge won't\
+    \ be emitted)\n    \"\"\"\n    # Try from kwargs metadata. At pre-call time (log_pre_api_call)\
+    \ the\n    # routing metadata lives under litellm_params.metadata; post-call events\n\
+    \    # also surface it at the top level. Check both shapes.\n    litellm_params\
+    \ = kwargs.get(\"litellm_params\", {}) or {}\n    metadata = kwargs.get(\"metadata\"\
+    ) or litellm_params.get(\"metadata\") or {}\n    model_info = metadata.get(\"\
+    model_info\", {}) or {}\n    oicm_uuid = model_info.get(\"oicm_uuid\")\n    if\
+    \ oicm_uuid:\n        _uuid_cache[model_name] = oicm_uuid\n        return oicm_uuid\n\
+    \n    # Try cache\n    if model_name in _uuid_cache:\n        return _uuid_cache[model_name]\n\
+    \n    return None\n\n\ndef _get_model_id(kwargs: dict) -> Optional[str]:\n   \
+    \ \"\"\"Get the model identifier for KEDA labeling.\"\"\"\n    # The model field\
+    \ in kwargs could be the litellm model name or the model_name\n    model = kwargs.get(\"\
+    model\", \"\")\n\n    # Strip the \"hosted_vllm/\" prefix if present\n    if model.startswith(\"\
+    hosted_vllm/\"):\n        model = model[len(\"hosted_vllm/\"):]\n\n    # Try to\
+    \ resolve to OICM UUID\n    uuid = _resolve_uuid(model, kwargs)\n    if uuid:\n\
+    \        return uuid\n\n    # Fallback: use the model name as-is\n    return model\n\
+    \n\n# \u2500\u2500\u2500 Callback \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\n\nclass KEDAMetricsCallback(CustomLogger):\n    \"\"\"\n \
+    \   Custom callback that emits ml_model_concurrent_requests for KEDA.\n\n    Register\
+    \ in config.yaml:\n\n        litellm_settings:\n          callbacks:\n       \
+    \     - hooks.keda_metrics.KEDAMetricsCallback\n    \"\"\"\n\n    def log_pre_api_call(self,\
+    \ model, messages, kwargs):\n        \"\"\"Increment concurrent requests gauge\
+    \ before the API call.\n\n        Upstream invokes the synchronous pre-call hook,\
+    \ not the async one, so\n        this must stay sync or the gauge is never incremented\
+    \ and only ever\n        decrements.\n        \"\"\"\n        if not PROMETHEUS_AVAILABLE:\n\
+    \            return\n\n        model_id = _get_model_id(kwargs)\n        if model_id:\n\
+    \            try:\n                CONCURRENT_REQUESTS.labels(model_id=model_id).inc()\n\
+    \                logger.debug(f\"KEDA inc: model_id={model_id}\")\n          \
+    \  except Exception as e:\n                logger.error(f\"KEDA inc error for\
+    \ {model_id}: {e}\")\n\n    async def async_log_success_event(self, kwargs, response_obj,\
+    \ start_time, end_time):\n        \"\"\"Decrement concurrent requests gauge on\
+    \ success.\"\"\"\n        if not PROMETHEUS_AVAILABLE:\n            return\n\n\
+    \        model_id = _get_model_id(kwargs)\n        if model_id:\n            try:\n\
+    \                CONCURRENT_REQUESTS.labels(model_id=model_id).dec()\n       \
+    \         logger.debug(f\"KEDA dec (success): model_id={model_id}\")\n       \
+    \     except Exception as e:\n                logger.error(f\"KEDA dec error for\
+    \ {model_id}: {e}\")\n\n    async def async_log_failure_event(self, kwargs, response_obj,\
+    \ start_time, end_time):\n        \"\"\"Decrement concurrent requests gauge on\
+    \ failure.\"\"\"\n        if not PROMETHEUS_AVAILABLE:\n            return\n\n\
+    \        model_id = _get_model_id(kwargs)\n        if model_id:\n            try:\n\
+    \                CONCURRENT_REQUESTS.labels(model_id=model_id).dec()\n       \
+    \         logger.debug(f\"KEDA dec (failure): model_id={model_id}\")\n       \
+    \     except Exception as e:\n                logger.error(f\"KEDA dec error for\
+    \ {model_id}: {e}\")\n\n    async def async_log_stream_event(self, kwargs, response_obj,\
+    \ start_time, end_time):\n        \"\"\"No-op for streaming events, which are\
+    \ tracked at request level.\"\"\"\n        pass\n\n\n# The config loader resolves\
+    \ dotted callback paths to attributes, so it needs\n# a module-level instance,\
+    \ not the bare class (same convention as\n# priority_bridge).\nkeda_metrics =\
+    \ KEDAMetricsCallback()\n"
+  priority_bridge.py: "import logging\nfrom typing import Optional, Union\n\nimport\
+    \ litellm\nfrom litellm.integrations.custom_logger import CustomLogger\nfrom litellm.caching\
+    \ import DualCache\nfrom litellm.proxy._types import UserAPIKeyAuth\nfrom litellm.proxy.hooks.dynamic_rate_limiter_v3_htb\
+    \ import htb_priority\nfrom litellm.types.utils import CallTypesLiteral\n\nlogger\
+    \ = logging.getLogger(\"oicm-priority-bridge\")\n\n_CHAT_CALL_TYPES: frozenset[str]\
+    \ = frozenset({\"completion\", \"acompletion\"})\n\n\nclass PriorityBridge(CustomLogger):\n\
+    \n    async def async_pre_call_hook(\n        self,\n        user_api_key_dict:\
+    \ UserAPIKeyAuth,\n        cache: DualCache,\n        data: dict,\n        call_type:\
+    \ CallTypesLiteral,\n    ) -> Optional[Union[Exception, str, dict]]:\n       \
+    \ body_fields_map = litellm.priority_body_fields\n        if not body_fields_map:\n\
+    \            return None\n\n        if call_type not in _CHAT_CALL_TYPES:\n  \
+    \          return None\n\n        htb_prio = htb_priority.get()\n        if htb_prio\
+    \ is None:\n            return None\n\n        body_fields = body_fields_map.get(htb_prio)\n\
+    \        if not body_fields:\n            return None\n\n        extra_body =\
+    \ data.get(\"extra_body\") or {}\n        extra_body.update(body_fields)\n   \
+    \     data[\"extra_body\"] = extra_body\n\n        logger.debug(\n           \
+    \ \"Injected priority body fields for htb_priority=%s: %s\",\n            htb_prio,\n\
+    \            list(body_fields.keys()),\n        )\n\n        return data\n\n\n\
+    priority_bridge = PriorityBridge()\n"
+  switchyard_forward_auth.py: "\"\"\"Restore the caller's own gateway credential onto\
+    \ Switchyard-bound requests.\n\n`adeo/auto` is a normal LiteLLM deployment pointing\
+    \ at an in-cluster Switchyard.\nSwitchyard's routes answer by calling back into\
+    \ this same gateway for a\nconcrete child model, and its `llm_client` sets `forward_auth\
+    \ = true`, so it\nreplays whatever credential arrived on the request it was given.\
+    \ That is what\nkeeps the child call billed to the originating caller instead\
+    \ of a router\nservice identity.\n\nLiteLLM does not put the caller's raw bearer\
+    \ on the outbound request. It\nauthenticates the caller and then substitutes nothing:\
+    \ the outbound headers come\nfrom the deployment's `extra_headers`, and the deployment\
+    \ deliberately has no\n`api_key` and no static `Authorization`, so it cannot substitute\
+    \ a service key.\nThis hook is the one place that supplies the credential, and\
+    \ it copies the header\nthe caller actually sent.\n\nScope is an exact allowlist,\
+    \ not a prefix. A prefix match on `adeo/auto` would\nsilently also cover future\
+    \ groups such as `adeo/auto-expensive`, forwarding a\ncaller credential to a model\
+    \ nobody vetted for that behaviour. Literal set\nmembership means a new route\
+    \ has to be added here deliberately and reviewed.\nEvery other model group passes\
+    \ through untouched, so no other provider ever\nreceives a forwarded header it\
+    \ did not ask for.\n\nThe hook never writes a token into metadata, the request\
+    \ body, tags, cache keys,\nor model selection. It only rewrites the outbound header\
+    \ map, which LiteLLM\nalready treats as secret and redacts in logs.\n\nSession\
+    \ identity: Switchyard's stage_cascade keys tier holds and per-session\nstate\
+    \ on `x-switchyard-session-id`, so a caller that never gets one there is\nstateless\
+    \ to the router and pays a judge consult on every turn. Callers that\nsend `x-litellm-session-id`\
+    \ are mapped as before. Callers that only send a\nvendor-less `x-session-id` (opencode)\
+    \ fall back to that header; it is also\nforwarded verbatim so the child gateway\
+    \ call re-adopts the same id and the\nparent and child spend rows share one session.\n\
+    \"\"\"\n\nfrom typing import Final\n\nfrom litellm.integrations.custom_logger\
+    \ import CustomLogger\n\n_ROUTE_MODEL_GROUPS: Final = frozenset(\n    {\n    \
+    \    \"adeo/auto\",\n    }\n)\n\n_AUTHORIZATION: Final = \"authorization\"\n_CONTENT_TYPE:\
+    \ Final = \"content-type\"\n_JSON_CONTENT_TYPE: Final = \"application/json\"\n\
+    _STREAM_SESSION: Final = \"x-litellm-session-id\"\n_CALLER_SESSION: Final = \"\
+    x-session-id\"\n_LITELLM_TRACE: Final = \"x-litellm-trace-id\"\n_SWITCHYARD_SESSION:\
+    \ Final = \"x-switchyard-session-id\"\n_SWITCHYARD_TURN: Final = \"x-switchyard-turn-id\"\
+    \n_SWITCHYARD_REQUEST: Final = \"x-switchyard-request-id\"\n\n_CORRELATION: Final\
+    \ = frozenset(\n    {\n        \"traceparent\",\n        \"tracestate\",\n   \
+    \     \"baggage\",\n        \"x-request-id\",\n        _STREAM_SESSION,\n    \
+    \    _CALLER_SESSION,\n        _LITELLM_TRACE,\n        _SWITCHYARD_SESSION,\n\
+    \        _SWITCHYARD_TURN,\n        _SWITCHYARD_REQUEST,\n    }\n)\n\n_HOP_BY_HOP:\
+    \ Final = frozenset(\n    {\n        \"connection\",\n        \"keep-alive\",\n\
+    \        \"proxy-authenticate\",\n        \"te\",\n        \"trailer\",\n    \
+    \    \"transfer-encoding\",\n        \"upgrade\",\n    }\n)\n\n_GATEWAY_OWNED:\
+    \ Final = frozenset(\n    {\n        \"host\",\n        \"content-length\",\n\
+    \        \"cookie\",\n        \"x-litellm-api-key\",\n        \"x-litellm-api-key-header\"\
+    ,\n        \"proxy-authorization\",\n    }\n)\n\n_BEARER_PREFIX: Final = \"bearer\
+    \ \"\n\n\nclass SwitchyardForwardAuth(CustomLogger):\n    \"\"\"Copies the caller\
+    \ bearer onto the Switchyard route groups and nothing else.\"\"\"\n\n    async\
+    \ def async_pre_call_deployment_hook(\n        self, kwargs: dict[str, object],\
+    \ call_type: object\n    ) -> dict[str, object] | None:\n        model_group =\
+    \ _model_group(kwargs)\n        if model_group not in _ROUTE_MODEL_GROUPS:\n \
+    \           return None\n\n        inbound = _inbound_headers(kwargs)\n      \
+    \  credential = _bearer(inbound)\n        if credential is None:\n           \
+    \ raise ValueError(\n                f\"{model_group} requires an authenticated\
+    \ caller: no bearer \"\n                \"credential was available to forward\
+    \ to the router\"\n            )\n\n        forwarded = {\n            name: value\
+    \ for name, value in inbound.items() if name in _CORRELATION\n        }\n    \
+    \    session = forwarded.get(_STREAM_SESSION) or forwarded.get(_CALLER_SESSION)\n\
+    \        if session and _SWITCHYARD_SESSION not in forwarded:\n            forwarded[_SWITCHYARD_SESSION]\
+    \ = session\n        trace = forwarded.get(_LITELLM_TRACE)\n        if trace and\
+    \ _SWITCHYARD_REQUEST not in forwarded:\n            forwarded[_SWITCHYARD_REQUEST]\
+    \ = trace\n\n        keep = {\n            name: value\n            for name,\
+    \ value in _without_credentials(_outbound_extra_headers(kwargs)).items()\n   \
+    \         if name not in _HOP_BY_HOP and name not in _GATEWAY_OWNED\n        }\n\
+    \        # The outbound header map is replaced wholesale, so the body's content\n\
+    \        # type has to be restated or the upstream rejects the request as not\
+    \ JSON.\n        outbound = {\n            _CONTENT_TYPE: _JSON_CONTENT_TYPE,\n\
+    \            **keep,\n            **forwarded,\n            _AUTHORIZATION: credential,\n\
+    \        }\n\n        return {\n            key: value for key, value in kwargs.items()\
+    \ if key != \"secret_fields\"\n        } | {\"extra_headers\": outbound}\n\n\n\
+    def _model_group(kwargs: dict[str, object]) -> str | None:\n    for metadata_key\
+    \ in (\"metadata\", \"litellm_metadata\"):\n        metadata = kwargs.get(metadata_key)\n\
+    \        if not isinstance(metadata, dict):\n            continue\n        model_group\
+    \ = metadata.get(\"model_group\")\n        if isinstance(model_group, str) and\
+    \ model_group:\n            return model_group\n    return None\n\n\ndef _inbound_headers(kwargs:\
+    \ dict[str, object]) -> dict[str, str]:\n    \"\"\"Lower-cased caller headers,\
+    \ so lookups and comparisons are case-insensitive.\"\"\"\n    secret_fields =\
+    \ kwargs.get(\"secret_fields\")\n    if not isinstance(secret_fields, dict):\n\
+    \        return {}\n    raw = secret_fields.get(\"raw_headers\")\n    if not isinstance(raw,\
+    \ dict):\n        return {}\n    return {\n        str(name).lower(): value\n\
+    \        for name, value in raw.items()\n        if isinstance(value, str) and\
+    \ value\n    }\n\n\ndef _outbound_extra_headers(kwargs: dict[str, object]) ->\
+    \ dict[str, str]:\n    extra_headers = kwargs.get(\"extra_headers\")\n    if not\
+    \ isinstance(extra_headers, dict):\n        return {}\n    return {str(name):\
+    \ str(value) for name, value in extra_headers.items() if isinstance(value, str)}\n\
+    \n\ndef _without_credentials(headers: dict[str, str]) -> dict[str, str]:\n   \
+    \ \"\"\"Drop any static Authorization the deployment may carry.\n\n    `extra_headers`\
+    \ is deployment config, so a stale `Authorization` or gateway\n    key there would\
+    \ compete with the caller's own credential. Neither may\n    survive into the\
+    \ merged map.\n    \"\"\"\n    return {\n        name.lower(): value\n       \
+    \ for name, value in headers.items()\n        if name.lower()\n        not in\
+    \ {_AUTHORIZATION, \"x-litellm-api-key\", \"x-litellm-api-key-header\"}\n    }\n\
+    \n\ndef _bearer(inbound: dict[str, str]) -> str | None:\n    \"\"\"Extract the\
+    \ token from a well-formed `Bearer <token>` header.\n\n    Only `Bearer` followed\
+    \ by a single non-whitespace token is accepted. Every\n    other shape is malformed\
+    \ rather than authenticated, so it returns None and\n    the caller fails closed\
+    \ with no service-key fallback:\n\n    - no header, or an empty/whitespace-only\
+    \ one\n    - a bare token with no scheme (`sk-abc`), whose scheme we would be\
+    \ guessing\n    - `Bearer` with nothing after it, or with only whitespace\n  \
+    \  - any other scheme (`Basic ...`, `Token ...`)\n    - a token that itself contains\
+    \ whitespace, which no bearer token may\n    \"\"\"\n    credential = inbound.get(_AUTHORIZATION,\
+    \ \"\").strip()\n    if not credential:\n        return None\n    scheme, separator,\
+    \ token = credential.partition(\" \")\n    if not separator or scheme.lower()\
+    \ != _BEARER_PREFIX.strip():\n        return None\n    token = token.strip()\n\
+    \    if not token or any(character.isspace() for character in token):\n      \
+    \  return None\n    return f\"Bearer {token}\"\n\n\nswitchyard_forward_auth =\
+    \ SwitchyardForwardAuth()\n"
+  vllm_param_injector.py: "import os\nfrom typing import Any, Dict, Optional\nfrom\
+    \ litellm.integrations.custom_logger import CustomLogger\nfrom litellm.utils import\
+    \ get_secret\n\n\nclass VllmParamInjector(CustomLogger):\n    \"\"\"Pre-call hook\
+    \ that injects vLLM-specific parameters from the\n    upstream model deployment's\
+    \ ConfigMap into the request.\"\"\"\n\n    @staticmethod\n    def _target_matches(model_info:\
+    \ dict, target_model: str) -> bool:\n        litellm_params = model_info.get(\"\
+    litellm_params\", {})\n        return litellm_params.get(\"model\", \"\") == target_model\n\
+    \n    async def async_pre_call_hook(\n        self,\n        user_api_key_dict:\
+    \ Dict,\n        cache: Any,\n        data: Dict,\n        call_type: str,\n \
+    \   ) -> Optional[Dict]:\n        from litellm.proxy.proxy_server import llm_router\n\
+    \n        if llm_router is None or not hasattr(llm_router, \"get_model_list\"\
+    ):\n            return data\n\n        target_model = data.get(\"model\")\n  \
+    \      if not target_model:\n            return data\n\n        for model_info\
+    \ in llm_router.get_model_list():\n            if self._target_matches(model_info,\
+    \ target_model):\n                model_info_extra = model_info.get(\"model_info\"\
+    , {})\n                extra_body = {}\n                for key, value in model_info_extra.items():\n\
+    \                    if key.startswith(\"vllm_\") and value is not None:\n   \
+    \                     param_name = key[len(\"vllm_\"):]\n                    \
+    \    extra_body[param_name] = value\n                if extra_body:\n        \
+    \            existing = data.get(\"extra_body\") or {}\n                    existing.update(extra_body)\n\
+    \                    data[\"extra_body\"] = existing\n                break\n\n\
+    \        return data\n\n\nvllm_param_injector = VllmParamInjector()\n"
+kind: ConfigMap
+metadata:
+  name: litellm-hooks
+  namespace: adeo-litellm

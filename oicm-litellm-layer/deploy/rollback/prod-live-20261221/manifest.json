@@ -1,0 +1,103 @@
+{
+  "package": "prod-live-20261221",
+  "captured_at_utc": "2026-12-21T13:16:02Z",
+  "source_commit": "2cfe99e87bf54ad72f9db84f265f5705ab321ef0",
+  "release_preceding": "jya0-v1.108.33",
+  "expected_context": "kubernetes-admin@adeoaiengine",
+  "images_by_workload": {
+    "litellm-proxy": {
+      "litellm": "registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.21-prod@sha256:018e2eb223a079a674b899474f201de560515e22e4a989dc439d511c8f3a480a"
+    },
+    "oicm-discovery-controller": {
+      "controller": "registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/oicm-discovery-controller:0.1.0-20261218-28a892d@sha256:805799f6f3342609f7393d01d40fe7c81bfec3b587ce4367124dec2837187661"
+    },
+    "litellm-mcp-broker": {
+      "broker": "registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-mcp-broker:jya0-v1.108.5-prod@sha256:2728d6a738d13156e05fee5671a46c892654a50044029b391e317935a98bee89",
+      "source-link": "registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/mcp-source-link-worker:jya0-v1.108.5-prod@sha256:ce3c214c205b32aaa34010fff1466ef9f8b790c7e45fc27f836d9c2b9091242c"
+    },
+    "rustfs": {
+      "rustfs": "registry.adeoaiengine.ecouncil.ae/rustfs/rustfs:1.0.1"
+    },
+    "litellm-redis": {
+      "redis": "docker.io/bitnamilegacy/redis:7.4.3-debian-12-r0"
+    }
+  },
+  "apply_inputs": [
+    "configmap_litellm-config.yaml",
+    "configmap_litellm-hooks.yaml",
+    "configmap_litellm-logo.yaml",
+    "configmap_litellm-rustfs-bootstrap.yaml",
+    "configmap_oicm-exclusions.yaml",
+    "configmap_oicm-sources.yaml",
+    "configmap_spend-logs-janitor-scripts-prod.yaml",
+    "cronjob_spend-logs-janitor-prod.yaml",
+    "deployment_litellm-mcp-broker.yaml",
+    "deployment_litellm-proxy.yaml",
+    "deployment_oicm-discovery-controller.yaml",
+    "ingress_litellm-mcp-tunnel.yaml",
+    "ingress_litellm-proxy.yaml",
+    "networkpolicy_allow-all-from-adeo-litellm.yaml",
+    "networkpolicy_litellm-mcp-broker.yaml",
+    "networkpolicy_litellm-rustfs-source-broker.yaml",
+    "networkpolicy_rustfs.yaml",
+    "pdb_litellm-proxy-pdb.yaml",
+    "role_oicm-discovery-controller.yaml",
+    "rolebinding_oicm-discovery-controller.yaml",
+    "service_litellm-mcp-broker.yaml",
+    "service_litellm-proxy.yaml",
+    "service_litellm-redis.yaml",
+    "service_rustfs.yaml",
+    "serviceaccount_oicm-discovery-controller.yaml",
+    "servicemonitor_litellm-proxy-service-monitor.yaml",
+    "statefulset_litellm-redis.yaml",
+    "statefulset_rustfs.yaml"
+  ],
+  "credentials_preserve_only": [
+    {
+      "name": "litellm-master-key",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "master-key"
+      ]
+    },
+    {
+      "name": "litellm-salt-key",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "salt-key"
+      ]
+    },
+    {
+      "name": "litellm-db-credentials",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "DATABASE_URL"
+      ]
+    },
+    {
+      "name": "litellm-redis-password",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "password"
+      ]
+    },
+    {
+      "name": "litellm-rustfs-credentials",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "access-key",
+        "secret-key"
+      ]
+    },
+    {
+      "name": "litellm-mcp-source-broker",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "pepper",
+        "service-token"
+      ]
+    }
+  ],
+  "audit_stubs_dir": "audit-stubs",
+  "note": "credentials are preserve-only; package metadata is never an apply input"
+}

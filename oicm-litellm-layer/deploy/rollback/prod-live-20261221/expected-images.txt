@@ -1,0 +1,6 @@
+Deployment|litellm-proxy|litellm|registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.21-prod@sha256:018e2eb223a079a674b899474f201de560515e22e4a989dc439d511c8f3a480a
+Deployment|oicm-discovery-controller|controller|registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/oicm-discovery-controller:0.1.0-20261218-28a892d@sha256:805799f6f3342609f7393d01d40fe7c81bfec3b587ce4367124dec2837187661
+Deployment|litellm-mcp-broker|broker|registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-mcp-broker:jya0-v1.108.5-prod@sha256:2728d6a738d13156e05fee5671a46c892654a50044029b391e317935a98bee89
+Deployment|litellm-mcp-broker|source-link|registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/mcp-source-link-worker:jya0-v1.108.5-prod@sha256:ce3c214c205b32aaa34010fff1466ef9f8b790c7e45fc27f836d9c2b9091242c
+StatefulSet|rustfs|rustfs|registry.adeoaiengine.ecouncil.ae/rustfs/rustfs:1.0.1
+StatefulSet|litellm-redis|redis|docker.io/bitnamilegacy/redis:7.4.3-debian-12-r0

@@ -23,6 +23,16 @@ import pytest
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _PROD_GATEWAY: Final = _LAYER_ROOT / "deploy" / "overlays" / "prod" / "gateway" / "deployment.yaml"
 _PROD_CONTROLLER: Final = _LAYER_ROOT / "deploy" / "prod" / "discovery-controller.yaml"
+_PROD_BROKER: Final = _LAYER_ROOT / "deploy" / "overlays" / "prod" / "mcp-source-broker" / "broker.yaml"
+_PROD_SIDECAR: Final = (
+    _LAYER_ROOT / "deploy" / "overlays" / "prod" / "mcp-source-broker" / "source-link-patch.yaml"
+)
+_PROD_MANIFESTS: Final = (
+    (_PROD_GATEWAY, "gateway"),
+    (_PROD_CONTROLLER, "controller"),
+    (_PROD_BROKER, "broker"),
+    (_PROD_SIDECAR, "sidecar"),
+)
 _MAKEFILE: Final = _LAYER_ROOT / "Makefile"
 
 _IMAGE_LINE: Final = re.compile(r"^\s+image:\s*(\S+)\s*$", re.MULTILINE)
@@ -33,7 +43,7 @@ def _image_refs(path: Path) -> list[str]:
     return _IMAGE_LINE.findall(path.read_text())
 
 
-@pytest.mark.parametrize("manifest", [_PROD_GATEWAY, _PROD_CONTROLLER], ids=["gateway", "controller"])
+@pytest.mark.parametrize("manifest", [pytest.param(path, id=label) for path, label in _PROD_MANIFESTS])
 def test_prod_pin_names_a_manifest_digest(manifest: Path) -> None:
     """Every image reference in a prod manifest is tag@sha256:<64 hex>."""
     refs = _image_refs(manifest)
@@ -45,7 +55,7 @@ def test_prod_pin_names_a_manifest_digest(manifest: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("manifest", [_PROD_GATEWAY, _PROD_CONTROLLER], ids=["gateway", "controller"])
+@pytest.mark.parametrize("manifest", [pytest.param(path, id=label) for path, label in _PROD_MANIFESTS])
 def test_prod_pin_does_not_carry_a_config_blob_digest(manifest: Path) -> None:
     """The digest must come from the registry manifest, not `podman image inspect`.
 
@@ -67,7 +77,12 @@ def test_prod_pin_does_not_carry_a_config_blob_digest(manifest: Path) -> None:
 def test_prod_pin_targets_use_the_digest_macro() -> None:
     """The prod pin targets must not fall back to the bare `pin_image` macro."""
     makefile = _MAKEFILE.read_text()
-    for target in ("controller-pin-prod", "litellm-src-pin-prod"):
+    for target in (
+        "controller-pin-prod",
+        "litellm-src-pin-prod",
+        "mcp-broker-pin-prod",
+        "mcp-sidecar-pin-prod",
+    ):
         block = _recipe_for(makefile, target)
         assert "pin_prod_image_with_digest" in block, (
             f"{target} does not use pin_prod_image_with_digest, so it would write a bare tag and strip the digest"

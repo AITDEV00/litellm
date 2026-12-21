@@ -1,0 +1,9 @@
+---
+apiVersion: v1
+data:
+  exclusions.yaml: "model_ids:\n  - orcarouter/Qwen3.8-27B-Uncensored-FP8\n  - M2\n\
+    \  - zai-org/GLM-5.3-Flash\n"
+kind: ConfigMap
+metadata:
+  name: oicm-exclusions
+  namespace: adeo-litellm

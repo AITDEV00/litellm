@@ -1,0 +1,119 @@
+---
+apiVersion: v1
+data:
+  janitor.sh: "#!/usr/bin/env bash\nset -euo pipefail\n\nARCHIVE_ROOT=\"${ARCHIVE_ROOT:-/archive}\"\
+    \nMASTER_TABLE=\"${MASTER_TABLE:-LiteLLM_SpendLogs}\"\nARCHIVE_LEDGER=\"${ARCHIVE_LEDGER:-LiteLLM_SpendLogsArchiveLedger}\"\
+    \nRETENTION_DAYS=\"${RETENTION_DAYS:-60}\"\nRETENTION_FLOOR_HOURS=\"${RETENTION_FLOOR_HOURS:-24}\"\
+    \nPRESSURE_THRESHOLD_BYTES=\"${PRESSURE_THRESHOLD_BYTES:-0}\"\nARCHIVE_MIN_FREE_GB=\"\
+    ${ARCHIVE_MIN_FREE_GB:-10}\"\nDB_HOST=\"${DB_HOST:?required}\"\nDB_PORT=\"${DB_PORT:-5432}\"\
+    \nDB_NAME=\"${DB_NAME:?required}\"\nDB_USER=\"${DB_USER:?required}\"\nexport PGPASSWORD=\"\
+    ${DB_PASSWORD:?required}\"\nexport PGCONNECT_TIMEOUT=10\n\nlog() { printf '[janitor]\
+    \ %s %s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$*\"; }\nfail() {\n    local\
+    \ msg=\"$1\"\n    log \"ERROR: ${msg}\"\n    # Write last_error to the ledger\
+    \ if we're mid-partition so the next\n    # operator can see why it stalled without\
+    \ needing kubectl logs.\n    # Double single quotes for SQL escaping; ${var//'/''}\
+    \ doesn't parse in bash.\n    if [[ -n \"${CURRENT_PARTITION:-}\" ]]; then\n \
+    \       local escaped_msg\n        escaped_msg=$(printf '%s' \"${msg}\" | sed\
+    \ \"s/'/''/g\")\n        run_psql -d \"$DB_NAME\" \\\n            -c \"UPDATE\
+    \ \\\"${ARCHIVE_LEDGER}\\\" SET last_error = '${escaped_msg}', transitioned_at\
+    \ = now() WHERE partition_name = '${CURRENT_PARTITION}'\" \\\n            || true\n\
+    \    fi\n    exit 1\n}\n\nPSQL=\"psql\"\nPGDUMP=\"pg_dump\"\nPGRESTORE=\"pg_restore\"\
+    \n\nrun_psql() {\n    PGOPTIONS=\"-c lock_timeout=15s -c statement_timeout=5min\"\
+    \ \\\n      \"${PSQL}\" -q -v ON_ERROR_STOP=1 -h \"$DB_HOST\" -p \"$DB_PORT\"\
+    \ -U \"$DB_USER\" \"$@\"\n}\n\nRETENTION_DAYS_INT=\"${RETENTION_DAYS%d}\"\nlog\
+    \ \"archive tick days=${RETENTION_DAYS_INT} threshold=${PRESSURE_THRESHOLD_BYTES}\"\
+    \n\n# Pre-flight: master table must exist and be partitioned. Silent no-op is\n\
+    # the canonical cron failure mode; refuse to run quietly.\nMASTER_IS_PARTITIONED=$(\n\
+    \    run_psql -d \"$DB_NAME\" -Atc \\\n        \"SELECT count(*) FROM pg_class\
+    \ WHERE relname = '${MASTER_TABLE}' AND relkind = 'p'\"\n)\nif [[ \"${MASTER_IS_PARTITIONED}\"\
+    \ != \"1\" ]]; then\n    fail \"master table ${MASTER_TABLE} is not partitioned\
+    \ (relkind != p); refusing to run\"\nfi\n\n# Register eligible partitions. Only\
+    \ under disk pressure: archive the\n# oldest partitions past the 24h floor until\
+    \ pressure clears, but never\n# go below RETENTION_DAYS. Upstream LiteLLM owns\
+    \ partition creation.\nDB_SIZE=$(run_psql -d \"$DB_NAME\" -Atc \"SELECT pg_database_size(current_database())\"\
+    )\nUNDER_PRESSURE=0\n[[ \"${DB_SIZE}\" -gt \"${PRESSURE_THRESHOLD_BYTES}\" ]]\
+    \ && UNDER_PRESSURE=1\n\nif [[ \"${UNDER_PRESSURE}\" == \"1\" ]]; then\n    log\
+    \ \"disk pressure detected ($(numfmt --to=iec ${DB_SIZE}) > $(numfmt --to=iec\
+    \ ${PRESSURE_THRESHOLD_BYTES})); archiving oldest partitions\"\n    REGISTER_SQL=$(mktemp\
+    \ /tmp/janitor-register-XXXXXX.sql)\n    printf '%s\\n' \\\n        \"WITH parts\
+    \ AS (\" \\\n        \"    SELECT cls.relname AS partition_name,\" \\\n      \
+    \  \"           pg_get_expr(cls.relpartbound, cls.oid, true) AS bound_expr\" \\\
+    \n        \"    FROM pg_partition_tree(format('public.%I', '${MASTER_TABLE}')::regclass)\
+    \ p\" \\\n        \"    JOIN pg_class cls ON cls.oid = p.relid\" \\\n        \"\
+    \    WHERE p.isleaf AND cls.relkind = 'r'\" \\\n        \"      AND cls.relname\
+    \ <> '${MASTER_TABLE}_pdefault'\" \\\n        \"),\" \\\n        \"parsed AS (\"\
+    \ \\\n        \"    SELECT partition_name,\" \\\n        \"           (regexp_match(bound_expr,\
+    \ \\$\\$FROM \\\\('([^']+)'\\\\) TO \\\\('([^']+)'\\\\)\\$\\$))[1]::timestamptz\
+    \ AS bound_lower,\" \\\n        \"           (regexp_match(bound_expr, \\$\\$FROM\
+    \ \\\\('([^']+)'\\\\) TO \\\\('([^']+)'\\\\)\\$\\$))[2]::timestamptz AS bound_upper\"\
+    \ \\\n        \"    FROM parts\" \\\n        \")\" \\\n        \"INSERT INTO \\\
+    \"${ARCHIVE_LEDGER}\\\" (partition_name, bound_lower, bound_upper, state)\" \\\
+    \n        \"SELECT partition_name, bound_lower, bound_upper, 'eligible'\" \\\n\
+    \        \"FROM parsed\" \\\n        \"WHERE bound_upper < now() - make_interval(hours\
+    \ => ${RETENTION_FLOOR_HOURS})\" \\\n        \"ON CONFLICT (partition_name) DO\
+    \ NOTHING;\" \\\n        > \"${REGISTER_SQL}\"\n    run_psql -d \"$DB_NAME\" -f\
+    \ \"${REGISTER_SQL}\"\n    rm -f \"${REGISTER_SQL}\"\nfi\n\n# Only act under disk\
+    \ pressure. No pressure = nothing to archive.\n# Under pressure: drain oldest\
+    \ first, but never go below RETENTION_DAYS.\nCURRENT_PARTITION=\"\"\nif [[ \"\
+    ${UNDER_PRESSURE}\" == \"1\" ]]; then\n    CURRENT_PARTITION=$(\n        run_psql\
+    \ -d \"$DB_NAME\" -Atc \"\n            SELECT partition_name\n            FROM\
+    \ \\\"${ARCHIVE_LEDGER}\\\"\n            WHERE state IN ('eligible','detached','dumped','verified')\n\
+    \              AND bound_upper < now() - make_interval(days => ${RETENTION_DAYS_INT})\n\
+    \            ORDER BY bound_upper\n            LIMIT 1\"\n    )\n\n    if [[ -z\
+    \ \"${CURRENT_PARTITION}\" ]]; then\n        log \"WARNING: disk pressure persists\
+    \ but all remaining partitions are under ${RETENTION_DAYS_INT}d; increase archive\
+    \ PVC size or reduce PRESSURE_THRESHOLD_BYTES\"\n    fi\nfi\n\nif [[ -z \"${CURRENT_PARTITION}\"\
+    \ ]]; then\n    log \"no work; exiting\"\n    exit 0\nfi\nlog \"working on ${CURRENT_PARTITION}\"\
+    \n\nread_state() {\n    run_psql -d \"$DB_NAME\" -Atc \\\n        \"SELECT state\
+    \ FROM \\\"${ARCHIVE_LEDGER}\\\" WHERE partition_name = '${CURRENT_PARTITION}'\"\
+    \n}\nset_state() {\n    run_psql -d \"$DB_NAME\" -c \\\n        \"UPDATE \\\"\
+    ${ARCHIVE_LEDGER}\\\" SET state='$1', transitioned_at=now(), last_error=NULL WHERE\
+    \ partition_name='${CURRENT_PARTITION}'\"\n}\n\nSTATE=\"$(read_state)\"\nDUMPFILE=\"\
+    ${ARCHIVE_ROOT}/${CURRENT_PARTITION}.dump\"\nlog \"ledger state: ${STATE}\"\n\n\
+    case \"${STATE}\" in\n    eligible)\n        log \"DETACH ${CURRENT_PARTITION}\"\
+    \n        if ! run_psql -d \"$DB_NAME\" -c \\\n                \"ALTER TABLE \\\
+    \"${MASTER_TABLE}\\\" DETACH PARTITION \\\"${CURRENT_PARTITION}\\\"\"; then\n\
+    \            fail \"detach failed\"\n        fi\n        set_state detached\n\
+    \        log \"Detached\"\n        ;;\n    detached)\n        # Guard: refuse\
+    \ to dump if the archive PVC is nearly full.\n        avail_gb=$(df --output=avail\
+    \ -BG \"${ARCHIVE_ROOT}\" | awk 'NR==2 {gsub(/G/,\"\"); print $1}')\n        if\
+    \ [[ \"${avail_gb}\" -lt \"${ARCHIVE_MIN_FREE_GB}\" ]]; then\n            fail\
+    \ \"archive PVC has ${avail_gb}Gi free (< ${ARCHIVE_MIN_FREE_GB}Gi); refusing\
+    \ to dump more\"\n        fi\n        log \"DUMP ${CURRENT_PARTITION} -> ${DUMPFILE}\"\
+    \n        rows_at_dump=$(run_psql -d \"$DB_NAME\" -Atc \"SELECT count(*) FROM\
+    \ \\\"${CURRENT_PARTITION}\\\"\") || fail \"count failed\"\n        if ! \"${PGDUMP}\"\
+    \ --format=custom --table=\"\\\"${CURRENT_PARTITION}\\\"\" --file=\"${DUMPFILE}\"\
+    \ \\\n                \"host=${DB_HOST} port=${DB_PORT} user=${DB_USER} dbname=${DB_NAME}\"\
+    ; then\n            fail \"pg_dump failed\"\n        fi\n        sha=$(sha256sum\
+    \ \"${DUMPFILE}\" | awk '{print $1}')\n        size=$(stat -c %s \"${DUMPFILE}\"\
+    )\n        run_psql -d \"$DB_NAME\" -c \"\n            UPDATE \\\"${ARCHIVE_LEDGER}\\\
+    \"\n            SET state='dumped', artifact_uri='${DUMPFILE}', artifact_sha256='${sha}',\n\
+    \                artifact_size_bytes=${size}, rows_at_dump=${rows_at_dump},\n\
+    \                transitioned_at=now(), last_error=NULL\n            WHERE partition_name='${CURRENT_PARTITION}'\"\
+    \n        log \"Dumped ${rows_at_dump} rows, ${size} bytes, sha256=${sha}\"\n\
+    \        ;;\n    dumped)\n        log \"VERIFY ${DUMPFILE}\"\n        verify_db=\"\
+    janitor_verify\"\n        run_psql -d postgres -c \"CREATE DATABASE ${verify_db}\
+    \ WITH TEMPLATE template0\" || fail \"create verify db\"\n        if ! \"${PGRESTORE}\"\
+    \ --exit-on-error --no-owner \"--dbname=host=${DB_HOST} port=${DB_PORT} user=${DB_USER}\
+    \ dbname=${verify_db}\" \"${DUMPFILE}\"; then\n            run_psql -d postgres\
+    \ -c \"DROP DATABASE IF EXISTS ${verify_db}\"\n            fail \"pg_restore failed\"\
+    \n        fi\n        restored_rows=$(run_psql -d \"${verify_db}\" -Atc \"SELECT\
+    \ count(*) FROM \\\"${CURRENT_PARTITION}\\\"\")\n        run_psql -d postgres\
+    \ -c \"DROP DATABASE ${verify_db}\"\n        rows_at_dump=$(run_psql -d \"$DB_NAME\"\
+    \ -Atc \\\n            \"SELECT rows_at_dump FROM \\\"${ARCHIVE_LEDGER}\\\" WHERE\
+    \ partition_name='${CURRENT_PARTITION}'\")\n        if [[ \"${restored_rows}\"\
+    \ != \"${rows_at_dump}\" ]]; then\n            fail \"restore row-count mismatch:\
+    \ ${restored_rows} != ${rows_at_dump}\"\n        fi\n        set_state verified\n\
+    \        log \"Verified (${restored_rows} rows)\"\n        ;;\n    verified)\n\
+    \        log \"DROP ${CURRENT_PARTITION}\"\n        if ! run_psql -d \"$DB_NAME\"\
+    \ -c \"DROP TABLE \\\"${CURRENT_PARTITION}\\\" RESTRICT\"; then\n            fail\
+    \ \"drop failed\"\n        fi\n        set_state dropped\n        log \"Dropped\"\
+    \n        ;;\n    *)\n        log \"state '${STATE}' has no action\"\n       \
+    \ exit 0\n        ;;\nesac\nlog \"done.\"\n"
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/component: spend-logs-janitor
+    app.kubernetes.io/part-of: litellm-prod
+  name: spend-logs-janitor-scripts-prod
+  namespace: adeo-litellm

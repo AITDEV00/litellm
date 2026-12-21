@@ -174,6 +174,28 @@ Keying on content means a Rust edit gets a fresh cache id and recompiles. Do not
 drop the `RUST_CACHE_KEY` build arg; a build without it clears the target cache
 rather than trusting stale artifacts.
 
+### MCP source broker and sidecar images
+
+Both images are built from the branch source and published through per-environment
+channels. The broker is a thin layer over the exact gateway digest, so rebuild it
+after the gateway image changes.
+
+```bash
+make mcp-sidecar-build           # build sidecar at <branch>-dev
+make mcp-sidecar-push            # push the dev channel
+make mcp-sidecar-pin             # pin the dev overlay tag + digest
+make mcp-sidecar-release         # build + push + pin dev, delete the dev broker pod
+make mcp-sidecar-push-prod       # retag + push the dev-validated image to <branch>-prod
+make mcp-sidecar-pin-prod        # pin prod overlay at <branch>-prod@sha256:<digest>
+
+make mcp-broker-build            # build broker on the running dev gateway digest
+make mcp-broker-push             # push the dev channel
+make mcp-broker-pin              # pin the dev overlay tag + digest
+make mcp-broker-release-dev      # build + push + pin dev, roll the dev broker
+make mcp-broker-push-prod        # retag + push the dev-validated image to <branch>-prod
+make mcp-broker-pin-prod         # pin prod overlay at <branch>-prod@sha256:<digest>
+```
+
 ### OICM service-account provisioning
 
 ```bash
@@ -287,7 +309,7 @@ Two scripts own the audited release path; both are tested under
 - `scripts/generate_rollback_package.py` cuts a dated production rollback
   package from live state (sanitized: no secret material, no server noise)
   with a guarded restore script that never deletes objects. The canonical
-  package and its runbook are `deploy/rollback/prod-live-20261201/` and
+  package and its runbook are `deploy/rollback/prod-live-20261221/` and
   `docs/operations/runbooks/rollback.md`.
 
 ## Notes

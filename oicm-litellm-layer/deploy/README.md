@@ -1,9 +1,11 @@
 # Deploy folder: what is here, and the state it describes
 
-Snapshot of `adeo-litellm` prod and dev as of **2026-11-19**. This file records
-what the manifests say, how they are applied, and the parts that are not obvious
-from reading them. When live and these files disagree, live wins and one of them
-is wrong; find out which before changing anything.
+State prepared for the **jya0-v1.108.33** production release (2026-12-21),
+before that release is applied. Live prod still runs the preceding release
+until the gated rollout; this file records what the manifests say, how they are
+applied, and the parts that are not obvious from reading them. When live and
+these files disagree, live wins and one of them is wrong; find out which before
+changing anything.
 
 ## Layout
 
@@ -74,13 +76,13 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 
 | Component | Repo / tag | Digest |
 | --------- | ---------- | ------ |
-| gateway | `litellm-src:jya0-v1.108.5-prod` | `sha256:00e7e55da32094ab1e3af8a984c83fb6525f38439c2fdacbdb64d63f2554b07a` |
-| broker | `litellm-mcp-broker:jya0-v1.108.5-prod` | `sha256:2728d6a738d13156e05fee5671a46c892654a50044029b391e317935a98bee89` |
-| sidecar | `mcp-source-link-worker:jya0-v1.108.5-prod` | `sha256:ce3c214c205b32aaa34010fff1466ef9f8b790c7e45fc27f836d9c2b9091242c` |
-| controller | `oicm-discovery-controller:0.1.0-20261123-6edfbec` | `sha256:1f37d94c50eaf49228acf945854fc21e8c16f464dfe14b72827d074013f8a9e0` |
+| gateway | `litellm-src:jya0-v1.108.33-prod` | `sha256:72fb902c09e0963f7df00c18b413e2921d9eee68af437a6639be0915fd246b23` |
+| broker | `litellm-mcp-broker:jya0-v1.108.33-prod` | `sha256:bde15dd8b1ee74a35823277562abd4d76da898a1d205141cf38d80bd4a6c6e2f` |
+| sidecar | `mcp-source-link-worker:jya0-v1.108.33-prod` | `sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c` |
+| controller | `oicm-discovery-controller:0.1.0-20261221-2cfe99e` | `sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c` |
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
 
-The base gateway deployment names `litellm-src:jya0-v1.108.5` **without** a
+The base gateway deployment names `litellm-src:jya0-v1.108.33-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild
 overwrites it, so applying base by itself can silently run a different image than
 prod intended. The prod overlay overrides it with the digest above.
@@ -254,9 +256,9 @@ Peer authentication fails for `litellm` over the unix socket; connect over
 
 ## Rollback
 
-**Canonical: `deploy/rollback/prod-live-20261201/`**, generated from live prod
-on 2026-12-01 by `scripts/generate_rollback_package.py` before the
-jya0-v1.108.21 rollout. It pins the healthy v1.108.5 baseline (gateway,
+**Canonical: `deploy/rollback/prod-live-20261221/`**, generated from live prod
+on 2026-12-21 by `scripts/generate_rollback_package.py` before the
+jya0-v1.108.33 rollout. It pins the healthy v1.108.21 baseline (gateway,
 controller, broker and sidecar at their exact running digests) and restores
 only the explicit `apply-inputs.txt` set: 28 non-Secret objects, never the
 directory, so `manifest.json` cannot reach kubectl as an object. Credential
@@ -266,7 +268,7 @@ context or failed health check:
 
 ```bash
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"
-bash deploy/rollback/prod-live-20261201/rollback.sh
+bash deploy/rollback/prod-live-20261221/rollback.sh
 ```
 
 See `docs/operations/runbooks/rollback.md` for the full contract,
@@ -274,6 +276,8 @@ deliberate exclusions and the migration-compatibility rule.
 
 The older packages are immutable history, not current shell commands:
 
+- `deploy/rollback/prod-live-20261201/` pins the v1.108.5 baseline, superseded
+  by prod-live-20261221.
 - `deploy/rollback/prod-live-20261119/rollback.sh` deletes the four broker
   objects, which is destructive against the current live broker. Do not run
   it as a rollback.

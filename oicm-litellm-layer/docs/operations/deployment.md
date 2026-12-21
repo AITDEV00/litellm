@@ -54,13 +54,13 @@ they diverge in any way those patches do not declare.
 | `deploy/dev/litellm-postgres-dev-cluster.yaml` | Dev Postgres cluster | `adeo-litellm` |
 | `deploy/dev/litellm-servicemonitor-dev.yaml` | Dev ServiceMonitor | `adeo-litellm` |
 | `deploy/dev/spend-logs-janitor/` | Dev janitor (adds README) | `adeo-litellm` |
-| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261201/` (healthy v1.108.5 configuration); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
+| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261221/` (healthy v1.108.21 configuration); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
 
 ## Configuration rollback
 
-**Canonical: `deploy/rollback/prod-live-20261201/`**, captured read-only from
-live production on 2026-12-01 (before the v1.108.21 rollout) by
-`scripts/generate_rollback_package.py`. It pins the healthy v1.108.5 baseline
+**Canonical: `deploy/rollback/prod-live-20261221/`**, captured read-only from
+live production on 2026-12-21 (before the jya0-v1.108.33 rollout) by
+`scripts/generate_rollback_package.py`. It pins the healthy v1.108.21 baseline
 gateway, controller, broker and sidecar at their exact running digests, plus
 every supporting object a gateway release can change. This is a configuration
 restore, not a data or fresh-cluster restoration.
@@ -75,7 +75,7 @@ rather than fabricating one.
 ```bash
 export KUBECONFIG="$HOME/.kube/oicm-alain.conf"
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"
-bash deploy/rollback/prod-live-20261201/rollback.sh
+bash deploy/rollback/prod-live-20261221/rollback.sh
 ```
 
 The restore script requires the captured production context, checks every
@@ -91,8 +91,9 @@ object-store contents, schema changes and completed Jobs are not restored. The
 full [rollback runbook](runbooks/rollback.md) has the inventory, limitations,
 deliberate exclusions and the migration-compatibility rule.
 
-The older flat 2026-11-12 snapshot (v1.106.6) and the 2026-11-19 dated package
-(whose script deletes the broker) are immutable history, never the rollback.
+The older flat 2026-11-12 snapshot (v1.106.6), the 2026-11-19 dated package
+(whose script deletes the broker), and the superseded 2026-12-01 v1.108.5
+package are immutable history, never the rollback.
 
 ## Apply
 

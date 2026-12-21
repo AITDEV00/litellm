@@ -98,6 +98,7 @@ class TestForbiddenRules:
         historical = [o for o in objects if o.lifecycle == inv.HISTORICAL]
         assert any("20261119" in o.name for o in historical)
         assert any("prod-live-20261201" in o.name for o in historical)
+        assert any("prod-live-20261221" in o.name for o in historical)
         for obj in historical:
             assert obj.lifecycle != inv.APPLIER
             # Every historical set is restore-only or audit-only: never a deploy prep.
@@ -106,7 +107,7 @@ class TestForbiddenRules:
             assert "kubectl apply -k" not in obj.apply_cmd
 
     def test_canonical_rollback_is_restore_only_and_preserve_only(self, objects: tuple) -> None:
-        canonical = next(o for o in objects if o.name.rstrip("/").endswith("prod-live-20261201"))
+        canonical = next(o for o in objects if o.name.rstrip("/").endswith("prod-live-20261221"))
         assert canonical.lifecycle == inv.HISTORICAL
         assert "apply-inputs.txt" in canonical.apply_cmd
         assert "preserve-only" in canonical.rule

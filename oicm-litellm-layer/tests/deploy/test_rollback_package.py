@@ -19,7 +19,7 @@ import yaml
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _SCRIPT: Final = _LAYER_ROOT / "scripts" / "generate_rollback_package.py"
-_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261201"
+_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261221"
 
 spec: Final = importlib.util.spec_from_file_location("generate_rollback_package", _SCRIPT)
 grm = importlib.util.module_from_spec(spec)
@@ -199,7 +199,7 @@ class TestPackageShape:
     def test_manifest_records_provenance_and_context(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
         assert manifest["expected_context"] == grm.EXPECTED_CONTEXT
-        assert manifest["release_preceding"] == "jya0-v1.108.21"
+        assert manifest["release_preceding"] == "jya0-v1.108.33"
         assert manifest["captured_at_utc"]
 
     def test_manifest_credentials_are_identity_and_keys_only(self) -> None:

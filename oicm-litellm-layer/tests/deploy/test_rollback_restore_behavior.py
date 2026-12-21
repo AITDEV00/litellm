@@ -30,7 +30,7 @@ sys.path.insert(0, str(_SCRIPTS))
 
 import generate_rollback_package as grm  # noqa: E402
 
-_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261201"
+_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261221"
 
 BASH: Final = shutil.which("bash")
 
@@ -714,11 +714,11 @@ class TestNoDestructiveOrLeakyCommands:
 
 
 class TestHistoricalBaselinePreserved:
-    def test_gateway_still_pins_v1108_5(self) -> None:
+    def test_gateway_pins_the_preceding_release(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
         gateway: Final = manifest["images_by_workload"]["litellm-proxy"]["litellm"]
-        assert "jya0-v1.108.5-prod" in gateway
-        assert "92fe45b8dee7c6e3cf2fe1eebed0cc0d32499451be1799d0a250f2b50cbe3789" in gateway
+        assert "jya0-v1.108.21-prod" in gateway
+        assert "018e2eb223a079a674b899474f201de560515e22e4a989dc439d511c8f3a480a" in gateway
 
     def test_metadata_matches_captured_inputs_not_current_live(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
@@ -734,4 +734,4 @@ class TestHistoricalBaselinePreserved:
 
     def test_capture_timestamp_is_the_original(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
-        assert manifest["captured_at_utc"] == "2026-12-01T08:49:22Z"
+        assert manifest["captured_at_utc"] == "2026-12-21T13:16:02Z"

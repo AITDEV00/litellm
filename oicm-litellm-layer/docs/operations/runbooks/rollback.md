@@ -1,14 +1,14 @@
 # Production configuration rollback
 
-**Canonical package: `deploy/rollback/prod-live-20261201/`**, captured
-read-only from the running production cluster on 2026-12-01 before the
-jya0-v1.108.21 gateway rollout. It pins the healthy v1.108.5 baseline with
+**Canonical package: `deploy/rollback/prod-live-20261221/`**, captured
+read-only from the running production cluster on 2026-12-21 before the
+jya0-v1.108.33 gateway rollout. It pins the healthy v1.108.21 baseline with
 exact running image digests:
 
 | Component | Image |
 | --- | --- |
-| Gateway | `litellm-src:jya0-v1.108.5-prod@sha256:92fe45b8dee7c6e3cf2fe1eebed0cc0d32499451be1799d0a250f2b50cbe3789` |
-| Controller | `oicm-discovery-controller:0.1.0-20261123-6edfbec@sha256:1f37d94c50eaf49228acf945854fc21e8c16f464dfe14b72827d074013f8a9e0` |
+| Gateway | `litellm-src:jya0-v1.108.21-prod@sha256:018e2eb223a079a674b899474f201de560515e22e4a989dc439d511c8f3a480a` |
+| Controller | `oicm-discovery-controller:0.1.0-20261218-28a892d@sha256:805799f6f3342609f7393d01d40fe7c81bfec3b587ce4367124dec2837187661` |
 | Broker | `litellm-mcp-broker:jya0-v1.108.5-prod@sha256:2728d6a738d13156e05fee5671a46c892654a50044029b391e317935a98bee89` |
 | Sidecar | `mcp-source-link-worker:jya0-v1.108.5-prod@sha256:ce3c214c205b32aaa34010fff1466ef9f8b790c7e45fc27f836d9c2b9091242c` |
 
@@ -68,17 +68,19 @@ restore delta.
 Reapplying an older gateway image does **not** undo database migrations. If
 the release being rolled back applied new migrations (compare the newest
 `_prisma_migrations` rows against the capture date in the package
-`manifest.json`), verify the v1.108.5 gateway starts cleanly against the
-migrated schema before restoring. The 2026-12-01 release adds no new
-migrations, so this rollback is schema-compatible by inspection; state that
-check explicitly for any future package.
+`manifest.json`), verify the older gateway starts cleanly against the
+migrated schema before restoring. The jya0-v1.108.33 release adds two additive
+migrations (`20261029000000_add_background_response_settlement` and
+`20261122000000_add_background_response_creator`), both `CREATE TABLE IF NOT
+EXISTS`; the v1.108.21 baseline is schema-compatible, and the extra tables
+remain after a restore. State that check explicitly for any future package.
 
 ## Restore
 
 ```bash
 export KUBECONFIG="$HOME/.kube/oicm-alain.conf"
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"   # never anonymous
-bash deploy/rollback/prod-live-20261201/rollback.sh
+bash deploy/rollback/prod-live-20261221/rollback.sh
 ```
 
 The script enforces, in order, each aborting before any mutation:
@@ -122,6 +124,8 @@ documents the state its release actually reverted from:
   2026-11-12 snapshot. It pins gateway `jya0-v1.106.6`, several versions
   behind the v1.108.5 baseline. Restoring it downgrades the gateway, the
   controller, and the config together and drops broker-adjacent fixes.
+- `deploy/rollback/prod-live-20261201/`: the 2026-12-01 snapshot of the
+  v1.108.5 baseline. Superseded by prod-live-20261221.
 - `deploy/rollback/prod-live-20261119/`: the 2026-11-19 snapshot. Its
   `rollback.sh` **deletes the four MCP broker objects**, which is destructive
   against the current live broker: running it today removes a service the

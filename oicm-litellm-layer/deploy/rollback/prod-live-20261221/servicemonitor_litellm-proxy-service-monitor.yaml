@@ -1,0 +1,22 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    release: prometheus
+  name: litellm-proxy-service-monitor
+  namespace: adeo-litellm
+spec:
+  endpoints:
+  - bearerTokenSecret:
+      key: master-key
+      name: litellm-master-key
+    interval: 30s
+    path: /metrics/
+    port: http
+  namespaceSelector:
+    matchNames:
+    - adeo-litellm
+  selector:
+    matchLabels:
+      app: litellm-proxy

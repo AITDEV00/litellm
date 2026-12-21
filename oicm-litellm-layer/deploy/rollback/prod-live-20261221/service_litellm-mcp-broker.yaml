@@ -1,0 +1,33 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: litellm-mcp-broker
+  name: litellm-mcp-broker
+  namespace: adeo-litellm
+spec:
+  clusterIP: 10.43.100.45
+  clusterIPs:
+  - 10.43.100.45
+  internalTrafficPolicy: Cluster
+  ipFamilies:
+  - IPv4
+  ipFamilyPolicy: SingleStack
+  ports:
+  - name: data
+    port: 8888
+    protocol: TCP
+    targetPort: link-data
+  - name: link-tunnel
+    port: 8093
+    protocol: TCP
+    targetPort: link-tunnel
+  - name: remote-control
+    port: 9091
+    protocol: TCP
+    targetPort: 9091
+  selector:
+    app: litellm-mcp-broker
+  sessionAffinity: None
+  type: ClusterIP

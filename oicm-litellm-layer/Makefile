@@ -61,8 +61,12 @@ MCP_BROKER_IMG   := $(REGISTRY)/$(REPO_PATH)/litellm-mcp-broker
 # digest in the manifest is what pins the bytes that actually run.
 MCP_SIDECAR_TAG  ?= $(LITELLM_SRC_TAG)-dev
 MCP_BROKER_TAG   ?= $(LITELLM_SRC_TAG)-dev
+MCP_SIDECAR_PROD_CHANNEL_TAG ?= $(LITELLM_SRC_TAG)-prod
+MCP_BROKER_PROD_CHANNEL_TAG  ?= $(LITELLM_SRC_TAG)-prod
 MCP_SIDECAR_MANIFEST := $(CURDIR)/deploy/overlays/dev/mcp-source-broker/source-link-patch.yaml
 MCP_BROKER_MANIFEST  := $(CURDIR)/deploy/overlays/dev/mcp-source-broker/broker.yaml
+MCP_SIDECAR_MANIFEST_PROD := $(CURDIR)/deploy/overlays/prod/mcp-source-broker/source-link-patch.yaml
+MCP_BROKER_MANIFEST_PROD  := $(CURDIR)/deploy/overlays/prod/mcp-source-broker/broker.yaml
 
 # Host Go toolchain and module cache for the sidecar build. GO_BIN defaults to
 # the user-local toolchain this repo's Go work has always used; override with
@@ -224,8 +228,10 @@ endef
 	oicm-sa-config oicm-sa-provision oicm-sa-provision-abudhabi oicm-sa-secrets \
         docs litellm-logo port-forward-datasources \
         mcp-sidecar-build mcp-sidecar-push mcp-sidecar-pin mcp-sidecar-release \
+        mcp-sidecar-push-prod mcp-sidecar-pin-prod \
         mcp-sidecar-check mcp-source-link-compat \
-        mcp-broker-build mcp-broker-push mcp-broker-pin mcp-broker-release-dev
+        mcp-broker-build mcp-broker-push mcp-broker-pin mcp-broker-release-dev \
+        mcp-broker-push-prod mcp-broker-pin-prod
 # These composites build a controller (or gateway) image and then apply it, so a
 # failed build must stop the rollout and the pin must land before the apply. A
 # parallel `make -j` would otherwise interleave them.
@@ -272,6 +278,8 @@ help:
 	@echo "  tag: \$$(LITELLM_SRC_TAG)-dev, pinned by digest in the overlay."
 	@echo "  mcp-sidecar-release          build+push+pin sidecar, delete the dev broker pod to re-pull"
 	@echo "  mcp-broker-release-dev       build+push+pin control app on the running gateway digest, roll dev"
+	@echo "  mcp-sidecar-push-prod/pin-prod   publish dev-validated sidecar to -prod and pin the prod overlay"
+	@echo "  mcp-broker-push-prod/pin-prod    publish dev-validated broker to -prod and pin the prod overlay"
 	@echo "  merge-verify-dev             build+roll dev, run full matrix/feature contracts, write gate report"
 	@echo ""
 	@echo "Local + smoke.  make litellm-local-run | litellm-ui-dev | smoke-fast"
@@ -415,6 +423,28 @@ mcp-broker-pin:
 mcp-broker-release-dev: mcp-broker-build mcp-broker-push mcp-broker-pin
 	$(KUBECTL) -n $(NAMESPACE) rollout restart deployment/$(BROKER_DEPLOYMENT_DEV)
 	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(BROKER_DEPLOYMENT_DEV) --timeout=$(ROLLOUT_TIMEOUT)
+
+## Publish the dev-validated sidecar image to the prod channel and pin the prod
+## overlay at the channel tag plus its registry manifest digest. No cluster
+## access; promote the bytes dev validated, never rebuild for prod.
+mcp-sidecar-push-prod:
+	@echo "Publishing $(MCP_SIDECAR_IMG):$(MCP_SIDECAR_PROD_CHANNEL_TAG) (prod channel)"
+	podman tag $(MCP_SIDECAR_IMG):$(MCP_SIDECAR_TAG) $(MCP_SIDECAR_IMG):$(MCP_SIDECAR_PROD_CHANNEL_TAG)
+	podman push --tls-verify=false $(MCP_SIDECAR_IMG):$(MCP_SIDECAR_PROD_CHANNEL_TAG)
+
+mcp-sidecar-pin-prod:
+	@echo "Pinning $(MCP_SIDECAR_IMG):$(MCP_SIDECAR_PROD_CHANNEL_TAG) + manifest digest in $(MCP_SIDECAR_MANIFEST_PROD)"
+	$(call pin_prod_image_with_digest,$(MCP_SIDECAR_IMG),$(MCP_SIDECAR_PROD_CHANNEL_TAG),$(MCP_SIDECAR_MANIFEST_PROD))
+
+## Same prod channel publish/pin pair for the broker control app.
+mcp-broker-push-prod:
+	@echo "Publishing $(MCP_BROKER_IMG):$(MCP_BROKER_PROD_CHANNEL_TAG) (prod channel)"
+	podman tag $(MCP_BROKER_IMG):$(MCP_BROKER_TAG) $(MCP_BROKER_IMG):$(MCP_BROKER_PROD_CHANNEL_TAG)
+	podman push --tls-verify=false $(MCP_BROKER_IMG):$(MCP_BROKER_PROD_CHANNEL_TAG)
+
+mcp-broker-pin-prod:
+	@echo "Pinning $(MCP_BROKER_IMG):$(MCP_BROKER_PROD_CHANNEL_TAG) + manifest digest in $(MCP_BROKER_MANIFEST_PROD)"
+	$(call pin_prod_image_with_digest,$(MCP_BROKER_IMG),$(MCP_BROKER_PROD_CHANNEL_TAG),$(MCP_BROKER_MANIFEST_PROD))
 # validated in dev is `make controller-deploy-prod BUILD=0`, which reuses the
 # tested image bytes instead of rebuilding them.
 #
