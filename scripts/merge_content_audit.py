@@ -47,7 +47,7 @@ _SCAN_PREFIXES: Final = (
     "db_scripts/",
 )
 _SCAN_FILES: Final = frozenset({"pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock"})
-_IGNORED_PREFIXES: Final = ("litellm/proxy/_experimental/out/",)
+_IGNORED_PREFIXES: Final = ("litellm/proxy/_experimental/out/", "oicm-litellm-layer/downloaded_sources/")
 _SYMBOL_SUFFIXES: Final = frozenset({".py", ".rs", ".ts", ".tsx", ".js"})
 
 FindingKind: TypeAlias = Literal[
