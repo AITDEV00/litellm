@@ -56,6 +56,8 @@ import { ProviderSpendBreakdown } from "./SpendByProvider";
 import ModelPerformanceView from "@/components/UsagePage/components/ModelPerformance/ModelPerformanceView";
 import type { ModelPerformanceScope } from "@/components/UsagePage/components/ModelPerformance";
 
+import CustomerMultiSelect from "@/components/common_components/CustomerMultiSelect";
+
 const BRAND = "#2b3fd6";
 const FLAT_COST_SERIES = "Flat cost";
 const FLAT_COST_COLOR = "#8b5cf6";
@@ -275,6 +277,9 @@ const EntityUsage: React.FC<EntityUsageProps> = ({
         return entityItem.label;
       }
     }
+    if (entityType === "customer" && metadata?.alias) {
+      return metadata.alias;
+    }
     // Fallback to team_alias for backward compatibility
     if (metadata?.team_alias) {
       return metadata.team_alias;
@@ -353,6 +358,7 @@ const EntityUsage: React.FC<EntityUsageProps> = ({
 
   const entityFilterSlots: Partial<Record<EntityType, ReactNode>> = {
     team: <TeamMultiSelect value={selectedTags} onChange={setSelectedTags} />,
+    customer: <CustomerMultiSelect value={selectedTags} onChange={setSelectedTags} />,
     user: (
       <UserDropdown value={selectedTags[0] ?? null} onChange={(userId) => setSelectedTags(userId ? [userId] : [])} />
     ),

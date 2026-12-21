@@ -56,12 +56,7 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 )
 
 
-def gemini_media_capability(
-    model: str,
-    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
-    *,
-    custom_llm_provider: str | None = None,
-) -> bool:
+def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
     name: Final = model.rsplit("/", 1)[-1]
     qualified_name: Final = f"gemini/{name}"
     catalog: Final = cast(  # cast-ok: the live model-cost table contains model rows
@@ -81,13 +76,27 @@ def gemini_media_capability(
             return flag
     defaults: Final = match_fill_missing_generalizations(qualified_name, custom_llm_provider or "gemini")
     default_flag: Final = defaults.get(key) if defaults is not None else None
-    if isinstance(default_flag, bool):
-        return default_flag
+    return default_flag if isinstance(default_flag, bool) else None
+
+
+def gemini_media_capability(
+    model: str,
+    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
+    *,
+    custom_llm_provider: str | None = None,
+) -> bool:
+    flag: Final = _gemini_catalog_flag(model, key, custom_llm_provider)
+    if flag is not None:
+        return flag
 
     from .gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     # Older cost maps lack these flags, including for models no longer listed in the catalog.
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+def gemini_creates_explicit_context_caches(model: str, custom_llm_provider: str) -> bool:
+    return _gemini_catalog_flag(model, "supports_explicit_context_caching", custom_llm_provider) is not False
 
 
 _YOUTUBE_VIDEO_URL: Final = re.compile(
@@ -230,27 +239,6 @@ def redact_vertex_ai_metadata_from_logged_object(obj: object) -> None:
             setattr(obj, field, [])
     hidden_params = getattr(obj, "_hidden_params", None)
     if isinstance(hidden_params, dict):
-        for field in VERTEX_AI_PROVIDER_METADATA_FIELDS:
-            hidden_params.pop(field, None)
-
-
-def redact_vertex_ai_metadata_from_litellm_params(model_call_details: Mapping[str, object]) -> None:
-    """
-    success_handler() merges response._hidden_params into
-    litellm_params.metadata['hidden_params'] before redaction runs, so the Vertex
-    metadata must be scrubbed from that copy too.
-    """
-    litellm_params: Final = model_call_details.get("litellm_params")
-    if not isinstance(litellm_params, dict):
-        return
-
-    for metadata_key in ("metadata", "litellm_metadata"):
-        metadata = litellm_params.get(metadata_key)
-        if not isinstance(metadata, dict):
-            continue
-        hidden_params = metadata.get("hidden_params")
-        if not isinstance(hidden_params, dict):
-            continue
         for field in VERTEX_AI_PROVIDER_METADATA_FIELDS:
             hidden_params.pop(field, None)
 
