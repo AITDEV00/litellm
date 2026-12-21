@@ -161,6 +161,7 @@ Click a path to open the page. Paths are relative to `oicm-litellm-layer/docs/`.
 | engineering/techniques | [vertical_slice_technique.md](engineering/techniques/vertical_slice_technique.md) | `engineering/techniques/vertical_slice_technique.md` |
 | guides/mcp | [MCP_SOURCE_AGENT_GUIDE.md](guides/mcp/MCP_SOURCE_AGENT_GUIDE.md) | `guides/mcp/MCP_SOURCE_AGENT_GUIDE.md` |
 | guides/models-and-voice | [CLEF_FLASH_SYSTEMONE_GUIDE.md](guides/models-and-voice/CLEF_FLASH_SYSTEMONE_GUIDE.md) | `guides/models-and-voice/CLEF_FLASH_SYSTEMONE_GUIDE.md` |
+| guides/models-and-voice | [D3_TURBO_DECISION_GUIDE.md](guides/models-and-voice/D3_TURBO_DECISION_GUIDE.md) | `guides/models-and-voice/D3_TURBO_DECISION_GUIDE.md` |
 | guides/models-and-voice | [FISHAUDIO_DRAMA3_TTS_GUIDE.md](guides/models-and-voice/FISHAUDIO_DRAMA3_TTS_GUIDE.md) | `guides/models-and-voice/FISHAUDIO_DRAMA3_TTS_GUIDE.md` |
 | guides/models-and-voice | [GATEWAY_GUIDE.md](guides/models-and-voice/GATEWAY_GUIDE.md) | `guides/models-and-voice/GATEWAY_GUIDE.md` |
 | guides/models-and-voice | [HAMSA-TTS-NEW-V1-GUIDE.md](guides/models-and-voice/HAMSA-TTS-NEW-V1-GUIDE.md) | `guides/models-and-voice/HAMSA-TTS-NEW-V1-GUIDE.md` |

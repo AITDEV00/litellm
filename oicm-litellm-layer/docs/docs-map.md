@@ -168,6 +168,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Nemotron Transcribe guide (including gateway caveats and concurrency) | `docs/guides/models-and-voice/NEMOTRON_TRANSCRIBE_GUIDE.md` |
 | Pyannote diarization guide | `docs/guides/models-and-voice/PYANNOTE_DIARIZATION_GUIDE.md` |
 | MachinePulseAI karpo-decision-31B System One guide (decision model endpoints, formats, image and gateway quirks) | `docs/guides/models-and-voice/KARPO_DECISION_GUIDE.md` |
+| vLLM-SR d3-turbo System One guide (decision model endpoints, formats, media and asset gaps) | `docs/guides/models-and-voice/D3_TURBO_DECISION_GUIDE.md` |
 | Qwen image generation & editing guide | `examples/usage/image-generation/README.md` (included into `docs/guides/models-and-voice/QWEN_IMAGE_GUIDE.md`) |
 | Qwen vision guide | `docs/guides/models-and-voice/QWEN_VISION_GUIDE.md` |
 | MCP source agent guide (install, log in, register sources, run the agent, approve, call tools, revoke) | `docs/guides/mcp/MCP_SOURCE_AGENT_GUIDE.md` |

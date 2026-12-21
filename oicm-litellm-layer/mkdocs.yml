@@ -628,6 +628,7 @@ nav:
       - Pyannote Diarization Guide: guides/models-and-voice/PYANNOTE_DIARIZATION_GUIDE.md
       - Cloudflare clef-flash (SystemOne) Guide: guides/models-and-voice/CLEF_FLASH_SYSTEMONE_GUIDE.md
       - MachinePulseAI karpo-decision-31B (SystemOne) Guide: guides/models-and-voice/KARPO_DECISION_GUIDE.md
+      - vLLM-SR d3-turbo (SystemOne) Guide: guides/models-and-voice/D3_TURBO_DECISION_GUIDE.md
       - MCP Source Agent Guide: guides/mcp/MCP_SOURCE_AGENT_GUIDE.md
   - Dashboard & Planning:
       - Frontend Analysis Process: engineering/dashboard/FRONTEND-ANALYSIS-PROCESS.md

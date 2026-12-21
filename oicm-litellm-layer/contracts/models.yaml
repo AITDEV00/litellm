@@ -135,7 +135,8 @@ models:
 
   - id: d3-turbo
     model: vllm-sr/d3-turbo
-    guides: []
+    guides:
+      - oicm-litellm-layer/docs/guides/models-and-voice/D3_TURBO_DECISION_GUIDE.md
     surfaces:
       - kind: systemone
         path: /v1/systemone
