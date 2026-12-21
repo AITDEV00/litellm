@@ -70,7 +70,7 @@ DiscoveryController.start() [controller.py:72]
     │
     └── await asyncio.gather(_watch_loop(), _periodic_resync())
             │                        │
-            │                        └── every SYNC_INTERVAL (300s): full_sync()
+            │                        └── every SYNC_INTERVAL (60s in dev/prod; 300s code default): full_sync()
             │
             └── _watch_once() in a loop
                     │

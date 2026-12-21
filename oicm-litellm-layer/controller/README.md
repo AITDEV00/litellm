@@ -161,6 +161,10 @@ the composite UUID format `submariner:{cluster}:{id}` prevents collisions.
 | `OICM_EXCLUSIONS_FILE` | `/etc/oicm-exclusions/exclusions.yaml` | Path to the excluded-model definitions |
 | `OICM_EXCLUDED_MODEL_IDS` | (unset) | Comma-separated model ids to exclude, merged with the file |
 
+The dev and prod Deployment manifests set `SYNC_INTERVAL=60`, so both
+controllers full-sync every minute; the `300` default above applies only when
+the variable is unset.
+
 `HEARTBEAT_INTERVAL` is derived as `max(1, STATUS_STALE_AFTER // 3)` and is not
 set directly. `PRICING_ENABLED`/`PRICING_*` govern the pricing resolver; the
 Deployment does not currently set them, so the defaults above apply.

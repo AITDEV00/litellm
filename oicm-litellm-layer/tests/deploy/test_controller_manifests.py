@@ -173,6 +173,16 @@ def test_exclusions_are_split_per_environment():
 
 
 @pytest.mark.parametrize("env", sorted(_MANIFESTS))
+def test_controller_full_sync_interval_is_one_minute(env: str):
+    """Both controllers full-sync every 60s instead of the 300s code default."""
+    entry = _env(env).get("SYNC_INTERVAL")
+    assert entry is not None, f"{env}: SYNC_INTERVAL must be set explicitly"
+    assert entry.get("value") == "60", (
+        f"{env}: SYNC_INTERVAL must be '60', got {entry.get('value')!r}"
+    )
+
+
+@pytest.mark.parametrize("env", sorted(_MANIFESTS))
 def test_cluster_name_names_the_physical_cluster(env: str):
     """`CLUSTER_NAME` is the local-deployment default cluster, not the environment.
 

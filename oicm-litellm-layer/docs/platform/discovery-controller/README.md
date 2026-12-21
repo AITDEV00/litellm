@@ -122,6 +122,10 @@ The controller is pinned to `adeo-gpu-03` (the Submariner gateway node) because 
 | `OICM_EXCLUSIONS_FILE` | `/etc/oicm-exclusions/exclusions.yaml` | Path to the excluded-model definitions |
 | `OICM_EXCLUDED_MODEL_IDS` | (unset) | Comma-separated model ids to exclude, merged with the file |
 
+The dev and prod Deployment manifests set `SYNC_INTERVAL=60`, so both
+controllers full-sync every minute; the `300` default above applies only when
+the variable is unset.
+
 The full env table (including `HTTP_CONCURRENCY`, `DISCOVER_CONCURRENCY`, the
 shared timeouts, and the `PRICING_*` knobs) lives in `controller/README.md`.
 There is no `ADEO_NAMESPACE`, `ENABLE_FALLBACKS`, or `ENABLE_PRICING` variable:
