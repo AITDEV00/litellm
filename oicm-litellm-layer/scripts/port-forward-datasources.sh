@@ -15,10 +15,10 @@
 #
 # Prerequisites:
 #   - An SSH tunnel to the K8s API server is already up. The one in this repo:
-#       sshpass -p 'Password123' ssh -fN -o StrictHostKeyChecking=no \
-#         -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-#         -o ExitOnForwardFailure=yes \
-#         -L 6443:10.34.104.10:6443 adeo@10.34.104.99
+    #   sshpass -p 'Password123' ssh -fN -o StrictHostKeyChecking=no \
+    #     -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    #     -o ExitOnForwardFailure=yes \
+    #     -L 6443:10.34.104.10:6443 adeo@10.34.104.99
 #   - kubectl on PATH, kubeconfig pointing at the Al Ain cluster.
 #   - `jq` if you use the optional --validate (kubectl jsonpath works too).
 #
