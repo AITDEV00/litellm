@@ -11,18 +11,18 @@ from collections.abc import Iterator
 from itertools import chain as _flatten
 from typing import Final, TypeAlias
 
-import orjson
+import meteorjson
 
 from litellm.router_utils.session_identity.lineage import Frame
 from litellm.router_utils.session_identity.views import MessageView, RequestView
 
-_ORJSON_OPTIONS: Final = orjson.OPT_SORT_KEYS | orjson.OPT_NAIVE_UTC
+_METEORJSON_OPTIONS: Final = meteorjson.OPT_SORT_KEYS | meteorjson.OPT_NAIVE_UTC
 
 FrameSeq: TypeAlias = tuple[Frame, ...]
 
 
 def _json_bytes(value: object) -> bytes:
-    return orjson.dumps(value, option=_ORJSON_OPTIONS)
+    return meteorjson.dumps(value, option=_METEORJSON_OPTIONS)
 
 
 def _tool_sort_key(tool: object) -> tuple[str, str, bytes]:
@@ -42,7 +42,7 @@ def _canonical_tools_payload(tools: object) -> bytes:
     if not isinstance(tools, list):
         return _json_bytes(tools)
     blobs: Final = tuple(sorted(_tool_sort_key(t) for t in tools))
-    return _json_bytes(tuple(orjson.Fragment(blob) for _t, _n, blob in blobs))
+    return _json_bytes(tuple(meteorjson.Fragment(blob) for _t, _n, blob in blobs))
 
 
 def _content_bytes(content: object) -> bytes:

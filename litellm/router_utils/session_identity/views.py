@@ -9,7 +9,7 @@ input with a TypeAdapter at the caller, then pass the typed value in).
 from collections.abc import Mapping, Sequence
 from typing import Final, Protocol, TypeAlias
 
-import orjson
+import meteorjson
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -55,9 +55,9 @@ def parse_lineage_record(value: object) -> LineageRecord | None:
     """One stored lineage value, or None if malformed. A single corrupt node is
     skipped by the caller rather than aborting the whole lookup."""
     try:
-        raw: Final = orjson.loads(value) if isinstance(value, (str, bytes)) else value
+        raw: Final = meteorjson.loads(value) if isinstance(value, (str, bytes)) else value
         return _LINEAGE_ADAPTER.validate_python(raw)
-    except (orjson.JSONDecodeError, ValidationError):
+    except (meteorjson.JSONDecodeError, ValidationError):
         return None
 
 

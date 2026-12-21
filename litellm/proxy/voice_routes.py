@@ -15,7 +15,7 @@ from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, Final, Protocol
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -550,7 +550,7 @@ async def create_voice(
             data = raw
         else:
             body = await request.body()
-            data = orjson.loads(body) if body else {}
+            data = meteorjson.loads(body) if body else {}
 
         data = await add_litellm_data_to_request(
             data=data,
@@ -681,7 +681,7 @@ async def _route_voice_management(
                 )
         else:
             body = await request.body()
-            raw = orjson.loads(body) if body else {}
+            raw = meteorjson.loads(body) if body else {}
 
         data = await add_litellm_data_to_request(
             data=raw,
@@ -887,7 +887,7 @@ async def audio_script(
     data: Dict = {}
     try:
         body = await request.body()
-        raw = orjson.loads(body) if body else {}
+        raw = meteorjson.loads(body) if body else {}
 
         data = await add_litellm_data_to_request(
             data=raw,
