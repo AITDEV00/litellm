@@ -1381,10 +1381,10 @@ def _patched_route(monkeypatch: pytest.MonkeyPatch, pod_response: dict) -> None:
 
 
 def _body_of(result: object) -> dict:
-    import orjson
+    import meteorjson
 
     assert isinstance(result, JSONResponse)
-    return orjson.loads(bytes(result.body))
+    return meteorjson.loads(bytes(result.body))
 
 
 class TestHiddenParamsNeverReachVoiceClients:
