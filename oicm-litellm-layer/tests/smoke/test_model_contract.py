@@ -14,6 +14,7 @@ import os
 import struct
 import wave
 from pathlib import Path
+from typing import Final
 
 import pytest
 
@@ -434,6 +435,8 @@ class TestChatCompletions:
         # The /model/info mode filters out non-chat surfaces; a fixed
         # max_tokens budget keeps an always-on reasoning model from spending
         # it all on reasoning_content and returning an empty content string.
+        # Try served candidates until one responds, since the model list can
+        # retain an entry whose backing deployment is currently unavailable.
         listing = gw.get("/v1/models", key=key)
         assert isinstance(listing, Success), f"model listing failed: {error_detail(listing)}"
         served: set[str] = {m["id"] for m in listing.body["data"]}
@@ -445,19 +448,26 @@ class TestChatCompletions:
             if item.get("model_info", {}).get("mode") == "chat" and item["model_name"] in served
         ]
         assert chat_models, "no chat deployment serves this key"
-        result = gw.post(
-            "/v1/chat/completions",
-            key=key,
-            json={
-                "model": chat_models[0],
-                "messages": [{"role": "user", "content": "Say hello in one word."}],
-                "max_tokens": 256,
-            },
-        )
-        assert isinstance(result, Success), f"chat failed: {error_detail(result)}"
-        choices = result.body.get("choices")
-        assert choices, "no choices"
-        assert choices[0].get("message", {}).get("content"), "empty content"
+
+        def _chat_attempt(model: str) -> tuple[str, Success] | None:
+            result: Final = gw.post(
+                "/v1/chat/completions",
+                key=key,
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Say hello in one word."}],
+                    "max_tokens": 256,
+                },
+            )
+            if not isinstance(result, Success):
+                return None
+            choices: Final = result.body.get("choices")
+            if choices and choices[0].get("message", {}).get("content"):
+                return (model, result)
+            return None
+
+        succeeded: Final = next(filter(None, map(_chat_attempt, chat_models)), None)
+        assert succeeded is not None, f"no chat candidate returned content; tried {chat_models}"
 
 
 class TestImageGeneration:
