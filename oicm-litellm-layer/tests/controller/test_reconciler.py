@@ -1034,6 +1034,39 @@ async def test_rename_patches_the_name_instead_of_replacing_the_row():
 
 
 @pytest.mark.asyncio
+async def test_rename_retains_the_deployment_in_new_state():
+    """A rename must keep its key in controller state.
+
+    Dropping the key caused the next watch ADDED replay to register the same
+    deployment again because `_handle_add` keys idempotence off `_state`.
+    """
+    reconciler = _reconciler_with_costs(None)
+    uuid = "aefa9f5e-2b05-44e1-9fca-e91c041f1a97"
+    early = build_model(
+        uuid=uuid,
+        model_id="vllm-sr/d3-turbo-FP8",
+        ready_replicas=1,
+        total_replicas=1,
+    )
+    settled = replace(
+        early,
+        model_id="vllm-sr/d3-turbo",
+        model_name="vllm-sr/d3-turbo",
+    )
+    entry = _entry_matching(early, "id-8155c066")
+
+    plan = await reconciler.compute_plan(
+        {uuid: settled}, {uuid: [entry]}
+    )
+
+    assert plan.deletes == []
+    assert plan.registers == []
+    assert plan.renames[0][0] == "id-8155c066"
+    assert plan.renames[0][1] == "vllm-sr/d3-turbo"
+    assert plan.new_state == {uuid: settled}
+
+
+@pytest.mark.asyncio
 async def test_rename_params_match_the_patch_lane():
     """The rename lane and the patch lane are one builder, `_discovery_params`.
 

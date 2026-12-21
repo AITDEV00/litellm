@@ -127,7 +127,7 @@ full_sync() [controller.py:84]
     ├── 4. EXECUTE PLAN: reconciler.execute(plan)
     │   └── litellm.batch(deletes, registers, patches)  ← concurrent HTTP
     │
-    ├── 5. UPDATE STATE: _state = plan.new_state, _litellm_id_map = plan.new_id_map
+    ├── 5. UPDATE STATE (under _reconcile_lock): _state = plan.new_state
     │
     └── 6. FALLBACKS: fallback_reconciler.reconcile()  ← log-only, no-op
 ```
@@ -151,7 +151,7 @@ _handle_add(uuid, dep) [controller.py:170]
     ├── pricing_resolver.resolve(model_id)
     ├── litellm.register_model(model, inherited)  ← direct register, bypasses reconciler
     │
-    └── update _litellm_id_map + _state
+    └── update _state (under _reconcile_lock)
 
 _handle_delete(uuid) [controller.py:215]
     ├── litellm.deregister_model(litellm_id)  ← direct delete
@@ -517,3 +517,32 @@ These are architectural issues that require larger changes. Documented for aware
 **Location**: `litellm_client.py:38`
 **Impact**: If litellm proxy is temporarily down, returns `{}`, causing full_sync to re-register all models (duplicates)
 **Fix**: Raise the exception and let full_sync skip the cycle, or return a sentinel that compute_plan recognizes as "litellm unavailable"
+
+---
+
+## Update 2026-12-21: rename state retention and watch idempotency
+
+### Root cause from production
+
+Deployment `aefa9f5e-2b05-44e1-9fca-e91c041f1a97` first registered as `vllm-sr/d3-turbo-FP8`, then renamed in place to `vllm-sr/d3-turbo`. The rename branch in `SyncReconciler.compute_plan` emitted `plan.renames` but continued without adding the deployment to `plan.new_state`. `full_sync` replaced `_state` with that incomplete map, and the next watch `ADDED` replay found the uuid missing and called `register_model` again, creating a second gateway row. The following full sync deleted the duplicate through `_pick_richest_entry`.
+
+The provisional-to-settled rename behavior is intentional and preserved: an early or not-ready identity stays registered and blocked, then the settled model id renames the row in place so its LiteLLM id and operator-set params survive.
+
+### Changes applied
+
+- `SyncReconciler.compute_plan` retains the renamed model in `plan.new_state` (`controller/reconciler.py`).
+- `DiscoveryController._handle_add` checks the gateway inventory before `register_model`; an existing `oicm_uuid` records state and skips registration, while a failed inventory read defers the add.
+- `DiscoveryController` serializes `full_sync` and watch state mutations with `_reconcile_lock`.
+- Removed the write-only `_litellm_id_map` field; full sync rebuilds state from gateway inventory and no production reader consumed the map.
+- Regression tests: `test_rename_retains_the_deployment_in_new_state`, `test_watch_add_skips_a_row_already_registered_in_the_gateway`, `test_watch_add_defers_registration_when_gateway_inventory_is_unreadable`, and `test_concurrent_add_events_register_a_deployment_once`.
+
+### Remaining follow-ups
+
+- Process Kubernetes watch events as they arrive instead of buffering until `WATCH_TIMEOUT`.
+- Re-probe on deployment modification or readiness transition so a settled model id converges without waiting for the periodic sync interval.
+- Extract `compute_plan` branches if a clean seam emerges; the rename and fallback paths still share `plan.new_state` and `plan.new_id_map`.
+
+### Code smell technique result
+
+- L1 pyflakes and vulture report no new findings in the changed controller files or tests. The changed test file's local imports moved to module scope; the remaining ruff findings are the pre-existing `compute_plan` complexity (`PLR0912`/`PLR0915`) and unrelated controller files.
+- L2/L3 removed the write-only `_litellm_id_map` field, verified every new helper and lock reference has a consumer, and found no stale symbol references in the changed paths.

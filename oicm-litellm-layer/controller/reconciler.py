@@ -332,6 +332,7 @@ class SyncReconciler:
                 if existing_id:
                     params = await self._discovery_params(model)
                     plan.renames.append((existing_id, model.model_name, params))
+                    plan.new_state[key] = model
                 else:
                     pricing = await self.pricing.resolve(model.model_id)
                     plan.registers.append((model, pricing_to_params(pricing)))

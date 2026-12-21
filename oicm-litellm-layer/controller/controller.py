@@ -83,7 +83,7 @@ class DiscoveryController:
             persister=StatusPersister(self.litellm),
         )
         self._state: Dict[str, OicmModel] = {}
-        self._litellm_id_map: Dict[str, str] = {}
+        self._reconcile_lock = asyncio.Lock()
         self._running = False
 
     async def start(self):
@@ -228,37 +228,37 @@ class DiscoveryController:
             if key not in excluded_keys
         }
 
-        try:
-            litellm_by_key = await self.litellm.list_all_models_by_key()
-        except Exception:
-            # The registry's current contents are unknown, so there is no safe
-            # plan to compute: every deployment would look unregistered and be
-            # created a second time. Skip this cycle and let the next one try.
-            logger.exception("Could not read the registered models; skipping this sync")
-            return
-        # Existence comes from the poller's latest snapshots, not from a fresh
-        # fetch here. The poll loop is the single writer, so this reads the same
-        # map the poller just produced instead of issuing a second identical
-        # call and blocking the reconcile on OICM.
-        oicm_models = {
-            key: model
-            for key, model in _summaries_to_models(self.status_poller.snapshots).items()
-            if key not in excluded_keys and not excluded(model, self.exclusions)
-        }
+        async with self._reconcile_lock:
+            try:
+                litellm_by_key = await self.litellm.list_all_models_by_key()
+            except Exception:
+                # The registry's current contents are unknown, so there is no safe
+                # plan to compute: every deployment would look unregistered and be
+                # created a second time. Skip this cycle and let the next one try.
+                logger.exception("Could not read the registered models; skipping this sync")
+                return
+            # Existence comes from the poller's latest snapshots, not from a fresh
+            # fetch here. The poll loop is the single writer, so this reads the same
+            # map the poller just produced instead of issuing a second identical
+            # call and blocking the reconcile on OICM.
+            oicm_models = {
+                key: model
+                for key, model in _summaries_to_models(self.status_poller.snapshots).items()
+                if key not in excluded_keys and not excluded(model, self.exclusions)
+            }
 
-        plan = await self.reconciler.compute_plan(
-            discovered,
-            litellm_by_key,
-            oicm_models,
-            allow_deletes=not discovery_failed,
-            failed_sources=self.status_poller.failed_sources,
-            failed_clusters=self.status_poller.failed_clusters,
-        )
-        await self.reconciler.execute(plan)
+            plan = await self.reconciler.compute_plan(
+                discovered,
+                litellm_by_key,
+                oicm_models,
+                allow_deletes=not discovery_failed,
+                failed_sources=self.status_poller.failed_sources,
+                failed_clusters=self.status_poller.failed_clusters,
+            )
+            await self.reconciler.execute(plan)
 
-        self._state = plan.new_state
-        self._litellm_id_map = plan.new_id_map
-        logger.info("Full sync complete: %d models registered", len(self._state))
+            self._state = plan.new_state
+            logger.info("Full sync complete: %d models registered", len(self._state))
 
         await self.fallback_reconciler.reconcile()
 
@@ -307,6 +307,22 @@ class DiscoveryController:
             elif event_type == "MODIFIED":
                 await self._handle_modify(uuid, dep)
 
+    async def _registered_models_for_add(
+        self,
+    ) -> Optional[Dict[str, List[dict]]]:
+        """Return the gateway inventory, or None when it cannot be read.
+
+        None must stay distinct from an empty map: treating an unreadable
+        registry as "nothing is registered" would create duplicate rows.
+        """
+        try:
+            return await self.litellm.list_all_models_by_key()
+        except Exception:
+            logger.exception(
+                "Could not read the registered models; deferring watch add to full sync"
+            )
+            return None
+
     async def _handle_add(self, uuid: str, dep):
         if not self._running:
             return
@@ -330,26 +346,48 @@ class DiscoveryController:
             return
 
         serving = (dep.status.ready_replicas or 0) > 0
-        for key, discovered in models.items():
-            model = discovered if serving else replace(discovered, serving=False)
-            if key in self._state:
-                # A redeploy can reuse the uuid, so the k8s object is the real
-                # record and has to replace any non-serving placeholder from
-                # OICM rather than be skipped as a duplicate.
-                self._state[key] = model
-                continue
-            pricing = await self.pricing_resolver.resolve(model.model_id)
-            inherited = pricing_to_params(pricing)
-            litellm_id = await self.litellm.register_model(model, inherited)
-            if litellm_id:
-                self._litellm_id_map[key] = litellm_id
-                self._state[key] = model
-                if not serving:
-                    # A new row starts routable, and the status poll may be up to
-                    # one interval away, so pause it here to avoid a brief window
-                    # where a non-serving deployment is selectable. OICM remains
-                    # the authority: the next status write reconciles this.
-                    await self.litellm.set_blocked(litellm_id, True)
+        async with self._reconcile_lock:
+            needs_inventory = any(key not in self._state for key in models)
+            registered = await self._registered_models_for_add() if needs_inventory else {}
+            for key, discovered in models.items():
+                model = discovered if serving else replace(discovered, serving=False)
+                if key in self._state:
+                    # A redeploy can reuse the uuid, so the k8s object is the real
+                    # record and has to replace any non-serving placeholder from
+                    # OICM rather than be skipped as a duplicate.
+                    self._state[key] = model
+                    continue
+                if registered is None:
+                    continue
+                entries = registered.get(key)
+                if entries:
+                    existing_id = next(
+                        (
+                            entry.get("model_id")
+                            for entry in entries
+                            if entry.get("model_id")
+                        ),
+                        None,
+                    )
+                    self._state[key] = model
+                    logger.info(
+                        "Deployment j-%s already registered as litellm_id=%s; "
+                        "skipping duplicate registration",
+                        uuid[:8],
+                        existing_id,
+                    )
+                    continue
+                pricing = await self.pricing_resolver.resolve(model.model_id)
+                inherited = pricing_to_params(pricing)
+                litellm_id = await self.litellm.register_model(model, inherited)
+                if litellm_id:
+                    self._state[key] = model
+                    if not serving:
+                        # A new row starts routable, and the status poll may be up to
+                        # one interval away, so pause it here to avoid a brief window
+                        # where a non-serving deployment is selectable. OICM remains
+                        # the authority: the next status write reconciles this.
+                        await self.litellm.set_blocked(litellm_id, True)
 
     async def _handle_delete(self, uuid: str):
         """The k8s Deployment is gone. OICM decides whether the row goes.
@@ -359,38 +397,43 @@ class DiscoveryController:
         does not. Routing is left to the status poll, which owns `blocked`, and
         the next full sync removes the row only if OICM no longer lists it.
         """
-        model = self._state.get(uuid)
-        if model is None:
-            logger.warning(
-                "Delete event for j-%s but no model in map; "
-                "full_sync will clean up on next cycle",
-                uuid[:8],
-            )
-            return
+        async with self._reconcile_lock:
+            model = self._state.get(uuid)
+            if model is None:
+                logger.warning(
+                    "Delete event for j-%s but no model in map; "
+                    "full_sync will clean up on next cycle",
+                    uuid[:8],
+                )
+                return
 
-        if model.serving:
-            self._state[uuid] = replace(
-                model, serving=False, ready_replicas=0, total_replicas=0
-            )
+            if model.serving:
+                self._state[uuid] = replace(
+                    model, serving=False, ready_replicas=0, total_replicas=0
+                )
         await self.fallback_reconciler.reconcile()
 
     async def _handle_modify(self, uuid: str, dep):
         ready = dep.status.ready_replicas or 0
         serving = ready > 0
+        needs_add = False
 
-        if uuid in self._state:
-            # OicmModel is frozen; replace() is the only way to apply the
-            # replica update. `blocked` is not touched here: the status poll
-            # owns it from OICM's `serving_available`, and two writers of one
-            # column would be two opinions about the same fact.
-            previous = self._state[uuid]
-            self._state[uuid] = replace(
-                previous,
-                ready_replicas=ready,
-                total_replicas=dep.status.replicas or 0,
-                serving=serving,
-            )
-        else:
+        async with self._reconcile_lock:
+            if uuid in self._state:
+                # OicmModel is frozen; replace() is the only way to apply the
+                # replica update. `blocked` is not touched here: the status poll
+                # owns it from OICM's `serving_available`, and two writers of one
+                # column would be two opinions about the same fact.
+                previous = self._state[uuid]
+                self._state[uuid] = replace(
+                    previous,
+                    ready_replicas=ready,
+                    total_replicas=dep.status.replicas or 0,
+                    serving=serving,
+                )
+            else:
+                needs_add = True
+        if needs_add:
             await self._handle_add(uuid, dep)
 
     async def _periodic_resync(self):

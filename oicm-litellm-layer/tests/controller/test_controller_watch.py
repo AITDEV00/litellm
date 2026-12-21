@@ -6,6 +6,9 @@ registered and visible, and it must leave the routing pool, because leaving it
 routable sends every request at a Service that no longer exists.
 """
 
+import asyncio
+import contextlib
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,6 +16,7 @@ import pytest
 
 from controller.controller import DiscoveryController
 from controller.models import OicmModel
+from controller.status import OicmStatusSnapshot
 
 
 def _model(uuid="uuid-1", serving=True, ready=1):
@@ -33,7 +37,7 @@ def _deployment(ready_replicas, replicas=1):
     )
 
 
-def _controller(models, serving=True):
+def _controller(models):
     """A controller with discovery and the gateway stubbed out.
 
     Dependencies are injected rather than monkeypatched, so the handlers are
@@ -47,6 +51,7 @@ def _controller(models, serving=True):
         return_value={m.deployment_id: m for m in models}
     )
     controller.pricing_resolver.resolve = AsyncMock(return_value=None)
+    controller.litellm.list_all_models_by_key = AsyncMock(return_value={})
     controller.litellm.register_model = AsyncMock(return_value="litellm-id")
     controller.litellm.set_blocked = AsyncMock(return_value=True)
     controller.fallback_reconciler.reconcile = AsyncMock()
@@ -57,10 +62,6 @@ class TestDeploymentDeclaration:
     """The snapshot join that feeds every declared-fact detection tier."""
 
     def test_the_polled_server_identity_reaches_the_declaration(self):
-        from datetime import datetime, timezone
-
-        from controller.status import OicmStatusSnapshot
-
         snap = OicmStatusSnapshot(
             workspace_id="ws1",
             workload_id="uuid-1",
@@ -105,8 +106,6 @@ class TestDeploymentDeclaration:
         assert controller._declared_task("never-polled") is None
 
     def test_a_submariner_uuid_joins_on_the_bare_workload_id(self):
-        from controller.status import OicmStatusSnapshot
-
         snap = OicmStatusSnapshot(
             workspace_id="ws1",
             workload_id="766b1720",
@@ -177,7 +176,6 @@ async def test_deployment_losing_its_pods_updates_state_without_writing_blocked(
     model = _model()
     controller = _controller([])
     controller._state[model.deployment_id] = model
-    controller._litellm_id_map[model.deployment_id] = "litellm-id"
 
     await controller._handle_modify("uuid-1", _deployment(ready_replicas=0))
 
@@ -191,7 +189,6 @@ async def test_deployment_regaining_pods_updates_state_without_writing_blocked()
     model = _model(serving=False, ready=0)
     controller = _controller([])
     controller._state[model.deployment_id] = model
-    controller._litellm_id_map[model.deployment_id] = "litellm-id"
 
     await controller._handle_modify("uuid-1", _deployment(ready_replicas=1))
 
@@ -205,7 +202,6 @@ async def test_unchanged_serving_state_does_not_write():
     model = _model()
     controller = _controller([])
     controller._state[model.deployment_id] = model
-    controller._litellm_id_map[model.deployment_id] = "litellm-id"
 
     await controller._handle_modify("uuid-1", _deployment(ready_replicas=3, replicas=3))
 
@@ -224,14 +220,11 @@ async def test_delete_keeps_the_row_and_lets_oicm_decide_removal():
     model = _model()
     controller = _controller([])
     controller._state[model.deployment_id] = model
-    controller._litellm_id_map[model.deployment_id] = "litellm-id"
 
     await controller._handle_delete("uuid-1")
 
     controller.litellm.set_blocked.assert_not_awaited()
     assert controller._state[model.deployment_id].serving is False
-    # The id map must survive, or the next full sync could not resume it.
-    assert controller._litellm_id_map[model.deployment_id] == "litellm-id"
 
 
 @pytest.mark.asyncio
@@ -245,10 +238,93 @@ async def test_redeploy_reusing_the_uuid_replaces_the_placeholder():
     placeholder = _model(serving=False, ready=0)
     controller = _controller([_model()])
     controller._state[placeholder.deployment_id] = placeholder
-    controller._litellm_id_map[placeholder.deployment_id] = "litellm-id"
 
     await controller._handle_add("uuid-1", _deployment(ready_replicas=1))
 
     controller.litellm.register_model.assert_not_awaited()
     controller.litellm.set_blocked.assert_not_awaited()
     assert controller._state[placeholder.deployment_id].serving is True
+
+
+@pytest.mark.asyncio
+async def test_watch_add_skips_a_row_already_registered_in_the_gateway():
+    """A replayed ADDED event must not create a second row for the same uuid."""
+    model = _model()
+    controller = _controller([model])
+    controller.litellm.list_all_models_by_key = AsyncMock(
+        return_value={
+            model.deployment_id: [
+                {
+                    "model_id": "existing-litellm-id",
+                    "model_name": model.model_name,
+                    "model_info": {"oicm_uuid": model.deployment_id},
+                }
+            ]
+        }
+    )
+
+    await controller._handle_add("uuid-1", _deployment(ready_replicas=1))
+
+    controller.litellm.register_model.assert_not_awaited()
+    controller.litellm.set_blocked.assert_not_awaited()
+    assert controller._state[model.deployment_id] == model
+
+
+@pytest.mark.asyncio
+async def test_watch_add_defers_registration_when_gateway_inventory_is_unreadable():
+    """An unknown gateway registry must not be read as "not registered"."""
+    model = _model()
+    controller = _controller([model])
+    controller.litellm.list_all_models_by_key = AsyncMock(
+        side_effect=RuntimeError("gateway unavailable")
+    )
+
+    await controller._handle_add("uuid-1", _deployment(ready_replicas=1))
+
+    controller.litellm.register_model.assert_not_awaited()
+    assert model.deployment_id not in controller._state
+
+
+@pytest.mark.asyncio
+async def test_concurrent_add_events_register_a_deployment_once():
+    """Two ADDED events for one deployment must serialize under one lock."""
+    model = _model()
+    controller = _controller([model])
+    discoveries = 0
+    second_discovered = asyncio.Event()
+    first_entered = asyncio.Event()
+    second_entered = asyncio.Event()
+    release = asyncio.Event()
+    register_calls = 0
+
+    async def discover(_dep):
+        nonlocal discoveries
+        discoveries += 1
+        if discoveries == 2:
+            second_discovered.set()
+        return {model.deployment_id: model}
+
+    async def register(_model, _inherited):
+        nonlocal register_calls
+        register_calls += 1
+        if register_calls == 1:
+            first_entered.set()
+        else:
+            second_entered.set()
+        await release.wait()
+        return "litellm-id"
+
+    controller.local_source.discover_for_deployment = AsyncMock(side_effect=discover)
+    controller.litellm.register_model = AsyncMock(side_effect=register)
+    dep = _deployment(ready_replicas=1)
+
+    first = asyncio.create_task(controller._handle_add("uuid-1", dep))
+    await first_entered.wait()
+    second = asyncio.create_task(controller._handle_add("uuid-1", dep))
+    await second_discovered.wait()
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(second_entered.wait(), timeout=0.05)
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert register_calls == 1
