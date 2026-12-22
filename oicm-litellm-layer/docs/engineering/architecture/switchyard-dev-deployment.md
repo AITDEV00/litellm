@@ -134,6 +134,10 @@ itself never forwards it. The hook:
   does not fabricate a concurrency limit or read unused legacy cache keys under
   `usage-based-routing-v2`
 - restates `Content-Type: application/json`, because the header map is rebuilt
+- `GET /v1/routing/session-stats` is bounded by a 64 MiB log snapshot limit and
+  can be disabled with `SWITCHYARD_DISABLE_SESSION_STATS=1` or protected with
+  `SWITCHYARD_SESSION_STATS_TOKEN`; production should use the disable switch or
+  token until log retention and access controls are verified
 
 A consequence verified live: the caller's key must be **entitled to the child
 models too**, because `forward_auth` re-authenticates every child call as that
