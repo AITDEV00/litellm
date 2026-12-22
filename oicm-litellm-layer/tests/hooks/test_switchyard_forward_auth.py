@@ -658,3 +658,59 @@ async def test_usage_v2_does_not_read_legacy_capacity_keys(monkeypatch: pytest.M
     snapshot = json.loads(out["extra_headers"]["x-switchyard-tier-capacity"])
     assert "rho" not in snapshot["tiers"]["efficient"]
     assert "in_flight" not in snapshot["tiers"]["efficient"]
+
+
+@pytest.mark.asyncio
+async def test_prometheus_metrics_are_merged_with_schema_and_confidence(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import litellm_hooks.switchyard_forward_auth as hook_module
+
+    import litellm.integrations.prometheus_helpers.prometheus_api as prom_api
+
+    async def no_cooldowns(_router: object) -> frozenset[str]:
+        return frozenset()
+
+    async def fake_query(expression: str) -> list[dict[str, object]]:
+        if "litellm_llm_api_latency_metric_bucket" in expression:
+            quantile = "0.90" if "0.90" in expression else "0.50"
+            value = "0.8" if quantile == "0.90" else "0.3"
+            return [{"metric": {"model_group": "efficient-model"}, "value": [0, value]}]
+        if "litellm_llm_api_latency_metric_count" in expression:
+            return [{"metric": {"model_group": "efficient-model"}, "value": [0, "12"]}]
+        if "litellm_deployment_failure_responses_total" in expression:
+            return [{"metric": {"model_group": "efficient-model"}, "value": [0, "1"]}]
+        if "litellm_deployment_total_requests_total" in expression:
+            return [{"metric": {"model_group": "efficient-model"}, "value": [0, "20"]}]
+        if "in_progress" in expression:
+            return [{"metric": {"model_id": "eff-1"}, "value": [0, "3"]}]
+        return []
+
+    monkeypatch.setattr(prom_api, "query_prometheus_instant", fake_query)
+    monkeypatch.setattr(hook_module, "_cooldown_ids", no_cooldowns)
+    monkeypatch.setenv("SWITCHYARD_TIER_MODELS", '{"efficient":"efficient-model"}')
+    router = _FakeRouter(
+        {
+            "efficient-model": [
+                {
+                    "model_info": {"id": "eff-1"},
+                    "litellm_params": {"max_parallel_requests": 8},
+                }
+            ]
+        },
+        {},
+    )
+    hook = SwitchyardForwardAuth(router=lambda: router)
+    snapshot = await hook._build_capacity_snapshot(include_prometheus=True)
+
+    assert snapshot is not None
+    assert snapshot["source"] == "prometheus+router"
+    entry = snapshot["tiers"]["efficient"]
+    assert entry["latency_ms_p50"] == 0.3
+    assert entry["latency_ms_p90"] == 0.8
+    assert entry["latency_samples"] == 12
+    assert entry["failure_rate"] == 1 / 20
+    assert entry["request_rate"] == 20
+    assert entry["in_flight"] == 3
+    assert entry["rho"] == 3 / 8
+    assert entry["latency_confidence"] == "medium"

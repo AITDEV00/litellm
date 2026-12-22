@@ -283,16 +283,74 @@ class SwitchyardForwardAuth(CustomLogger):
         router: Callable[[], object | None] | None = None,
         refresh_interval_s: float = _SNAPSHOT_REFRESH_SECONDS,
         max_age_s: float = _SNAPSHOT_MAX_AGE_SECONDS,
+        refresh_timeout_s: float = 12.0,
     ) -> None:
         super().__init__()
         self._router = router or _default_router
         self._refresh_interval_s = refresh_interval_s
         self._max_age_s = max_age_s
+        self._refresh_timeout_s = refresh_timeout_s
         self._snapshot: dict[str, object] | None = None
         self._snapshot_captured_at = 0.0
         self._snapshot_task: asyncio.Task[None] | None = None
 
-    async def _build_capacity_snapshot(self) -> dict[str, object] | None:
+    async def _prometheus_metrics_by_group(
+        self, model_groups: dict[str, str], router: object
+    ) -> dict[str, dict[str, object]]:
+        try:
+            from litellm.integrations.prometheus_helpers.prometheus_api import query_prometheus_instant
+        except Exception:  # noqa: BLE001  # metric helper is optional
+            return {}
+        queries = {
+            "latency_ms_p50": "histogram_quantile(0.50, sum by (le, model_group) (rate(litellm_llm_api_latency_metric_bucket[2m])))",
+            "latency_ms_p90": "histogram_quantile(0.90, sum by (le, model_group) (rate(litellm_llm_api_latency_metric_bucket[2m])))",
+            "latency_ms_p50_baseline": "histogram_quantile(0.50, sum by (le, model_group) (rate(litellm_llm_api_latency_metric_bucket[10m])))",
+            "latency_ms_p90_baseline": "histogram_quantile(0.90, sum by (le, model_group) (rate(litellm_llm_api_latency_metric_bucket[10m])))",
+            "latency_samples": "sum by (model_group) (increase(litellm_llm_api_latency_metric_count[2m]))",
+            "ttft_ms_p50": "histogram_quantile(0.50, sum by (le, model_group) (rate(litellm_llm_api_time_to_first_token_metric_bucket[2m])))",
+            "failure_rate": "sum by (model_group) (rate(litellm_deployment_failure_responses_total[2m]))",
+            "request_rate": "sum by (model_group) (rate(litellm_deployment_total_requests_total[2m]))",
+            "in_flight_by_model": "sum by (model_id) (litellm_deployment_in_progress_requests)",
+        }
+        metrics: dict[str, dict[str, object]] = {}
+        for key, expression in queries.items():
+            try:
+                raw = await asyncio.wait_for(query_prometheus_instant(expression), timeout=2.0)
+            except Exception:  # noqa: BLE001  # Prometheus is optional and best-effort
+                continue
+            if not isinstance(raw, list):
+                continue
+            for entry in raw:
+                if not isinstance(entry, dict):
+                    continue
+                labels = entry.get("metric")
+                value_pair = entry.get("value")
+                if not isinstance(labels, dict) or not isinstance(value_pair, list) or len(value_pair) < 2:
+                    continue
+                try:
+                    value = float(value_pair[1])
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(value):
+                    continue
+                if key == "in_flight_by_model":
+                    model_id = labels.get("model_id")
+                    if not isinstance(model_id, str) or model_id not in model_groups:
+                        continue
+                    tier = model_groups[model_id]
+                    metrics.setdefault(tier, {})
+                    metrics[tier]["in_flight"] = metrics[tier].get("in_flight", 0) + value
+                    continue
+                group = labels.get("model_group")
+                if not isinstance(group, str) or not group:
+                    continue
+                tier = model_groups.get(group)
+                if tier is None:
+                    continue
+                metrics.setdefault(tier, {})[key] = value
+        return metrics
+
+    async def _build_capacity_snapshot(self, include_prometheus: bool = False) -> dict[str, object] | None:
         router = self._router()
         if router is None:
             return None
@@ -301,6 +359,8 @@ class SwitchyardForwardAuth(CustomLogger):
         legacy_cache_available = routing_strategy != "usage-based-routing-v2"
         now_ms = int(time.time() * 1000)
         tiers: dict[str, object] = {}
+        model_group_by_tier = dict(_tier_models())
+        deployment_to_tier: dict[str, str] = {}
         for tier, model_group in _tier_models():
             try:
                 raw_deployments = getattr(router, "get_model_list")(model_name=model_group)
@@ -308,6 +368,8 @@ class SwitchyardForwardAuth(CustomLogger):
                 raw_deployments = None
             deployments = raw_deployments if isinstance(raw_deployments, list) else []
             ids = [deployment_id for deployment in deployments if (deployment_id := _deployment_id(deployment))]
+            for deployment_id in ids:
+                deployment_to_tier[deployment_id] = tier
             if not deployments:
                 tiers[tier] = {
                     "healthy": False,
@@ -373,11 +435,57 @@ class SwitchyardForwardAuth(CustomLogger):
         }
         if cooldowns is None:
             snapshot["degraded"] = "cooldown_unavailable"
+        if include_prometheus:
+            group_to_tier = {model_group: tier for tier, model_group in model_group_by_tier.items()}
+            try:
+                prometheus = await self._prometheus_metrics_by_group(
+                    {**group_to_tier, **deployment_to_tier},
+                    router,
+                )
+            except Exception:  # noqa: BLE001  # Prometheus degradation must not block routing
+                prometheus = {}
+            if prometheus:
+                snapshot["source"] = "prometheus+router"
+                for tier, metrics in prometheus.items():
+                    raw_entry = tiers.get(tier)
+                    entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
+                    for key in (
+                        "latency_ms_p50",
+                        "latency_ms_p90",
+                        "latency_ms_p50_baseline",
+                        "latency_ms_p90_baseline",
+                        "latency_samples",
+                        "ttft_ms_p50",
+                    ):
+                        if key in metrics:
+                            entry[key] = metrics[key]
+                    if "failure_rate" in metrics:
+                        entry["failure_rate_per_second"] = metrics["failure_rate"]
+                    if "request_rate" in metrics:
+                        entry["request_rate"] = metrics["request_rate"]
+                    if isinstance(metrics.get("failure_rate"), (int, float)) and isinstance(
+                        metrics.get("request_rate"), (int, float)
+                    ):
+                        rate = float(metrics["request_rate"])
+                        entry["failure_rate"] = (
+                            min(1.0, max(0.0, float(metrics["failure_rate"]) / rate)) if rate > 0 else 0.0
+                        )
+                    if "in_flight" in metrics:
+                        entry["in_flight"] = max(0, int(metrics["in_flight"]))
+                        capacity = entry.get("capacity")
+                        if isinstance(capacity, int) and capacity > 0:
+                            rho = min(1.0, max(0.0, float(entry["in_flight"]) / capacity))
+                            entry["rho"] = rho
+                            entry["headroom"] = max(0.0, 1.0 - rho)
+                    samples = metrics.get("latency_samples")
+                    if isinstance(samples, (int, float)):
+                        entry["latency_confidence"] = "high" if samples >= 20 else "medium" if samples >= 5 else "low"
+                    tiers[tier] = entry
         return snapshot
 
-    async def _refresh_capacity_snapshot(self) -> dict[str, object] | None:
+    async def _refresh_capacity_snapshot(self, include_prometheus: bool = True) -> dict[str, object] | None:
         try:
-            snapshot = await self._build_capacity_snapshot()
+            snapshot = await self._build_capacity_snapshot(include_prometheus=include_prometheus)
         except Exception:  # noqa: BLE001  # capacity telemetry must never block the request
             return None
         if snapshot is not None:
@@ -388,7 +496,14 @@ class SwitchyardForwardAuth(CustomLogger):
     def _schedule_snapshot_refresh(self) -> None:
         if self._snapshot_task is not None and not self._snapshot_task.done():
             return
-        self._snapshot_task = asyncio.create_task(self._refresh_capacity_snapshot())
+
+        async def refresh() -> None:
+            try:
+                await asyncio.wait_for(self._refresh_capacity_snapshot(), timeout=self._refresh_timeout_s)
+            except TimeoutError:
+                return
+
+        self._snapshot_task = asyncio.create_task(refresh())
 
     async def _capacity_snapshot(self) -> dict[str, object] | None:
         now = time.monotonic()
@@ -399,7 +514,7 @@ class SwitchyardForwardAuth(CustomLogger):
         if self._snapshot is not None:
             self._schedule_snapshot_refresh()
             return self._snapshot
-        return await self._refresh_capacity_snapshot()
+        return await self._refresh_capacity_snapshot(include_prometheus=False)
 
     def _encode_snapshot(self, snapshot: dict[str, object]) -> str | None:
         encoded = json.dumps(snapshot, separators=(",", ":"), allow_nan=False)
