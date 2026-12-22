@@ -347,6 +347,14 @@ class SwitchyardForwardAuth(CustomLogger):
                 tier = model_groups.get(group)
                 if tier is None:
                     continue
+                if key in (
+                    "latency_ms_p50",
+                    "latency_ms_p90",
+                    "latency_ms_p50_baseline",
+                    "latency_ms_p90_baseline",
+                    "ttft_ms_p50",
+                ):
+                    value *= 1000.0
                 metrics.setdefault(tier, {})[key] = value
         return metrics
 

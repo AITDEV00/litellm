@@ -706,8 +706,8 @@ async def test_prometheus_metrics_are_merged_with_schema_and_confidence(
     assert snapshot is not None
     assert snapshot["source"] == "prometheus+router"
     entry = snapshot["tiers"]["efficient"]
-    assert entry["latency_ms_p50"] == 0.3
-    assert entry["latency_ms_p90"] == 0.8
+    assert entry["latency_ms_p50"] == 300
+    assert entry["latency_ms_p90"] == 800
     assert entry["latency_samples"] == 12
     assert entry["failure_rate"] == 1 / 20
     assert entry["request_rate"] == 20
