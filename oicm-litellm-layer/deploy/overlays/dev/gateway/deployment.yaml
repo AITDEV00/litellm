@@ -106,6 +106,12 @@ spec:
                   key: dbname
             - name: LITELLM_PGBOUNCER_ENABLED
               value: "true"
+            # Dev shares the prod Redis instance, so it must stay on its own
+            # logical database. On db 0 its drainers pop the prod spend and
+            # rollup buffer keys (and contend on the same pod locks), silently
+            # moving prod transactions into the dev database.
+            - name: REDIS_DB
+              value: "1"
             # Client-distribution slice: dev has its own RustFS store
             # (rustfs-dev) with its own credentials, so override the
             # base's prod values.

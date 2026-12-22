@@ -90,6 +90,9 @@ _DEV_ONLY_ENV_VARS: Final = frozenset(
         "DATABASE_USERNAME",
         "DATABASE_PASSWORD",
         "DATABASE_NAME",
+        # Dev shares prod's Redis instance; DB 1 keeps dev's cache, rate
+        # limits, pod locks, and transaction buffers out of prod's keyspace.
+        "REDIS_DB",
         "HAMSA_API_KEY",
     }
 )

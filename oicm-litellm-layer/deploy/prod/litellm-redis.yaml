@@ -22,7 +22,7 @@ data:
     dir /data
 
     maxmemory 512mb
-    maxmemory-policy allkeys-lru
+    maxmemory-policy volatile-lru
 
     timeout 60
     tcp-keepalive 60
@@ -91,6 +91,7 @@ spec:
             - -ec
             - |
               export REDIS_PASSWORD="$(< $REDIS_PASSWORD_FILE)"
+              rm -f /data/temp-rewriteaof-*.aof
               exec redis-server \
                 --port "$REDIS_PORT" \
                 --requirepass "$REDIS_PASSWORD" \
@@ -136,7 +137,7 @@ spec:
               memory: 512Mi
             limits:
               cpu: "1"
-              memory: 1Gi
+              memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
