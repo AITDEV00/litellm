@@ -23,11 +23,16 @@
 | capable | `zai-org/GLM-5.3` | difficult coding, detailed debugging, error diagnosis, recovery after repeated failures | no |
 | reasoner | `moonshotai/Kimi-K3.1-Pro` | genuinely reasoning-heavy turns: multi-step mathematics, deep logical analysis, tight interacting constraints | yes |
 
-A tier judge scores each turn and picks one tier; exactly one leaf answers.
-Escalation from tool-result signals (repeated failures, critical errors) lands
-on GLM directly and never reaches the reasoner tier. When the judge is
-unavailable the turn falls open to the efficient default, which is the safe
-direction.
+The tier judge runs when the turn carries routing evidence the deterministic
+scorer cannot resolve, and its verdict is cached for an unchanged conversation.
+Turns with no routing signal use the picker default without paying for a judge
+consult. Escalation from tool-result signals (repeated failures, critical
+errors, compaction, repeated successful calls with identical results, file
+churn, and failed verification after edits) lands on GLM directly and never
+reaches the reasoner tier. When the judge is unavailable the turn falls open to
+the efficient default, which is the safe direction. Optional escalation into a
+saturated capable or reasoner tier is held back by the gateway capacity
+snapshot.
 
 ## Image requests route only to vision-capable leaves
 

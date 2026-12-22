@@ -112,10 +112,15 @@ itself never forwards it. The hook:
   missing or malformed
 - strips hop-by-hop headers, `Host`, `Content-Length`, and `x-litellm-api-key`
 - keeps correlation headers (`traceparent`, `tracestate`, `baggage`,
-  `x-request-id`, `x-litellm-session-id`) and maps
-  `x-litellm-session-id` to `x-switchyard-session-id`, `x-litellm-trace-id`
-  to `x-switchyard-request-id`, when the caller did not set the Switchyard
-  form itself
+  `x-request-id`, `x-litellm-session-id`, harness lineage and `session-final`
+  headers) and maps `x-litellm-session-id` to `x-switchyard-session-id`,
+  `x-litellm-trace-id` to `x-switchyard-request-id`, and the resolved
+  `metadata.session_id` to both session headers when no inbound session header
+  was present
+- maps `metadata.agent_id` to `x-switchyard-agent-id`, derives
+  `x-switchyard-turn-id` from the trace id when absent, and publishes
+  `x-switchyard-tier-capacity` from the gateway router's in-flight, cooldown,
+  and concurrency state
 - restates `Content-Type: application/json`, because the header map is rebuilt
 
 A consequence verified live: the caller's key must be **entitled to the child
