@@ -390,6 +390,7 @@ features:
     code_paths:
       - oicm-litellm-layer/hooks/
       - oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml
+      - oicm-litellm-layer/contracts/behaviors.yaml
     image_imports:
       - litellm_hooks.priority_bridge
       - litellm_hooks.switchyard_forward_auth
@@ -404,6 +405,7 @@ features:
       - oicm-litellm-layer/tests/hooks/test_keda_metrics.py
     smoke_contracts:
       - oicm-litellm-layer/tests/smoke/test_model_matrix.py
+      - oicm-litellm-layer/tests/smoke/test_behavior_contract.py::TestBehaviorContracts
 
   - id: mcp-source-broker
     title: MCP source broker and remote tunnel

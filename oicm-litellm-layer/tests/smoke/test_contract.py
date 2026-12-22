@@ -17,6 +17,7 @@ import uuid
 import pytest
 
 from .client import Gateway, HttpError, Resources, Success, error_detail
+from .manifest import model_name
 
 pytestmark = pytest.mark.contract
 
@@ -224,7 +225,7 @@ class TestVoiceProfileCrud:
         read explicitly scoped to it must be refused with a meaningful 400 at
         the gateway, never forwarded to the pod's register branch."""
         key = _need_scoped(gw)
-        result = gw.get("/v1/voices/profiles/smoke-never-existed-xyz", key=key, params={"model": "fishaudio/drama-3"})
+        result = gw.get("/v1/voices/profiles/smoke-never-existed-xyz", key=key, params={"model": model_name("drama-3")})
         assert isinstance(result, HttpError), (
             f"drama3-scoped profile read must not succeed, got {result.status} {getattr(result, 'body', None)}"
         )
@@ -245,7 +246,7 @@ class TestErrorContracts:
         result = gw.post(
             "/v1/audio/speech",
             key=key,
-            json={"model": "hamsa-tts-new", "input": "hello", "voice": "not-a-real-voice-xyz"},
+            json={"model": model_name("hamsa-tts-new"), "input": "hello", "voice": "not-a-real-voice-xyz"},
         )
         assert result.status == 400, f"unknown voice should be 400, got {result.status}"
         assert "not loaded" in error_detail(result).lower() or "speaker" in error_detail(result).lower()
@@ -259,14 +260,14 @@ class TestErrorContracts:
             "/v1/diarize",
             key=key,
             files={"file": ("a.wav", wav, "audio/wav")},
-            data={"model": "pyannote/community-1", "numSpeakers": "2"},
+            data={"model": model_name("pyannote-community-1"), "numSpeakers": "2"},
         )
         assert result.status in (400, 422), f"unsupported diarize field should be 400/422, got {result.status}"
 
     def test_voice_upload_without_reference_audio_400(self, gw: Gateway) -> None:
         key = _need_scoped(gw)
         result = gw.post(
-            "/v1/audio/voices?model=fishaudio/drama-3",
+            f"/v1/audio/voices?model={model_name('drama-3')}",
             key=key,
             data={"name": "GuideMissingAudio", "consent": "test only", "ref_text": "sample"},
         )
@@ -286,7 +287,7 @@ class TestErrorContracts:
             "/v1/diarize",
             key=key,
             files={"file": ("a.wav", wav, "audio/wav")},
-            data={"model": "pyannote/community-1", "metadata": '{"surrogate": "\\ud800"}'},
+            data={"model": model_name("pyannote-community-1"), "metadata": '{"surrogate": "\\ud800"}'},
         )
         assert result.status == 400, (
             f"lone surrogate in multipart metadata should be 400, got {result.status}: {error_detail(result)}"

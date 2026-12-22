@@ -1,0 +1,69 @@
+version: 1
+# Declarative live behavior contracts for the smoke suite.
+#
+# Each entry names a model from models.yaml by contract id, carries the prompt
+# text to send, and lists the invariants to observe. The runner resolves the
+# model name and drives the prompts from this file, so changing a model or a
+# prompt is a manifest edit instead of a code edit. Adding a new kind of
+# observation needs a handler in tests/smoke/behavior_runner.py.
+
+behaviors:
+  - id: session-identity-sticky
+    title: Inferred session id and sticky deployment survive a continuation
+    feature_ids:
+      - session-identity
+      - deployment-affinity
+    model_id: deepseek-v4-1
+    request:
+      max_tokens: 64
+      reasoning_effort: none
+    prompts:
+      first: "Remember the marker {marker}."
+      assistant: "Noted."
+      continuation: "Continue the same conversation about {marker}."
+    observe:
+      - first_response_has_call_id
+      - first_response_has_model_id
+      - first_spend_row_has_session_id
+      - continuation_same_session_id
+      - continuation_same_deployment_id
+
+  - id: adeo-auto-chat-decision
+    title: adeo/auto answers a chat turn and returns the Switchyard decision id
+    feature_ids:
+      - gateway-hooks
+    model_id: adeo-auto
+    request:
+      max_tokens: 256
+    prompt: "Reply with one word: hello"
+    observe:
+      - status_ok
+      - chat_text_present
+      - switchyard_decision_id_header
+
+  - id: adeo-auto-stream-decision
+    title: adeo/auto streams a chat turn and returns the Switchyard decision id
+    feature_ids:
+      - gateway-hooks
+    model_id: adeo-auto
+    request:
+      max_tokens: 256
+      stream: true
+    prompt: "Reply with one word: hello"
+    observe:
+      - status_ok
+      - stream_text_present
+      - switchyard_decision_id_header
+
+  - id: reasoning-effort-none
+    title: reasoning_effort none spends no think tokens through the gateway route
+    feature_ids:
+      - gateway-hooks
+    model_id: deepseek-v4-1
+    request:
+      max_tokens: 128
+      reasoning_effort: none
+    prompt: "What is 2+2?"
+    observe:
+      - status_ok
+      - reasoning_tokens_zero_or_absent

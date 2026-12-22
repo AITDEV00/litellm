@@ -17,7 +17,9 @@ from pathlib import Path
 
 import pytest
 
+from .behavior_runner import run_behavior
 from .client import Gateway, Success, error_detail
+from .manifest import model_name, models_with_surface
 
 pytestmark = pytest.mark.model_contract
 
@@ -38,10 +40,18 @@ def pcm_16khz() -> bytes:
     )
 
 
-EMBED_MODELS = (
-    ("Qwen/Qwen3-Embedding-4B", 2560),
-    ("Qwen/Qwen3-Embedding-0.6B", 1024),
-)
+def _embedding_models() -> tuple[tuple[str, int], ...]:
+    rows: list[tuple[str, int]] = []
+    for entry in models_with_surface("embedding"):
+        surface = next(item for item in entry["surfaces"] if item.get("expect") == "embedding")
+        dims = surface.get("expected_dims")
+        if dims is not None:
+            rows.append((str(entry["model"]), int(dims)))
+    assert rows, "models.yaml has no embedding surface with expected_dims"
+    return tuple(rows)
+
+
+EMBED_MODELS = _embedding_models()
 
 
 def _need_scoped(gw: Gateway) -> str:
@@ -67,7 +77,7 @@ class TestEmbeddings:
         result = gw.post(
             "/v1/embeddings",
             key=key,
-            json={"model": "Qwen/Qwen3-Embedding-0.6B", "input": ["a", "b", "c"]},
+            json={"model": model_name("qwen-embedding-0-6b"), "input": ["a", "b", "c"]},
         )
         assert isinstance(result, Success), f"batch embed failed: {error_detail(result)}"
         data = result.body.get("data")
@@ -85,7 +95,7 @@ class TestSpeechToText:
                 "/v1/audio/transcriptions",
                 key=key,
                 files={"file": ("audio.wav", fh, "audio/wav")},
-                data={"model": "hamsa-stt", "language": "auto"},
+                data={"model": model_name("hamsa-stt"), "language": "auto"},
             )
         assert isinstance(result, Success), f"hamsa-stt failed: {error_detail(result)}"
         assert result.body.get("text"), "transcription returned empty text"
@@ -133,7 +143,7 @@ class TestSpeechToText:
 
 
 class TestNemotronNativeAudio:
-    MODEL = "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"
+    MODEL = model_name("nemotron-transcribe")
 
     @pytest.mark.parametrize("path", ["/v1/audio/translations", "/audio/translations"])
     def test_scoped_key_can_use_translation_aliases(self, gw: Gateway, path: str) -> None:
@@ -292,7 +302,7 @@ class TestTextToSpeech:
                     "/v1/audio/speech",
                     headers={"Authorization": f"Bearer {key}"},
                     json={
-                        "model": "hamsa-tts-new",
+                        "model": model_name("hamsa-tts-new"),
                         "input": "hello",
                         "voice": "Zeina",
                         "response_format": "wav",
@@ -324,7 +334,7 @@ class TestTextToSpeech:
                 "POST",
                 "/v1/audio/speech",
                 json={
-                    "model": "hamsa-tts-new",
+                    "model": model_name("hamsa-tts-new"),
                     "input": "This checks the native streaming audio format.",
                     "voice": "Zeina",
                     "response_format": response_format,
@@ -350,7 +360,7 @@ class TestTextToSpeech:
             response = client.post(
                 "/v1/audio/speech",
                 json={
-                    "model": "hamsa-tts-new",
+                    "model": model_name("hamsa-tts-new"),
                     "input": "This checks the buffered audio container.",
                     "voice": "adeo_mariam",
                     "response_format": response_format,
@@ -379,7 +389,7 @@ class TestTextToSpeech:
                 "POST",
                 "/v1/audio/speech",
                 json={
-                    "model": "fishaudio/drama-3",
+                    "model": model_name("drama-3"),
                     "input": "This verifies the native event stream.",
                     "voice": "default",
                     "response_format": "pcm",
@@ -406,39 +416,12 @@ class TestTextToSpeech:
 
 class TestReasoningControl:
     def test_reasoning_effort_none_spends_zero_think_tokens(self, gw: Gateway) -> None:
-        key = _need_scoped(gw)
-        result = gw.post(
-            "/v1/chat/completions",
-            key=key,
-            json={
-                "model": "deepseek-ai/DeepSeek-V4.1-Flash",
-                "messages": [{"role": "user", "content": "What is 2+2?"}],
-                "reasoning_effort": "none",
-                "max_tokens": 128,
-            },
-        )
-        assert isinstance(result, Success), f"reasoning call failed: {error_detail(result)}"
-        usage = result.body.get("usage") or {}
-        details = usage.get("completion_tokens_details") or {}
-        think = details.get("reasoning_tokens")
-        assert think is None or think == 0, f"reasoning_effort=none spent {think} think tokens"
+        run_behavior(gw, "reasoning-effort-none")
 
 
 class TestChatCompletions:
     def test_simple_chat_returns_content(self, gw: Gateway) -> None:
-        key = _need_scoped(gw)
-        result = gw.post(
-            "/v1/chat/completions",
-            key=key,
-            json={
-                "model": "adeo/auto",
-                "messages": [{"role": "user", "content": "Say hello in one word."}],
-                "max_tokens": 256,
-            },
-        )
-        assert isinstance(result, Success), f"adeo/auto chat failed: {error_detail(result)}"
-        choices = result.body.get("choices")
-        assert choices and choices[0].get("message", {}).get("content"), "adeo/auto returned no content"
+        run_behavior(gw, "adeo-auto-chat-decision")
 
 
 class TestImageGeneration:
@@ -447,6 +430,6 @@ class TestImageGeneration:
         result = gw.post(
             "/v1/images/generations",
             key=key,
-            json={"model": "Qwen/Qwen-Image-2.1", "prompt": "a red circle", "enhance_prompt": True},
+            json={"model": model_name("qwen-image"), "prompt": "a red circle", "enhance_prompt": True},
         )
         assert result.status == 400, f"enhance_prompt should be 400, got {result.status}"

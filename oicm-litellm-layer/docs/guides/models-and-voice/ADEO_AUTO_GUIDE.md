@@ -1,4 +1,4 @@
-# adeo/auto (three-tier cascade): Curl Guide
+# adeo/auto (stage cascade): Curl Guide
 
 > **Scope**: How to call `adeo/auto` through the LiteLLM gateway. This is the
 > only automatic model name: every call resolves to exactly one concrete leaf
@@ -14,14 +14,17 @@
 
 ## What this model actually is
 
-`adeo/auto` is a routed name, not a deployment. The router behind it is a
-`stage_cascade` with three concrete leaf models:
+`adeo/auto` is a routed name, not a deployment. The legacy prod route plan is a
+`stage_cascade` with three concrete leaf models; the dev route plan uses
+`stage_cascade_tiers` with the same three leaves plus a fourth `specialist`
+judge-only tier (`Qwen/Qwen4-35B-A3B`) used to exercise generic tier plans:
 
 | Tier | Leaf model | Serves turns that are | Images |
 |---|---|---|---|
 | efficient (default) | `deepseek-ai/DeepSeek-V4.1-Flash` | ordinary coding, explanation, small edits, routine tests | yes |
 | capable | `zai-org/GLM-5.3` | difficult coding, detailed debugging, error diagnosis, recovery after repeated failures | no |
 | reasoner | `moonshotai/Kimi-K3.1-Pro` | genuinely reasoning-heavy turns: multi-step mathematics, deep logical analysis, tight interacting constraints | yes |
+| specialist (dev judge-only) | `Qwen/Qwen4-35B-A3B` | testing-focused turns the judge selects; deterministic policy never picks it | yes |
 
 The tier judge runs when the turn carries routing evidence the deterministic
 scorer cannot resolve, and its verdict is cached for an unchanged conversation.

@@ -74,8 +74,11 @@ Two keys are resolved by `conftest.py`:
   entry and drives presight's health/simulate/status/manifest/delete flow with
   the checked-in `fixtures/flood_context.npz`. `test_live_catalog_is_covered`
   fails when a live `/model/info` group has neither a model contract nor a
-  reviewed entry in `catalog_exceptions.yaml`. `test_feature_contract.py` covers
-  session-identity/sticky-deployment behavior and MCP broker readiness.
+  reviewed entry in `catalog_exceptions.yaml`. `test_behavior_contract.py` reads
+  `oicm-litellm-layer/contracts/behaviors.yaml`, resolves model contract ids
+  through `models.yaml`, sends the declared prompts, and checks the declared
+  `observe` invariants. `test_feature_contract.py` covers MCP broker readiness
+  and delegates session-identity/sticky-deployment behavior to that same runner.
 - **Feature registry validation.** `tests/contracts/test_contract_registry.py`
   checks the three contract manifests, every model guide, every origin heading,
   and every declared code path. Add models/features there when a guide or

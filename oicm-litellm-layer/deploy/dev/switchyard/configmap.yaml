@@ -2,12 +2,13 @@
 # Dev-only ConfigMap: Switchyard routing config for `adeo/auto`.
 #
 # This is the whole of Switchyard's behaviour. It declares one `openai_chat`
-# client pointed back at the dev gateway, two concrete child models that exist
-# in dev, and one `auto` route whose public id is `adeo/auto`.
+# client pointed back at the dev gateway, four concrete child targets that exist
+# in dev, and one `adeo/auto` route with its tier plan.
 #
-# The source of truth for this file is deploy/dev/switchyard/switchyard.toml;
-# keep the two identical. Switchyard validates it on load, and both the
-# ConfigMap and a local `--dry-run` are exercised before rollout.
+# The routing TOML below is generated from deploy/dev/switchyard/switchyard.toml
+# by scripts/sync_switchyard_dev_config.py. Edit the canonical TOML, not the
+# embedded copy. Switchyard validates it on load, and both the ConfigMap and a
+# local `--dry-run` are exercised before rollout.
 #
 # Auth: `forward_auth = true` and no `api_key_env`, so every child call carries
 # the caller's own gateway credential. Switchyard never holds a key of its own,

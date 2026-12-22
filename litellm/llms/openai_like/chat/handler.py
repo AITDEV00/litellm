@@ -148,7 +148,10 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         streaming_decoder: CustomStreamingDecoder | None = None,
         fake_stream: bool = False,
     ) -> CustomStreamWrapper:
-        data["stream"] = True
+        if fake_stream:
+            data.pop("stream", None)
+        else:
+            data["stream"] = True
         completion_stream, response_headers = await make_call(
             client=client,
             api_base=api_base,
@@ -158,6 +161,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
             messages=messages,
             logging_obj=logging_obj,
             streaming_decoder=streaming_decoder,
+            fake_stream=fake_stream,
         )
         streamwrapper: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -300,7 +304,10 @@ class OpenAILikeChatHandler(OpenAILikeBase):
             if (
                 stream is True
             ):  # if function call - fake the streaming (need complete blocks for output parsing in openai format)
-                data["stream"] = stream
+                if fake_stream:
+                    data.pop("stream", None)
+                else:
+                    data["stream"] = stream
                 return self.acompletion_stream_function(
                     model=model,
                     messages=messages,

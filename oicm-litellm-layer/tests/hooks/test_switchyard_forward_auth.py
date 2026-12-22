@@ -1,6 +1,8 @@
 import hashlib
+from pathlib import Path
 
 import pytest
+import tomllib
 from litellm_hooks.switchyard_forward_auth import SwitchyardForwardAuth
 
 _ROUTE_GROUP = "adeo/auto"
@@ -762,3 +764,18 @@ async def test_response_headers_hook_ignores_other_groups_and_missing_id(hook: S
     )
     headers = await hook.async_post_call_response_headers_hook({"model": _ROUTE_GROUP}, None, _Response())
     assert headers == {"x-switchyard-decision-id": "0195f5f5-0000-7000-8000-000000000001"}
+
+
+def test_default_tier_model_map_covers_the_dev_route_tiers() -> None:
+    import litellm_hooks.switchyard_forward_auth as hook_module
+
+    toml_path = Path(__file__).resolve().parents[2] / "deploy" / "dev" / "switchyard" / "switchyard.toml"
+    config = tomllib.loads(toml_path.read_text())
+    route = config["routes"]["adeo_auto"]
+    expected = {
+        tier["id"]: config["targets"][tier["target"]]["id"] for tier in route["tiers"]
+    }
+    defaults = {tier: model for tier, _, model in hook_module._TIER_MODEL_DEFAULTS}
+    assert {tier: defaults.get(tier) for tier in expected} == expected, (
+        "hook tier-to-model defaults drifted from the dev Switchyard route plan"
+    )

@@ -79,6 +79,7 @@ _TIER_MODEL_DEFAULTS: Final = (
     ("efficient", "SWITCHYARD_TIER_EFFICIENT_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash"),
     ("capable", "SWITCHYARD_TIER_CAPABLE_MODEL", "zai-org/GLM-5.3"),
     ("reasoner", "SWITCHYARD_TIER_REASONER_MODEL", "moonshotai/Kimi-K3.1-Pro"),
+    ("specialist", "SWITCHYARD_TIER_SPECIALIST_MODEL", "Qwen/Qwen4-35B-A3B"),
 )
 _MAX_IDENTIFIER_CHARS: Final = 256
 _MAX_HEADER_CHARS: Final = 4096
@@ -95,55 +96,6 @@ _SAFE_CORRELATION: Final = frozenset(
         "user-agent",
     }
 )
-_SAFE_EXTRA_HEADERS: Final = _SAFE_CORRELATION
-_STRIPPED_INBOUND_PREFIXES: Final = (
-    "x-switchyard-",
-    "x-litellm-",
-    "x-dynamo-",
-    "x-nemo-relay-",
-    "x-claude-code-",
-    "x-codex-",
-)
-
-_CORRELATION: Final = frozenset(
-    {
-        "traceparent",
-        "tracestate",
-        "baggage",
-        "x-request-id",
-        "user-agent",
-        _STREAM_SESSION,
-        _CALLER_SESSION,
-        _LITELLM_TRACE,
-        _SWITCHYARD_SESSION,
-        _SWITCHYARD_TURN,
-        _SWITCHYARD_REQUEST,
-        _SWITCHYARD_AGENT,
-        _LITELLM_AGENT,
-        _SWITCHYARD_SESSION_FINAL,
-        _DYNAMO_SESSION_FINAL,
-        "x-switchyard-parent-agent-id",
-        "x-switchyard-is-subagent",
-        "x-switchyard-agent-kind",
-        "x-switchyard-agent-role",
-        "x-switchyard-task-id",
-        "x-switchyard-task-kind",
-        "x-claude-code-session-id",
-        "x-claude-code-agent-id",
-        "x-claude-code-parent-agent-id",
-        "x-codex-turn-metadata",
-        "x-codex-parent-thread-id",
-        "x-openai-subagent",
-        "x-dynamo-session-id",
-        "x-dynamo-parent-session-id",
-        "x-nemo-relay-session-id",
-        "x-nemo-relay-subagent-id",
-        "session-id",
-        "thread-id",
-        "x-task-id",
-    }
-)
-
 _HOP_BY_HOP: Final = frozenset(
     {
         "connection",
@@ -634,7 +586,7 @@ class SwitchyardForwardAuth(CustomLogger):
         keep = {
             name.lower(): value
             for name, value in _outbound_extra_headers(kwargs).items()
-            if name.lower() in _SAFE_EXTRA_HEADERS
+            if name.lower() in _SAFE_CORRELATION
             and name.lower() not in _HOP_BY_HOP
             and name.lower() not in _GATEWAY_OWNED
             and _valid_header_value(value) is not None
@@ -779,20 +731,6 @@ def _outbound_extra_headers(kwargs: dict[str, object]) -> dict[str, str]:
     if not isinstance(extra_headers, dict):
         return {}
     return {str(name): str(value) for name, value in extra_headers.items() if isinstance(value, str)}
-
-
-def _without_credentials(headers: dict[str, str]) -> dict[str, str]:
-    """Drop any static Authorization the deployment may carry.
-
-    `extra_headers` is deployment config, so a stale `Authorization` or gateway
-    key there would compete with the caller's own credential. Neither may
-    survive into the merged map.
-    """
-    return {
-        name.lower(): value
-        for name, value in headers.items()
-        if name.lower() not in {_AUTHORIZATION, "x-litellm-api-key", "x-litellm-api-key-header"}
-    }
 
 
 def _bearer_token(credential: str) -> str:

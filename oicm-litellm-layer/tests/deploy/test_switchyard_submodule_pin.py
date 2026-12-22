@@ -2,8 +2,8 @@
 
 `vendor/switchyard` is pinned to a commit that only exists on the AITDEV00
 fork's `jya0-switchyard-v1.108.21` branch: NVIDIA upstream has no
-`stage_cascade` algorithm at all. The dev deployment configures `adeo/auto` as
-`type = "stage_cascade"`, so a checkout that resolves the submodule from
+`stage_cascade` algorithm at all. The dev deployment configures `adeo/auto` as a
+`stage_cascade` or `stage_cascade_tiers` route, so a checkout that resolves the submodule from
 upstream can build a router that refuses to load its own config. That failure is
 delayed and confusing (a failed `--dry-run` or a CrashLoop after deploy), which
 is exactly why it is checked here instead.
@@ -33,6 +33,7 @@ _UPSTREAM_URL: Final = "https://github.com/NVIDIA-NeMo/Switchyard.git"
 _FORK_BRANCH: Final = "jya0-switchyard-v1.108.21"
 
 _ROUTE_TYPE: Final = re.compile(r"^\s*type\s*=\s*\"(\w+)\"\s*$", re.MULTILINE)
+_STAGE_CASCADE_ROUTE_TYPES: Final = frozenset({"stage_cascade", "stage_cascade_tiers"})
 
 
 def _submodule_url() -> str:
@@ -60,7 +61,7 @@ def test_the_stage_cascade_route_type_forces_the_fork_requirement() -> None:
     """Guard the premise: if this route type ever leaves, the URL rule may relax."""
     route_types = _configured_route_types()
 
-    assert "stage_cascade" in route_types, (
+    assert route_types & _STAGE_CASCADE_ROUTE_TYPES, (
         "deploy/dev/switchyard/switchyard.toml no longer configures a "
         "stage_cascade route; the fork-only submodule URL rule and its "
         "rationale need revisiting"

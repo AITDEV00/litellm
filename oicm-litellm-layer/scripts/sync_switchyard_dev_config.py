@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 # ruff: noqa: T201  -- CLI: prints the inventory of what it wrote
 
-"""Keep the committed Switchyard dev config and hook copies in one place.
+"""Keep the committed Switchyard config and hook copies in one place.
 
-Two artifacts duplicate a file that also exists on its own:
+Three artifacts duplicate a file that also exists on its own:
 
-* ``deploy/dev/switchyard/switchyard.toml`` is the canonical routing config, and
-  ``deploy/dev/switchyard/configmap.yaml`` embeds the same bytes so the pod can
-  mount it. Drift means the running router silently serves a different topology
-  from the one the reviews read.
+* ``deploy/dev/switchyard/switchyard.toml`` is the canonical dev routing config,
+  and ``deploy/dev/switchyard/configmap.yaml`` embeds the same bytes so the pod
+  can mount it. Drift means the running router silently serves a different
+  topology from the one the reviews read.
+* ``deploy/prod/switchyard/switchyard.toml`` is the canonical prod routing
+  config, and ``deploy/prod/switchyard/configmap.yaml`` embeds the same bytes
+  for the prod pod. The same drift rule applies.
 * ``hooks/switchyard_forward_auth.py`` is the canonical hook source, and
   ``deploy/base/shared/litellm-hooks.yaml`` embeds it under a YAML block scalar.
   Drift means the reviewed hook is not the hook the gateway imports.
@@ -126,19 +129,21 @@ def rewrite_block(text: str, key: str, body: str, header: str) -> str:
     return f"{text[:header_start]}  {key}: {header}\n{body}{text[end:]}"
 
 
+def _expected_block(source: Path) -> tuple[str, str]:
+    text = source.read_text()
+    return _header(text), encode_block_scalar(text)
+
+
 def expected_hook_block() -> tuple[str, str]:
-    source = HOOK_SOURCE.read_text()
-    return _header(source), encode_block_scalar(source)
+    return _expected_block(HOOK_SOURCE)
 
 
 def expected_toml_block() -> tuple[str, str]:
-    source = TOML_SOURCE.read_text()
-    return _header(source), encode_block_scalar(source)
+    return _expected_block(TOML_SOURCE)
 
 
 def expected_prod_toml_block() -> tuple[str, str]:
-    source = PROD_TOML_SOURCE.read_text()
-    return _header(source), encode_block_scalar(source)
+    return _expected_block(PROD_TOML_SOURCE)
 
 
 def main(argv: list[str] | None = None) -> int:

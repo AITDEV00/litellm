@@ -131,6 +131,53 @@ async def test_upstream_response_headers_are_preserved_in_hidden_params():
         await client.client.aclose()
 
     assert response.hidden_params["additional_headers"]["llm_provider-x-switchyard-decision-id"] == decision_id
+    assert response.hidden_params["headers"]["x-switchyard-decision-id"] == decision_id
+
+
+@pytest.mark.asyncio
+async def test_async_fake_stream_requests_a_non_stream_completion_and_replays_it():
+    from litellm.llms.openai_like.chat.handler import OpenAILikeChatHandler
+
+    class _LoggingStub:
+        model_call_details: dict[str, object] = {}
+
+        def post_call(self, **_kwargs: object) -> None:
+            return None
+
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_chat_payload())
+
+    client = AsyncHTTPHandler()
+    await client.close()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        wrapper: Final = await OpenAILikeChatHandler().acompletion_stream_function(
+            model="adeo/auto",
+            messages=[{"role": "user", "content": "hi"}],
+            custom_llm_provider="openai_like",
+            api_base="http://upstream.test/v1/chat/completions",
+            custom_prompt_dict={},
+            model_response=None,  # pyright: ignore[reportArgumentType]  # unused by the streaming path
+            print_verbose=None,  # pyright: ignore[reportArgumentType]  # unused by the streaming path
+            encoding=None,
+            api_key=None,
+            logging_obj=_LoggingStub(),  # pyright: ignore[reportArgumentType]  # only post_call is used
+            stream=True,
+            data={"model": "adeo/auto", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            client=client,
+            fake_stream=True,
+        )
+        chunk: Final = next(iter(wrapper.completion_stream))
+    finally:
+        await client.client.aclose()
+
+    assert len(requests) == 1
+    body: Final = json.loads(requests[0].content)
+    assert body.get("stream") is not True
+    assert chunk["text"] == "OK"
 
 
 def _sse_event(payload: dict[str, object]) -> bytes:

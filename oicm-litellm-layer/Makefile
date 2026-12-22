@@ -604,10 +604,11 @@ SWITCHYARD_DEV_SRC := $(LITELLM_SRC_DIR)/vendor/switchyard
 # the bytes are upstream's, and the tag has to say so.
 SWITCHYARD_DEV_TAG ?= v0.4.0-$(shell git -C $(SWITCHYARD_DEV_SRC) rev-parse --short=7 HEAD)
 SWITCHYARD_DEV_KEY_SECRET := switchyard-dev-systemone-key
+SWITCHYARD_DEV_OBSERVATION_SECRET := switchyard-dev-observation-hmac
 
 .PHONY: switchyard-dev-build switchyard-dev-push switchyard-dev-pin \
-	switchyard-dev-config switchyard-dev-secret switchyard-dev-deploy \
-	switchyard-dev-rollback switchyard-dev-uninstall \
+	switchyard-dev-config switchyard-dev-secret switchyard-dev-observation-secret \
+	switchyard-dev-deploy switchyard-dev-rollback switchyard-dev-uninstall \
 	switchyard-dev-model-register switchyard-dev-model-unregister switchyard-dev-status
 
 ## Compile the Switchyard server image from the pinned submodule.
@@ -637,11 +638,26 @@ switchyard-dev-secret:
 		--dry-run=client -o yaml | $(KUBECTL) apply -f -; \
 	unset key
 
+## Create the observation HMAC Secret once, with a random key generated on this
+## host. Observation events hash session/agent references with it, so the
+## key is not a caller credential and is never committed. Re-running leaves an
+## existing Secret untouched.
+switchyard-dev-observation-secret:
+	@if $(KUBECTL) -n $(NAMESPACE) get secret $(SWITCHYARD_DEV_OBSERVATION_SECRET) >/dev/null 2>&1; then \
+		echo "$(SWITCHYARD_DEV_OBSERVATION_SECRET) already exists"; \
+	else \
+		key=$$($(LAYER_PYTHON) -c 'import secrets; print(secrets.token_hex(32))'); \
+		$(KUBECTL) -n $(NAMESPACE) create secret generic $(SWITCHYARD_DEV_OBSERVATION_SECRET) \
+			--from-literal=SWITCHYARD_OBSERVATION_HMAC_KEY="$$key" \
+			--dry-run=client -o yaml | $(KUBECTL) apply -f -; \
+		unset key; \
+	fi
+
 ## Apply the dev router objects and wait for the Deployment to become available.
 ## A ConfigMap-only change updates the stored object but not a mounted file the
 ## running pod already opened, so the restart is part of the operation rather than
 ## a separate step someone has to remember.
-switchyard-dev-deploy: switchyard-dev-config
+switchyard-dev-deploy: switchyard-dev-config switchyard-dev-observation-secret
 	$(KUBECTL) apply $(foreach m,$(SWITCHYARD_DEV_MANIFESTS),-f $(m))
 	$(KUBECTL) -n $(NAMESPACE) rollout restart deployment/$(SWITCHYARD_DEV_DEPLOYMENT)
 	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_DEV_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
