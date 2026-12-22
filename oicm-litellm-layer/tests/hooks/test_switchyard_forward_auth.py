@@ -745,3 +745,5 @@ async def test_response_headers_hook_ignores_other_groups_and_missing_id(hook: S
         await hook.async_post_call_response_headers_hook({"metadata": {"model_group": _ROUTE_GROUP}}, None, object())
         is None
     )
+    headers = await hook.async_post_call_response_headers_hook({"model": _ROUTE_GROUP}, None, _Response())
+    assert headers == {"x-switchyard-decision-id": "0195f5f5-0000-7000-8000-000000000001"}

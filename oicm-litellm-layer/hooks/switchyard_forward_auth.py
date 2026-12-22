@@ -560,7 +560,7 @@ class SwitchyardForwardAuth(CustomLogger):
         request_headers: dict[str, str] | None = None,
         litellm_call_info: dict[str, object] | None = None,
     ) -> dict[str, str] | None:
-        if _model_group(data) not in _ROUTE_MODEL_GROUPS:
+        if not _route_request(data):
             return None
         decision_id = _response_header(response, _SWITCHYARD_DECISION_ID)
         if decision_id is None:
@@ -680,6 +680,13 @@ def _response_header(response: object, name: str) -> str | None:
         if found is not None:
             return found
     return None
+
+
+def _route_request(kwargs: dict[str, object]) -> bool:
+    if _model_group(kwargs) in _ROUTE_MODEL_GROUPS:
+        return True
+    model = kwargs.get("model")
+    return isinstance(model, str) and model in _ROUTE_MODEL_GROUPS
 
 
 def _model_group(kwargs: dict[str, object]) -> str | None:
