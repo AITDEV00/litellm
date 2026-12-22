@@ -1,9 +1,9 @@
 # Switchyard dev deployment — `adeo/auto`
 
-Status: **deployed and verified on dev, 2026-12-02 (three-tier stage_cascade);
-deployed and verified on prod, 2026-12-02 through https://litellm.ecouncil.ae;
-failure-path hardening and honest parameter stamping redeployed and reverified
-in both environments on 2026-12-03**.
+Status: **generic four-tier `stage_cascade_tiers` redeployed and verified on dev
+2026-12-22 (`v0.4.0-d508ac0`); earlier three-tier `stage_cascade` deployed and
+verified on dev and prod 2026-12-02, with failure-path hardening and honest
+parameter stamping reverified in both environments 2026-12-03**.
 This page describes what is running in both environments; the architecture
 references and open future work live in
 [the architecture index](README.md),
@@ -21,18 +21,20 @@ call is ordinary model inference under the original caller's identity:
 
 ```
 caller -> dev gateway (adeo/auto, zero-priced parent)
-       -> switchyard-dev:8800 (route adeo/auto, type=stage_cascade)
+       -> switchyard-dev:8800 (route adeo/auto, type=stage_cascade_tiers)
+          |\ specialist: Qwen/Qwen4-35B-A3B       (judge-only, hard-forced off)
           |\ reasoner: moonshotai/Kimi-K3.1-Pro  (clef selects it only for
           |                                          genuinely reasoning-heavy turns)
           |\ capable: zai-org/GLM-5.3            (hard override or clef choice)
           |\ efficient: deepseek-ai/DeepSeek-V4.1-Flash (default)
           \-- on ambiguous turns only: Cloudflare/clef-flash over
-              /v1/systemone as the three-choice tier judge (decision target `clef`)
+              /v1/systemone as the four-choice tier judge (decision target `clef`)
        -> dev gateway (concrete child, normal price)
 ```
 
-The route is a `stage_cascade`: the tool-signal scoring, tier holds, and
-picker default of a `stage_router`, plus a third answer tier above `capable`.
+The route is a `stage_cascade_tiers`: the tool-signal scoring, tier holds, and
+picker default of a `stage_router`, plus configuration-driven tiers above
+`capable`.
 Exactly one leaf answers each turn and its response is the final answer: no
 second model reviews or rewrites it afterward, and no review budget exists.
 The two selection origins are disjoint by design:
@@ -58,15 +60,16 @@ separate surface from Kimi's per-turn reasoner role here.
 | Item | Value |
 | --- | --- |
 | Submodule | `vendor/switchyard`, URL `https://github.com/AITDEV00/Switchyard.git` (the fork; upstream has no `stage_cascade`) |
-| Pinned commit | `0935ffcf53` on the fork's `jya0-switchyard-v1.108.21` branch (see `git submodule status vendor/switchyard` for the full SHA) |
-| Image | `.../mlops-serving/switchyard:v0.4.0-0935ffc@sha256:5e2a51148a5b3f6793868105b0cf36e35fe58e54a06054fb8068a936a905de46` |
+| Pinned commit | `d508ac0d9e` on the fork's `jya0-switchyard-v1.108.21` branch (see `git submodule status vendor/switchyard` for the full SHA) |
+| Image | `.../mlops-serving/switchyard:v0.4.0-d508ac0@sha256:3c00d6b19cbfc1c122d73ae9196c5c1bf6bff188ee9c1b6f16ab3b85c5e5a69e` |
 | Namespace | `adeo-litellm` |
 | Service | `switchyard-dev` (ClusterIP, port 8800) |
-| Route | `adeo/auto` (`stage_cascade`), the only public name |
+| Route | `adeo/auto` (`stage_cascade_tiers`), the only public name |
 | Efficient target | `deepseek-ai/DeepSeek-V4.1-Flash` |
 | Capable target | `zai-org/GLM-5.3` |
 | Reasoner target | `moonshotai/Kimi-K3.1-Pro` |
-| Tier judge | `Cloudflare/clef-flash` over `/v1/systemone`, decision target `clef`, three choices `efficient`/`capable`/`reasoner` |
+| Specialist target | `Qwen/Qwen4-35B-A3B` (judge-only, `allow_hard_forced_judge_only = false`) |
+| Tier judge | `Cloudflare/clef-flash` over `/v1/systemone`, decision target `clef`, four choices `efficient`/`capable`/`reasoner`/`specialist` |
 | Classifier credential | virtual key `switchyard-dev-systemone` in Secret `switchyard-dev-systemone-key`, env `SWITCHYARD_DEV_SYSTEMONE_KEY` |
 
 The judge's three choice IDs match the three configured target keys by exact
@@ -92,6 +95,28 @@ make switchyard-dev-rollback SWITCHYARD_DEV_ROLLBACK_TAG=<tag>
 make switchyard-dev-uninstall        # delete the four objects
 make switchyard-dev-model-unregister # remove just the gateway model row
 ```
+
+### Dev verification (2026-12-22)
+
+`v0.4.0-d508ac0` (fork commit `d508ac0d9e`) was built, pushed, pinned, and
+deployed to `switchyard-dev` through `make switchyard-dev-deploy`. The real
+binary `--dry-run` accepted `adeo/auto` before the rollout, and the pod rolled
+out on the pinned digest.
+
+Live checks through the port-forwarded dev gateway with a temporary
+`llm_api` key scoped to `adeo/auto` and all four leaves:
+
+| Case | Result |
+| --- | --- |
+| `test_behavior_contract.py` (chat decision id, stream decision id, `reasoning_effort: none`) | 3 passed |
+| Non-stream `adeo/auto` chat | 200, `x-switchyard-decision-id` header present |
+| Stream `adeo/auto` chat | 200, `x-switchyard-decision-id` header present |
+| Repeated failing tool results | 200, routed to `zai-org/GLM-5.3` with `source: override`, `outcome_class: NoProgress`, semantic actions `action_rounds: 3`, `action_kind_count: 1` |
+| Reasoning-heavy prompt | 200, routed to `moonshotai/Kimi-K3.1-Pro` with `judge_called: true` and confidence `0.961748` |
+
+Routing and turn-completion observation events now carry the full bounded
+`semantic_actions` summary; the live events above confirmed it is populated for
+tool turns and appears on both event types.
 
 ## Authentication flow
 
