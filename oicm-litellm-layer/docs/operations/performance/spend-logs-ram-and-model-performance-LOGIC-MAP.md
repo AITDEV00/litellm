@@ -156,9 +156,11 @@ timestamp key) but the claim is stale.
    ratcheting on dashboard analytics reads, not per-request buffering. Note
    §4 below is the read-path half of that same root cause.
 4. **Unbounded buffers worth knowing, not urgent**: tool/autorouter lists
-   (RAM), Redis buffer lists (Redis RAM + 512MB LRU evicts oldest under
-   pressure), data-loss windows in redis restore paths
-   (redis_update_buffer.py:395-402, db_spend_update_writer.py:1315-1322).
+   (RAM), Redis buffer lists (Redis RAM + 512MB volatile-lru evicts oldest
+   keys under pressure). **Update 2026-12-22**: redis transaction buffer
+   writes now restore flushed rollup/daily-tag transactions on missing Redis
+   or RPUSH failure instead of dropping them, and the dev overlay uses
+   `REDIS_DB=1` so dev drains cannot consume prod DB 0 buffers.
 
 ## 6. Phase 2 verification performed
 
