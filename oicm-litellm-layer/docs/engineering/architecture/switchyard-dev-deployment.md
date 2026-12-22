@@ -110,17 +110,24 @@ itself never forwards it. The hook:
 - copies inbound `authorization` (any case) to exactly one outbound value
 - fails closed with no service-key fallback when the caller credential is
   missing or malformed
-- strips hop-by-hop headers, `Host`, `Content-Length`, and `x-litellm-api-key`
-- keeps correlation headers (`traceparent`, `tracestate`, `baggage`,
-  `x-request-id`, `x-litellm-session-id`, harness lineage and `session-final`
-  headers) and maps `x-litellm-session-id` to `x-switchyard-session-id`,
-  `x-litellm-trace-id` to `x-switchyard-request-id`, and the resolved
-  `metadata.session_id` to both session headers when no inbound session header
-  was present
-- maps `metadata.agent_id` to `x-switchyard-agent-id`, derives
-  `x-switchyard-turn-id` from the trace id when absent, and publishes
-  `x-switchyard-tier-capacity` from the gateway router's in-flight, cooldown,
-  and concurrency state
+- verifies the raw bearer against the authenticated credential object when
+  present, failing closed on mismatch; strips inbound routing headers and
+  re-emits only validated gateway-derived session, agent, turn, session-final,
+  caller-scope, and correlation values
+- validates identifiers and correlation values (length, control characters,
+  printable header values) before forwarding; drops oversized or injected
+  routing headers
+- strips hop-by-hop headers, `Host`, `Content-Length`, `Cookie`, and gateway
+  credential headers; keeps only an allowlist of safe correlation headers from
+  `extra_headers`
+- maps `x-litellm-session-id` or `x-session-id` to `x-switchyard-session-id`,
+  derives `x-switchyard-turn-id` from metadata or the trace id, and forwards a
+  hashed caller-scope reference so Switchyard state is isolated per caller
+- publishes a cached router-only `x-switchyard-tier-capacity` snapshot with
+  schema version, source, degradation marker, cooldown-aware health, and raw
+  in-flight/capacity values when real limits exist. It does not fabricate a
+  concurrency limit or read unused legacy cache keys under
+  `usage-based-routing-v2`; Prometheus latency data is a later layer
 - restates `Content-Type: application/json`, because the header map is rebuilt
 
 A consequence verified live: the caller's key must be **entitled to the child

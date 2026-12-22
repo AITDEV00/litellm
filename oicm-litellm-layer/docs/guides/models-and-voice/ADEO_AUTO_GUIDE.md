@@ -32,7 +32,15 @@ churn, and failed verification after edits) lands on GLM directly and never
 reaches the reasoner tier. When the judge is unavailable the turn falls open to
 the efficient default, which is the safe direction. Optional escalation into a
 saturated capable or reasoner tier is held back by the gateway capacity
-snapshot.
+snapshot. The snapshot is cached per gateway worker from router-only state,
+reports degraded or unknown health conservatively, and never invents a
+concurrency limit; `usage-based-routing-v2` deployments do not read legacy
+least-busy cache keys.
+
+A generic `stage_cascade_tiers` route can declare arbitrary tier IDs, targets,
+ranks, categories, vision constraints, descriptions, and judge-only flags
+without engine code changes. The legacy three-tier `stage_cascade` remains the
+compatibility path for the current `adeo/auto` config.
 
 ## Image requests route only to vision-capable leaves
 

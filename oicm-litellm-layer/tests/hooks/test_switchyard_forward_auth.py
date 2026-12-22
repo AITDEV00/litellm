@@ -289,7 +289,7 @@ async def test_litellm_session_header_wins_over_the_bare_header(hook: Switchyard
 
 
 @pytest.mark.asyncio
-async def test_explicit_switchyard_session_header_is_not_overridden(hook: SwitchyardForwardAuth):
+async def test_explicit_switchyard_session_header_is_not_trusted(hook: SwitchyardForwardAuth):
     out = await hook.async_pre_call_deployment_hook(
         _kwargs(
             headers={
@@ -301,23 +301,25 @@ async def test_explicit_switchyard_session_header_is_not_overridden(hook: Switch
         "acompletion",
     )
 
-    assert out["extra_headers"]["x-switchyard-session-id"] == "session-router-owned"
+    assert out["extra_headers"]["x-switchyard-session-id"] == "session-bare"
+    assert "x-switchyard-caller-scope" in out["extra_headers"]
 
 
 @pytest.mark.asyncio
-async def test_explicit_switchyard_turn_header_is_preserved(hook: SwitchyardForwardAuth):
+async def test_explicit_switchyard_turn_header_is_not_trusted(hook: SwitchyardForwardAuth):
     out = await hook.async_pre_call_deployment_hook(
         _kwargs(
             headers={
                 "authorization": "Bearer caller-token",
                 "x-litellm-session-id": "session-abc",
-                "x-switchyard-turn-id": "turn-9",
+                "x-request-id": "request-9",
+                "x-switchyard-turn-id": "turn-forged",
             }
         ),
         "acompletion",
     )
 
-    assert out["extra_headers"]["x-switchyard-turn-id"] == "turn-9"
+    assert out["extra_headers"]["x-switchyard-turn-id"] == "request-9"
     assert out["extra_headers"]["x-switchyard-session-id"] == "session-abc"
 
 
@@ -445,7 +447,7 @@ async def test_metadata_agent_lineage_and_turn_id_are_forwarded(hook: Switchyard
             "x-litellm-session-id": "session-abc",
             "x-litellm-trace-id": "trace-abc",
             "x-claude-code-parent-agent-id": "parent-agent",
-            "x-switchyard-session-final": "true",
+            "x-dynamo-session-final": "true",
             "user-agent": "claude-code/1.0",
         }
     )
@@ -481,6 +483,12 @@ class _FakeRouter:
 async def test_tier_capacity_snapshot_is_forwarded_for_saturated_tiers(
     monkeypatch: pytest.MonkeyPatch,
 ):
+    import litellm_hooks.switchyard_forward_auth as hook_module
+
+    async def no_cooldowns(_router: object) -> frozenset[str]:
+        return frozenset()
+
+    monkeypatch.setattr(hook_module, "_cooldown_ids", no_cooldowns)
     monkeypatch.setenv("SWITCHYARD_TIER_EFFICIENT_MODEL", "efficient-model")
     monkeypatch.setenv("SWITCHYARD_TIER_CAPABLE_MODEL", "capable-model")
     monkeypatch.setenv("SWITCHYARD_TIER_REASONER_MODEL", "reasoner-model")
@@ -531,3 +539,122 @@ async def test_capacity_snapshot_is_omitted_when_router_is_unavailable(
     )
 
     assert "x-switchyard-tier-capacity" not in out["extra_headers"]
+
+
+@pytest.mark.asyncio
+async def test_forged_routing_headers_are_not_trusted(hook: SwitchyardForwardAuth):
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(
+            headers={
+                "authorization": "Bearer caller-token",
+                "x-switchyard-session-id": "forged-session",
+                "x-switchyard-agent-id": "forged-agent",
+                "x-switchyard-task-id": "forged-task",
+                "x-switchyard-session-final": "true",
+                "x-task-id": "forged-task",
+            }
+        ),
+        "acompletion",
+    )
+
+    headers = out["extra_headers"]
+    assert "x-switchyard-session-id" not in headers
+    assert "x-switchyard-agent-id" not in headers
+    assert "x-switchyard-task-id" not in headers
+    assert "x-switchyard-session-final" not in headers
+    assert "x-task-id" not in headers
+
+
+@pytest.mark.asyncio
+async def test_caller_scope_is_hashed_and_distinguishes_callers(hook: SwitchyardForwardAuth):
+    first = _kwargs(headers={"authorization": "Bearer caller-token"})
+    first["metadata"] = {"model_group": _ROUTE_GROUP, "user_api_key_hash": "key-alice"}
+    second = _kwargs(headers={"authorization": "Bearer caller-token"})
+    second["metadata"] = {"model_group": _ROUTE_GROUP, "user_api_key_hash": "key-bob"}
+    first_out = await hook.async_pre_call_deployment_hook(first, "acompletion")
+    second_out = await hook.async_pre_call_deployment_hook(second, "acompletion")
+
+    first_scope = first_out["extra_headers"]["x-switchyard-caller-scope"]
+    second_scope = second_out["extra_headers"]["x-switchyard-caller-scope"]
+    assert first_scope != second_scope
+    assert "key-alice" not in first_scope
+    assert len(first_scope) == 32
+
+
+@pytest.mark.asyncio
+async def test_forwarded_credential_must_match_authenticated_identity(hook: SwitchyardForwardAuth):
+    kwargs = _kwargs(headers={"authorization": "Bearer caller-token"})
+    kwargs["metadata"] = {
+        "model_group": _ROUTE_GROUP,
+        "user_api_key_auth": {"api_key": "different-key"},
+    }
+
+    with pytest.raises(ValueError, match="authenticated identity"):
+        await hook.async_pre_call_deployment_hook(kwargs, "acompletion")
+
+
+@pytest.mark.asyncio
+async def test_oversized_session_identifier_is_dropped(hook: SwitchyardForwardAuth):
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(
+            headers={
+                "authorization": "Bearer caller-token",
+                "x-litellm-session-id": "s" * 300,
+            }
+        ),
+        "acompletion",
+    )
+
+    assert "x-switchyard-session-id" not in out["extra_headers"]
+
+
+@pytest.mark.asyncio
+async def test_cooldown_lookup_failure_is_conservative(monkeypatch: pytest.MonkeyPatch):
+    import litellm_hooks.switchyard_forward_auth as hook_module
+
+    async def unavailable(_router: object) -> None:
+        return None
+
+    monkeypatch.setattr(hook_module, "_cooldown_ids", unavailable)
+    router = _FakeRouter(
+        {"efficient-model": [{"model_info": {"id": "eff-1"}, "litellm_params": {"max_parallel_requests": 8}}]},
+        {"efficient-model_request_count:eff-1": 1},
+    )
+    monkeypatch.setenv("SWITCHYARD_TIER_MODELS", '{"efficient":"efficient-model"}')
+    hook = SwitchyardForwardAuth(router=lambda: router)
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(headers={"authorization": "Bearer caller-token"}), "acompletion"
+    )
+
+    import json
+
+    snapshot = json.loads(out["extra_headers"]["x-switchyard-tier-capacity"])
+    assert snapshot["degraded"] == "cooldown_unavailable"
+    assert snapshot["tiers"]["efficient"]["healthy"] is None
+    assert "rho" not in snapshot["tiers"]["efficient"]
+
+
+@pytest.mark.asyncio
+async def test_usage_v2_does_not_read_legacy_capacity_keys(monkeypatch: pytest.MonkeyPatch):
+    import litellm_hooks.switchyard_forward_auth as hook_module
+
+    async def no_cooldowns(_router: object) -> frozenset[str]:
+        return frozenset()
+
+    monkeypatch.setattr(hook_module, "_cooldown_ids", no_cooldowns)
+    router = _FakeRouter(
+        {"efficient-model": [{"model_info": {"id": "eff-1"}, "litellm_params": {"max_parallel_requests": 8}}]},
+        {"efficient-model_request_count:eff-1": 4},
+    )
+    router.routing_strategy = "usage-based-routing-v2"
+    monkeypatch.setenv("SWITCHYARD_TIER_MODELS", '{"efficient":"efficient-model"}')
+    hook = SwitchyardForwardAuth(router=lambda: router)
+    out = await hook.async_pre_call_deployment_hook(
+        _kwargs(headers={"authorization": "Bearer caller-token"}), "acompletion"
+    )
+
+    import json
+
+    snapshot = json.loads(out["extra_headers"]["x-switchyard-tier-capacity"])
+    assert "rho" not in snapshot["tiers"]["efficient"]
+    assert "in_flight" not in snapshot["tiers"]["efficient"]
