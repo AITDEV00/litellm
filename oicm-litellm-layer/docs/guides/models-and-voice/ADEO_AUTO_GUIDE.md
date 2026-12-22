@@ -55,15 +55,41 @@ by soft capabilities. A route policy table can set `mode = "observe"`,
 `"shadow"`, or `"enforce"`, recovery and switch budgets, candidate caps, and the
 unknown-capacity escalation budget.
 
+Trajectory extraction also projects tool steps into bounded semantic action
+kinds (read, mutate, verify, plan, and other) and tracks read coverage without
+exposing raw paths. An edit covered by an earlier read is counted separately
+from an uncovered edit, parallel calls in one response share a round, and
+repeated unchanged reads across rounds become a no-progress loop. Reads never
+count as progress; verified green after an edit remains the progress signal.
+
+The decision judge may return bounded citations alongside its choice, ranking,
+and probabilities. A citation names a supplied message index, content block, or
+tool-call evidence ID plus an optional reason code, and is validated against the
+supplied context. Citations are recorded in judge evidence and cached verdicts;
+missing citations stay valid, and malformed or unknown references are treated as
+invalid verdicts so the route fails open as before.
+
+`mode = "shadow"` can also carry a bounded `[routes.<name>.policy.shadow]`
+table with `sample_rate`, `max_concurrency`, `max_queue_depth`, `timeout_ms`,
+`max_response_bytes`, `max_retries`, `capture_response_body`,
+`max_capture_bytes`, and `forward_headers`. The primary response is returned
+first; a sampled shadow copy of the finalized request is dispatched to the
+proposed tier in the background with the shadow backend's own credentials,
+allowlisted non-credential headers only, redirects rejected, and bounded
+response and error reads. Shadow work never affects the primary response, error,
+or latency. An enabled observation sink emits a bounded `shadow_outcome` event
+recording the primary and shadow tiers and models, timings, usage, status,
+response digest, and optional bounded excerpt, joinable by `decision_id`.
+
 Setting `SWITCHYARD_OBSERVATION_EVENTS=1` plus
-`SWITCHYARD_OBSERVATION_HMAC_KEY` emits versioned `routing_decision` and
-`turn_completion` JSON events with HMAC session, agent, turn, task, and request
-references. Events are off by default; the decision event includes the proposed
-tier, served action, policy mode, candidate set, outcome class, switch state,
-and a bounded failing-set summary (count and HMAC digest, never raw test names),
-and the completion event joins on `decision_id` with final-reply and token-usage
-fields. The same decision identifier is returned on the LiteLLM response as
-`x-switchyard-decision-id` when the router emits it.
+`SWITCHYARD_OBSERVATION_HMAC_KEY` emits versioned `routing_decision`,
+`turn_completion`, and `shadow_outcome` JSON events with HMAC session, agent,
+turn, task, and request references. Events are off by default; the decision
+event includes the proposed tier, served action, policy mode, candidate set,
+outcome class, switch state, and a bounded failing-set summary (count and HMAC
+digest, never raw test names), and the completion event joins on `decision_id`
+with final-reply and token-usage fields. The same decision identifier is returned
+on the LiteLLM response as `x-switchyard-decision-id` when the router emits it.
 
 A generic `stage_cascade_tiers` route can declare arbitrary tier IDs, targets,
 ranks, categories, vision constraints, descriptions, and judge-only flags

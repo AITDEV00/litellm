@@ -520,6 +520,32 @@ Removing the callback from `deploy/overlays/prod/gateway/config.yaml`, or the
 dev overlay's, fails `adeo/auto` calls closed on auth, which is the safe
 direction; the shared hook file itself is inert without registration.
 
+## Semantic progress, judge citations, and shadow execution
+
+The cascade projects tool steps into bounded semantic actions and read coverage.
+Parallel calls in one assistant round count once, edits track whether the file was
+read earlier, uncovered edits are reported separately, and repeated unchanged
+reads across rounds become a no-progress loop. Raw paths stay internal and are
+not exposed in signals or events. A shrinking failing set still requires no new
+failures to count as recovery, and reads never count as progress.
+
+Decision answers can carry optional bounded citations naming a message index,
+content block, or tool-call evidence ID plus an optional reason code. The judge
+validates every citation against the supplied context, records citations in its
+evidence and cached verdicts, and treats malformed or unknown citations as
+invalid decisions that fail open. Answers without citations remain valid.
+
+Shadow policy mode records the proposed alternate tier without serving it. When
+a bounded `[routes.<name>.policy.shadow]` table is present, a sampled copy of
+the finalized request is dispatched in the background to the proposed tier
+after the primary response is returned. Sampling, concurrency, queue depth,
+timeout, response size, retries, and optional body capture are bounded, the
+shadow backend uses only its own credentials and allowlisted non-credential
+headers, redirects are rejected, and shadow failures never change the primary
+response or latency. An enabled observation sink emits a `shadow_outcome` event
+joining the primary `decision_id` to the shadow model, timing, usage, status,
+digest, and optional bounded excerpt.
+
 ## Session evidence
 
 With `--routing-log-file /tmp/routing.jsonl` set, `GET
