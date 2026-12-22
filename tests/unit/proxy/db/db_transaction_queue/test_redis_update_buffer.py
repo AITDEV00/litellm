@@ -4,7 +4,14 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.exceptions import RedisError
 
+from litellm.proxy._types import DailyTagSpendTransaction, ModelPerformanceRollupTransaction
+from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
+from litellm.proxy.db.db_transaction_queue.model_performance_rollup_update_queue import (
+    ModelPerformanceRollupUpdateQueue,
+    ttft_histogram_edges,
+)
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -715,3 +722,115 @@ async def test_tool_discoveries_go_back_on_the_queue_when_the_redis_push_fails()
     await RedisUpdateBuffer(redis_cache=redis_cache).store_tool_discoveries_in_redis(queue)
 
     assert queue.flush() == [{"tool_name": "get_weather", "origin": "user_defined", "call_count": 2}]
+
+
+_ROLLUP_BUCKET_KEY: Final = "gpt-4o::2026-12-21T16:00:00"
+
+
+def _rollup_transaction(*, request_count: int) -> ModelPerformanceRollupTransaction:
+    edges: Final = ttft_histogram_edges()
+    return {
+        "model_group": "gpt-4o",
+        "bucket_start": "2026-12-21T16:00:00",
+        "request_count": request_count,
+        "completion_tokens": 0,
+        "throughput_tokens_sum": 0.0,
+        "ttft_seconds_sum": 0.0,
+        "ttft_seconds_sum_sq": 0.0,
+        "ttft_seconds_min": None,
+        "ttft_seconds_max": None,
+        "ttft_histogram_edges": edges,
+        "ttft_histogram_counts": [0] * len(edges),
+        "starts": 0,
+        "ends": 0,
+    }
+
+
+def _daily_tag_transaction(*, spend: float) -> DailyTagSpendTransaction:
+    return {
+        "date": "2026-12-21",
+        "api_key": "key-1",
+        "model": "gpt-4o",
+        "model_group": None,
+        "mcp_namespaced_tool_name": None,
+        "custom_llm_provider": "openai",
+        "endpoint": "/chat/completions",
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "compression_saved_tokens": 0,
+        "compression_savings_spend": 0.0,
+        "prompt_caching_savings_spend": 0.0,
+        "gateway_injected_caching_savings_spend": 0.0,
+        "spend": spend,
+        "api_requests": 1,
+        "successful_requests": 1,
+        "failed_requests": 0,
+        "request_id": "req-1",
+        "tag": "tag-1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_store_in_memory_model_performance_rollup_restores_on_rpush_failure(
+    redis_update_buffer,
+    mock_redis_cache,
+):
+    mock_redis_cache.async_rpush = AsyncMock(
+        side_effect=RedisError("MISCONF Errors writing to the AOF file: No space left on device")
+    )
+    queue: Final = ModelPerformanceRollupUpdateQueue()
+    await queue.add_update({_ROLLUP_BUCKET_KEY: _rollup_transaction(request_count=1)})
+    await queue.add_update({_ROLLUP_BUCKET_KEY: _rollup_transaction(request_count=2)})
+
+    await redis_update_buffer.store_in_memory_model_performance_rollup_updates_in_redis(queue)
+
+    await queue.add_update({_ROLLUP_BUCKET_KEY: _rollup_transaction(request_count=4)})
+    restored: Final = await queue.flush_and_get_aggregated_rollup_transactions()
+    assert restored[_ROLLUP_BUCKET_KEY]["request_count"] == 7
+
+
+@pytest.mark.asyncio
+async def test_store_in_memory_daily_tag_spend_restores_on_rpush_failure(
+    redis_update_buffer,
+    mock_redis_cache,
+):
+    mock_redis_cache.async_rpush = AsyncMock(side_effect=RedisError("MISCONF Errors writing to the AOF file"))
+    queue: Final = DailySpendUpdateQueue()
+    await queue.add_update({"daily-tag-key": _daily_tag_transaction(spend=0.01)})
+    await queue.add_update({"daily-tag-key": _daily_tag_transaction(spend=0.02)})
+
+    await redis_update_buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
+
+    await queue.add_update({"daily-tag-key": _daily_tag_transaction(spend=0.04)})
+    restored: Final = await queue.flush_and_get_aggregated_daily_spend_update_transactions()
+    assert restored["daily-tag-key"]["spend"] == pytest.approx(0.07)
+    assert restored["daily-tag-key"]["api_requests"] == 3
+
+
+@pytest.mark.asyncio
+async def test_store_in_memory_model_performance_rollup_keeps_updates_without_redis():
+    buffer: Final = RedisUpdateBuffer(redis_cache=None)
+    queue: Final = ModelPerformanceRollupUpdateQueue()
+    await queue.add_update({_ROLLUP_BUCKET_KEY: _rollup_transaction(request_count=2)})
+
+    await buffer.store_in_memory_model_performance_rollup_updates_in_redis(queue)
+
+    restored: Final = await queue.flush_and_get_aggregated_rollup_transactions()
+    assert restored[_ROLLUP_BUCKET_KEY]["request_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_store_in_memory_model_performance_rollup_does_not_requeue_after_successful_push(
+    redis_update_buffer,
+    mock_redis_cache,
+):
+    mock_redis_cache.async_rpush = AsyncMock(return_value=1)
+    queue: Final = ModelPerformanceRollupUpdateQueue()
+    await queue.add_update({_ROLLUP_BUCKET_KEY: _rollup_transaction(request_count=2)})
+
+    await redis_update_buffer.store_in_memory_model_performance_rollup_updates_in_redis(queue)
+
+    mock_redis_cache.async_rpush.assert_awaited_once()
+    assert await queue.flush_and_get_aggregated_rollup_transactions() == {}

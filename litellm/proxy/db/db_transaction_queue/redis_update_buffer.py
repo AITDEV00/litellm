@@ -6,7 +6,7 @@ This is to prevent deadlocks and improve reliability
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from functools import reduce
 from itertools import chain
@@ -91,6 +91,8 @@ else:
     PrismaClient = Any
 
 BufferedSpendTransactions: TypeAlias = DBSpendUpdateTransactions | Mapping[str, BaseDailySpendTransaction]
+
+RestoreTransactions: TypeAlias = Callable[[], Awaitable[None]]
 
 _SpendTransactionField: TypeAlias = Literal[
     "user_list_transactions",
@@ -194,9 +196,11 @@ class RedisUpdateBuffer:
     @with_service_target(SPEND_QUEUE_TARGET)
     async def _store_transactions_in_redis(
         self,
-        transactions: Mapping[str, BaseDailySpendTransaction] | None,
+        transactions: Mapping[str, object] | None,
         redis_key: str,
         service_type: ServiceTypes,
+        *,
+        restore_on_failure: RestoreTransactions,
     ) -> None:
         """
         Helper method to store transactions in Redis and emit an event
@@ -205,26 +209,20 @@ class RedisUpdateBuffer:
             transactions: The transactions to store
             redis_key: The Redis key to store under
             service_type: The service type for event emission
+            restore_on_failure: Re-enqueues transactions when Redis cannot accept them
         """
         if transactions is None or len(transactions) == 0:
             return
 
-        list_of_transactions: Final = [safe_dumps(transactions)]
         if self.redis_cache is None:
+            await restore_on_failure()
             return
+
+        list_of_transactions: Final = [safe_dumps(transactions)]
         try:
             current_redis_buffer_size: Final = await self.redis_cache.async_rpush(
                 key=redis_key,
                 values=list_of_transactions,
-            )
-            verbose_proxy_logger.debug(
-                "Spend tracking - pushed spend updates to Redis buffer. redis_key=%s, buffer_size=%s",
-                redis_key,
-                current_redis_buffer_size,
-            )
-            await self._emit_new_item_added_to_redis_buffer_event(
-                queue_size=current_redis_buffer_size,
-                service=service_type,
             )
         except Exception as e:
             verbose_proxy_logger.error(
@@ -232,6 +230,18 @@ class RedisUpdateBuffer:
                 redis_key,
                 str(e),
             )
+            await restore_on_failure()
+            return
+
+        verbose_proxy_logger.debug(
+            "Spend tracking - pushed spend updates to Redis buffer. redis_key=%s, buffer_size=%s",
+            redis_key,
+            current_redis_buffer_size,
+        )
+        await self._emit_new_item_added_to_redis_buffer_event(
+            queue_size=current_redis_buffer_size,
+            service=service_type,
+        )
 
     @with_service_target(SPEND_QUEUE_TARGET)
     async def store_in_memory_spend_updates_in_redis(
@@ -869,6 +879,7 @@ class RedisUpdateBuffer:
             transactions=daily_tag_spend_update_transactions,
             redis_key=REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
             service_type=ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE,
+            restore_on_failure=lambda: daily_tag_spend_update_queue.add_update(daily_tag_spend_update_transactions),
         )
 
     @with_service_target(SPEND_QUEUE_TARGET)
@@ -1021,6 +1032,7 @@ class RedisUpdateBuffer:
             transactions=rollup_transactions,
             redis_key=REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,
             service_type=ServiceTypes.REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_QUEUE,
+            restore_on_failure=lambda: model_performance_rollup_update_queue.add_update(rollup_transactions),
         )
 
     async def get_all_model_performance_rollup_transactions_from_redis_buffer(
