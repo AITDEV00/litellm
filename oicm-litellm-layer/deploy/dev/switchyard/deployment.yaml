@@ -72,7 +72,7 @@ spec:
           # Tag names the source commit; the digest pins the exact bytes the
           # registry serves for it, so a rebuilt tag cannot silently change what
           # runs here.
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/switchyard:v0.4.0-0935ffc@sha256:5e2a51148a5b3f6793868105b0cf36e35fe58e54a06054fb8068a936a905de46
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/switchyard:v0.4.0-9f62b46@sha256:9380368b5d8d56c6b20270e41c9569d5f17d4fb531a1475cb459d93972867980
           imagePullPolicy: IfNotPresent
           # The upstream image ENTRYPOINT is `switchyard-server --host 0.0.0.0`,
           # and a later --host overrides it. Repeat both here so the intended
@@ -102,6 +102,15 @@ spec:
                 secretKeyRef:
                   name: switchyard-dev-systemone-key
                   key: SWITCHYARD_DEV_SYSTEMONE_KEY
+            - name: SWITCHYARD_OBSERVATION_EVENTS
+              value: stdout
+            - name: SWITCHYARD_OBSERVATION_HMAC_KEY_VERSION
+              value: v1
+            - name: SWITCHYARD_OBSERVATION_HMAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: switchyard-dev-observation-hmac
+                  key: SWITCHYARD_OBSERVATION_HMAC_KEY
           ports:
             - name: http
               containerPort: 8800

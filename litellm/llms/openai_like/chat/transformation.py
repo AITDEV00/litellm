@@ -119,6 +119,7 @@ class OpenAILikeChatConfig(OpenAIGPTConfig):
                 choice["message"] = message
 
         returned_response: Final = ModelResponse(**response_json)
+        returned_response.set_provider_response_headers(response.headers)
 
         if custom_llm_provider is not None:
             returned_response.model = custom_llm_provider + "/" + (returned_response.model or "")

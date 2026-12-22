@@ -105,6 +105,34 @@ async def test_no_configured_provider_key_is_required():
     assert requests[0].headers["authorization"] == "Bearer caller-token"
 
 
+@pytest.mark.asyncio
+async def test_upstream_response_headers_are_preserved_in_hidden_params():
+    decision_id: Final = "0195f5f5-0000-7000-8000-000000000001"
+    client = AsyncHTTPHandler()
+    await client.close()
+    client.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"x-switchyard-decision-id": decision_id}, json=_chat_payload()
+            )
+        )
+    )
+    try:
+        response = await litellm.acompletion(
+            model="openai_like/adeo/auto",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base="http://switchyard.adeo-litellm.svc.cluster.local:8800/v1",
+            api_key=None,
+            extra_headers={"Authorization": "Bearer caller-token"},
+            client=client,
+            timeout=30,
+        )
+    finally:
+        await client.client.aclose()
+
+    assert response.hidden_params["additional_headers"]["llm_provider-x-switchyard-decision-id"] == decision_id
+
+
 def _sse_event(payload: dict[str, object]) -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
 
@@ -145,7 +173,14 @@ def test_streamed_reasoning_and_usage_survive_the_openai_like_route(respx_mock: 
         )
     )
     respx_mock.post("http://upstream.test/chat/completions").mock(
-        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream_body)
+        return_value=httpx.Response(
+            200,
+            headers={
+                "content-type": "text/event-stream",
+                "x-switchyard-decision-id": "0195f5f5-0000-7000-8000-000000000001",
+            },
+            content=stream_body,
+        )
     )
 
     stream: Final[CustomStreamWrapper] = litellm.completion(  # pyright: ignore[reportAssignmentType]  # runtime yields CustomStreamWrapper for stream=True
@@ -172,3 +207,7 @@ def test_streamed_reasoning_and_usage_survive_the_openai_like_route(respx_mock: 
     assert content == ["55"]
     assert [(u.prompt_tokens, u.completion_tokens) for u in usages] == [(9, 5)]
     assert finishes == ["stop"]
+    assert (
+        stream.hidden_params["additional_headers"]["llm_provider-x-switchyard-decision-id"]
+        == "0195f5f5-0000-7000-8000-000000000001"
+    )

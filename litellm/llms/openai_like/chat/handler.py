@@ -78,7 +78,7 @@ async def make_call(
         additional_args={"complete_input_dict": data},
     )
 
-    return completion_stream
+    return completion_stream, response.headers
 
 
 def make_sync_call(
@@ -119,7 +119,7 @@ def make_sync_call(
         additional_args={"complete_input_dict": data},
     )
 
-    return completion_stream
+    return completion_stream, response.headers
 
 
 class OpenAILikeChatHandler(OpenAILikeBase):
@@ -149,7 +149,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         fake_stream: bool = False,
     ) -> CustomStreamWrapper:
         data["stream"] = True
-        completion_stream: Final = await make_call(
+        completion_stream, response_headers = await make_call(
             client=client,
             api_base=api_base,
             headers=headers,
@@ -164,6 +164,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
             model=model,
             custom_llm_provider=custom_llm_provider,
             logging_obj=logging_obj,
+            _response_headers=response_headers,
         )
 
         return streamwrapper
@@ -347,7 +348,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         else:
             ## COMPLETION CALL
             if stream is True:
-                completion_stream: Final = make_sync_call(
+                completion_stream, response_headers = make_sync_call(
                     client=(client if client is not None and isinstance(client, HTTPHandler) else None),
                     api_base=api_base,
                     headers=headers,
@@ -365,6 +366,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
                     model=model,
                     custom_llm_provider=custom_llm_provider,
                     logging_obj=logging_obj,
+                    _response_headers=response_headers,
                 )
             else:
                 if client is None or not isinstance(client, HTTPHandler):

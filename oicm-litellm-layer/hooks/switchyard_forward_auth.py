@@ -817,7 +817,11 @@ def _authorized_bearer(inbound: dict[str, str], kwargs: dict[str, object]) -> st
     if authenticated is not None:
         token = _bearer_token(credential)
         expected = authenticated.removeprefix("Bearer ")
-        if not hmac.compare_digest(token, expected):
+        matches_raw = hmac.compare_digest(token, expected)
+        matches_hashed = hmac.compare_digest(
+            hashlib.sha256(token.encode("utf-8")).hexdigest(), expected
+        )
+        if not (matches_raw or matches_hashed):
             raise ValueError("adeo/auto caller credential does not match the authenticated identity")
     return credential
 

@@ -1,3 +1,5 @@
+import hashlib
+
 import pytest
 from litellm_hooks.switchyard_forward_auth import SwitchyardForwardAuth
 
@@ -591,6 +593,19 @@ async def test_forwarded_credential_must_match_authenticated_identity(hook: Swit
 
     with pytest.raises(ValueError, match="authenticated identity"):
         await hook.async_pre_call_deployment_hook(kwargs, "acompletion")
+
+
+@pytest.mark.asyncio
+async def test_forwarded_credential_matches_hashed_authenticated_identity(hook: SwitchyardForwardAuth):
+    kwargs = _kwargs(headers={"authorization": "Bearer caller-token"})
+    kwargs["metadata"] = {
+        "model_group": _ROUTE_GROUP,
+        "user_api_key_auth": {"api_key": hashlib.sha256(b"caller-token").hexdigest()},
+    }
+
+    out = await hook.async_pre_call_deployment_hook(kwargs, "acompletion")
+
+    assert _authorization(out["extra_headers"]) == ["Bearer caller-token"]
 
 
 @pytest.mark.asyncio
