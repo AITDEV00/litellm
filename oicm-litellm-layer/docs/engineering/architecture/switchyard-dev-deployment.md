@@ -123,11 +123,13 @@ itself never forwards it. The hook:
 - maps `x-litellm-session-id` or `x-session-id` to `x-switchyard-session-id`,
   derives `x-switchyard-turn-id` from metadata or the trace id, and forwards a
   hashed caller-scope reference so Switchyard state is isolated per caller
-- publishes a cached router-only `x-switchyard-tier-capacity` snapshot with
-  schema version, source, degradation marker, cooldown-aware health, and raw
-  in-flight/capacity values when real limits exist. It does not fabricate a
-  concurrency limit or read unused legacy cache keys under
-  `usage-based-routing-v2`; Prometheus latency data is a later layer
+- publishes a cached `x-switchyard-tier-capacity` snapshot with schema version,
+  source, degradation marker, cooldown-aware health, and raw in-flight/capacity
+  values when real limits exist. Cold start is router-only; background refresh
+  merges Prometheus latency percentiles, sample counts, streaming TTFT, failure
+  and request rates, and per-deployment in-flight sums, with bounded timeouts
+  and unknown-on-failure behavior. It does not fabricate a concurrency limit or
+  read unused legacy cache keys under `usage-based-routing-v2`
 - restates `Content-Type: application/json`, because the header map is rebuilt
 
 A consequence verified live: the caller's key must be **entitled to the child

@@ -32,10 +32,18 @@ churn, and failed verification after edits) lands on GLM directly and never
 reaches the reasoner tier. When the judge is unavailable the turn falls open to
 the efficient default, which is the safe direction. Optional escalation into a
 saturated capable or reasoner tier is held back by the gateway capacity
-snapshot. The snapshot is cached per gateway worker from router-only state,
-reports degraded or unknown health conservatively, and never invents a
-concurrency limit; `usage-based-routing-v2` deployments do not read legacy
+snapshot. The snapshot is cached per gateway worker, starts router-only, and
+refreshes in the background with Prometheus latency and failure metrics when
+available; it reports degraded or unknown health conservatively and never invents
+a concurrency limit. `usage-based-routing-v2` deployments do not read legacy
 least-busy cache keys.
+
+Generic tier routes keep a bounded per-session ledger keyed by caller scope,
+session, and agent. Optional escalation is gated by capacity, and de-escalation
+requires consecutive verified recovery rather than a single no-signal turn.
+Setting `SWITCHYARD_OBSERVATION_EVENTS=1` plus
+`SWITCHYARD_OBSERVATION_HMAC_KEY` emits `routing_decision` JSON events with HMAC
+session, agent, turn, and request references; events are off by default.
 
 A generic `stage_cascade_tiers` route can declare arbitrary tier IDs, targets,
 ranks, categories, vision constraints, descriptions, and judge-only flags
