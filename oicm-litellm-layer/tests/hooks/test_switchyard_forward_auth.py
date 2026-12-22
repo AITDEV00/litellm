@@ -714,3 +714,34 @@ async def test_prometheus_metrics_are_merged_with_schema_and_confidence(
     assert entry["in_flight"] == 3
     assert entry["rho"] == 3 / 8
     assert entry["latency_confidence"] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_response_headers_hook_propagates_switchyard_decision_id(hook: SwitchyardForwardAuth):
+    class _Response:
+        _hidden_params = {
+            "additional_headers": {"llm_provider-x-switchyard-decision-id": "0195f5f5-0000-7000-8000-000000000001"}
+        }
+
+    headers = await hook.async_post_call_response_headers_hook(
+        {"metadata": {"model_group": _ROUTE_GROUP}}, None, _Response()
+    )
+
+    assert headers == {"x-switchyard-decision-id": "0195f5f5-0000-7000-8000-000000000001"}
+
+
+@pytest.mark.asyncio
+async def test_response_headers_hook_ignores_other_groups_and_missing_id(hook: SwitchyardForwardAuth):
+    class _Response:
+        headers = {"x-switchyard-decision-id": "0195f5f5-0000-7000-8000-000000000001"}
+
+    assert (
+        await hook.async_post_call_response_headers_hook(
+            {"metadata": {"model_group": "deepseek-ai/DeepSeek-V4.1-Flash"}}, None, _Response()
+        )
+        is None
+    )
+    assert (
+        await hook.async_post_call_response_headers_hook({"metadata": {"model_group": _ROUTE_GROUP}}, None, object())
+        is None
+    )

@@ -47,7 +47,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -71,6 +71,7 @@ _SWITCHYARD_AGENT: Final = "x-switchyard-agent-id"
 _LITELLM_AGENT: Final = "x-litellm-agent-id"
 _SWITCHYARD_SESSION_FINAL: Final = "x-switchyard-session-final"
 _SWITCHYARD_CALLER_SCOPE: Final = "x-switchyard-caller-scope"
+_SWITCHYARD_DECISION_ID: Final = "x-switchyard-decision-id"
 _DYNAMO_SESSION_FINAL: Final = "x-dynamo-session-final"
 _TIER_CAPACITY: Final = "x-switchyard-tier-capacity"
 _TIER_MODELS_ENV: Final = "SWITCHYARD_TIER_MODELS"
@@ -551,6 +552,21 @@ class SwitchyardForwardAuth(CustomLogger):
         encoded = json.dumps(compact, separators=(",", ":"), allow_nan=False)
         return encoded if len(encoded.encode("utf-8")) <= _MAX_CAPACITY_HEADER_BYTES else None
 
+    async def async_post_call_response_headers_hook(
+        self,
+        data: dict[str, object],
+        user_api_key_dict: object,
+        response: object,
+        request_headers: dict[str, str] | None = None,
+        litellm_call_info: dict[str, object] | None = None,
+    ) -> dict[str, str] | None:
+        if _model_group(data) not in _ROUTE_MODEL_GROUPS:
+            return None
+        decision_id = _response_header(response, _SWITCHYARD_DECISION_ID)
+        if decision_id is None:
+            return None
+        return {_SWITCHYARD_DECISION_ID: decision_id}
+
     async def async_pre_call_deployment_hook(
         self, kwargs: dict[str, object], call_type: object
     ) -> dict[str, object] | None:
@@ -633,6 +649,37 @@ class SwitchyardForwardAuth(CustomLogger):
         }
 
         return {key: value for key, value in kwargs.items() if key != "secret_fields"} | {"extra_headers": outbound}
+
+
+def _header_from_mapping(headers: object, name: str) -> str | None:
+    if not isinstance(headers, Mapping):
+        return None
+    names = (name, f"llm_provider-{name}")
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() in names:
+            return _valid_identifier(value)
+    return None
+
+
+def _response_header(response: object, name: str) -> str | None:
+    if isinstance(response, Mapping):
+        sources = (response.get("headers"), response.get("_response_headers"), response.get("_hidden_params"))
+    else:
+        sources = (
+            getattr(response, "headers", None),
+            getattr(response, "_response_headers", None),
+            getattr(response, "_hidden_params", None),
+        )
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        found = _header_from_mapping(source, name)
+        if found is not None:
+            return found
+        found = _header_from_mapping(source.get("additional_headers"), name)
+        if found is not None:
+            return found
+    return None
 
 
 def _model_group(kwargs: dict[str, object]) -> str | None:

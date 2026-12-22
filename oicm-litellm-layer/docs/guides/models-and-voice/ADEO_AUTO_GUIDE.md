@@ -40,11 +40,13 @@ least-busy cache keys.
 
 The legacy three-tier route is adapted into the generic route-plan engine, so
 it shares the same bounded ledger, capacity gate, policy modes, and observation
-events. The ledger is keyed by caller scope, session, and agent, tracks tenure,
-recovery, and switch budgets, and requires consecutive verified recovery before
-de-escalating a deterministic escalation. An optional escalation into unknown
-capacity is allowed only through a conservative per-tier admission budget;
-saturated, unhealthy, stale, or high-failure candidates are denied.
+events. The ledger is keyed by caller scope, session, agent, and task, tracks
+tenure, recovery, and switch budgets, and requires consecutive verified recovery
+before de-escalating a deterministic escalation. A shrinking failing set with no
+new failures also counts as recovery evidence, while an unchanged failing set or
+any new failure does not. An optional escalation into unknown capacity is allowed
+only through a conservative per-tier admission budget; saturated, unhealthy,
+stale, or high-failure candidates are denied.
 
 Generic `stage_cascade_tiers` routes can also declare hard tier constraints for
 images, audio, video, files, tools, and context limits, plus soft capability
@@ -57,9 +59,11 @@ Setting `SWITCHYARD_OBSERVATION_EVENTS=1` plus
 `SWITCHYARD_OBSERVATION_HMAC_KEY` emits versioned `routing_decision` and
 `turn_completion` JSON events with HMAC session, agent, turn, task, and request
 references. Events are off by default; the decision event includes the proposed
-tier, served action, policy mode, candidate set, outcome class, and switch
-state, and the completion event joins on `decision_id` with final-reply and
-token-usage fields.
+tier, served action, policy mode, candidate set, outcome class, switch state,
+and a bounded failing-set summary (count and HMAC digest, never raw test names),
+and the completion event joins on `decision_id` with final-reply and token-usage
+fields. The same decision identifier is returned on the LiteLLM response as
+`x-switchyard-decision-id` when the router emits it.
 
 A generic `stage_cascade_tiers` route can declare arbitrary tier IDs, targets,
 ranks, categories, vision constraints, descriptions, and judge-only flags
