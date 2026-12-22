@@ -128,8 +128,11 @@ itself never forwards it. The hook:
   values when real limits exist. Cold start is router-only; background refresh
   merges Prometheus latency percentiles, sample counts, streaming TTFT, failure
   and request rates, and per-deployment in-flight sums, with bounded timeouts
-  and unknown-on-failure behavior. It does not fabricate a concurrency limit or
-  read unused legacy cache keys under `usage-based-routing-v2`
+  and unknown-on-failure behavior. Latency values are normalized to milliseconds,
+  failure rate is a bounded ratio, and saturated, unhealthy, stale, malformed, or
+  high-failure candidates cannot receive optional deterministic escalation. It
+  does not fabricate a concurrency limit or read unused legacy cache keys under
+  `usage-based-routing-v2`
 - restates `Content-Type: application/json`, because the header map is rebuilt
 
 A consequence verified live: the caller's key must be **entitled to the child

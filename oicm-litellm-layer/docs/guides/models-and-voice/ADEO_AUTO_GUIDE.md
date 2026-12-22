@@ -38,12 +38,28 @@ available; it reports degraded or unknown health conservatively and never invent
 a concurrency limit. `usage-based-routing-v2` deployments do not read legacy
 least-busy cache keys.
 
-Generic tier routes keep a bounded per-session ledger keyed by caller scope,
-session, and agent. Optional escalation is gated by capacity, and de-escalation
-requires consecutive verified recovery rather than a single no-signal turn.
+The legacy three-tier route is adapted into the generic route-plan engine, so
+it shares the same bounded ledger, capacity gate, policy modes, and observation
+events. The ledger is keyed by caller scope, session, and agent, tracks tenure,
+recovery, and switch budgets, and requires consecutive verified recovery before
+de-escalating a deterministic escalation. An optional escalation into unknown
+capacity is allowed only through a conservative per-tier admission budget;
+saturated, unhealthy, stale, or high-failure candidates are denied.
+
+Generic `stage_cascade_tiers` routes can also declare hard tier constraints for
+images, audio, video, files, tools, and context limits, plus soft capability
+scores. Hard constraints fail closed before any model call and are never relaxed
+by soft capabilities. A route policy table can set `mode = "observe"`,
+`"shadow"`, or `"enforce"`, recovery and switch budgets, candidate caps, and the
+unknown-capacity escalation budget.
+
 Setting `SWITCHYARD_OBSERVATION_EVENTS=1` plus
-`SWITCHYARD_OBSERVATION_HMAC_KEY` emits `routing_decision` JSON events with HMAC
-session, agent, turn, and request references; events are off by default.
+`SWITCHYARD_OBSERVATION_HMAC_KEY` emits versioned `routing_decision` and
+`turn_completion` JSON events with HMAC session, agent, turn, task, and request
+references. Events are off by default; the decision event includes the proposed
+tier, served action, policy mode, candidate set, outcome class, and switch
+state, and the completion event joins on `decision_id` with final-reply and
+token-usage fields.
 
 A generic `stage_cascade_tiers` route can declare arbitrary tier IDs, targets,
 ranks, categories, vision constraints, descriptions, and judge-only flags
