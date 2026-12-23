@@ -19,7 +19,7 @@ _SERVICEMONITORS: Final = (
 
 
 def _render(overlay: str) -> dict[str, dict]:
-    result = subprocess.run(  # noqa: S603  # fixed argv against the committed tree
+    result = subprocess.run(
         ["kubectl", "kustomize", str(_OVERLAYS / overlay)],
         capture_output=True,
         text=True,

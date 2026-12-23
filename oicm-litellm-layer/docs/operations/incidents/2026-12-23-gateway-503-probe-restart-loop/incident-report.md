@@ -205,16 +205,21 @@ The open questions in section 6 were resolved by the user:
   - Session identity: explicit metadata or header session ids short-circuit before projection and chain build, shadow teaching gated by `SESSION_IDENTITY_SHADOW_TEACH` (default off), cached blake2b prefix and payload JSON, raw async Redis MGET with standalone and cluster `mget_nonatomic` handling and fallback, chunk size env set to 16384 in the Deployment.
   - Spend views: `Last30dModelsBySpend` reads `LiteLLM_DailyModelUsage` through guarded migration `20261223120000_spend_view_model_rollup`.
   - Spend writer: sorted `pg_try_advisory_xact_lock` per team, prebuilt payload before transaction, per-team commit and requeue of contended teams through Redis or in-memory queues, with integrity tests.
+  - Spend buffer: `LITELLM_SPEND_BUFFER_USE_REDIS_STREAMS` path using XADD/XREADGROUP/XACK/XAUTOCLAIM with entry-ID dedupe, pending-until-ack, legacy list fallback, and per-category XACK after DB commit.
+  - Dev-only collector sidecar: producer env, shared socket, collector container, probes, and resources added to the dev Deployment only. Prod Deployment and shared base carry no collector sidecar.
   - Granian: added `--granian_backlog` / `--granian_backpressure` with env fallback, omitted unless explicitly set.
-- Local validation: `tests/deploy` 188 passed; combined manifest, writer, view, and Granian run 569 passed; monitor, stream tracer, and session identity run 107 passed; Postgres view ownership tests passed on disposable Postgres.
+  - Merged `v1.108.34` and cherry-picked `60af2c601da` (queue size gauge) and `1cd1bfb330d` (pgbouncer supervision), plus the upstream `socket_dir` test fixture those tests require.
+- Local validation: `tests/deploy` 191 passed; combined durable buffer, spend writer, queue, pgbouncer, and deploy run 525 passed; Postgres view ownership tests passed on disposable Postgres.
+
+### Constraints update
+
+- The user instructed at 2026-12-23T17:39Z that production must not be touched at all and work is dev-only. No prod cluster operations have been run. The collector sidecar and its producer env are confined to the dev Deployment; the prod Deployment and shared base were reverted of collector changes.
 
 ### Still open
 
-- Merge `v1.108.34` and cherry-pick `60af2c601da` and `1cd1bfb330d`.
-- Enable the existing spend-event collector sidecar and replace destructive Redis LPOP spend buffering with a durable stream or outbox before switching Keys or Teams views.
-- Reconcile `LiteLLM_DailyUserSpend` and `LiteLLM_DailyTeamSpend` completeness.
+- Reconcile `LiteLLM_DailyUserSpend` and `LiteLLM_DailyTeamSpend` completeness before switching Keys or Teams views. Drain legacy list leftovers at the same keys before enabling Redis streams on a live environment.
 - Streaming accumulator and outbound JSON changes remain measurement-gated. The one-million concurrent stream data plane remains a separate custom workstream.
-- Build a new image and roll out dev first, then prod, with functional proof and 24-hour observation.
+- Build a new image and roll out dev only, with functional proof and 24-hour observation. Prod rollout is deferred per the dev-only instruction.
 
 ## 9. Key references
 
