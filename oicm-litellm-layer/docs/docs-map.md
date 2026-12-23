@@ -88,6 +88,7 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Spend-log cleanup not running (2026-09-21) | `docs/operations/incidents/2026-09-21-spend-log-cleanup-not-running/incident-report.md` |
 | Gateway token-limits misreported (2026-11-03) | `docs/operations/incidents/2026-11-03-gateway-token-limits-misreported/incident-report.md` |
 | Gateway vision capability undeclared (2026-11-03) | `docs/operations/incidents/2026-11-03-gateway-vision-capability-undeclared/incident-report.md` |
+| Gateway 503 outage / probe restart loop (2026-12-23) | `docs/operations/incidents/2026-12-23-gateway-503-probe-restart-loop/incident-report.md` (dated observation + open stability plan) |
 
 ## Admin API
 

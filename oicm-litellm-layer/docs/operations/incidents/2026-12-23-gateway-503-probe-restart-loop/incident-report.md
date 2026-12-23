@@ -1,0 +1,173 @@
+# 2026-12-23 gateway 503 outage, probe restart loop, and stability plan
+
+**Status:** OPEN — immediate probe fix applied to dev and prod; stability work is still a plan (not implemented).
+**Trust labels:** Dated deployment observation (2026-12-23) + Plan (remaining phases).
+**Scope:** `adeo-litellm` gateway (`litellm-proxy`, 2 replicas, Granian 4 workers each) and its Postgres (`adeo-litellm-postgres-1`).
+**Constraint:** keep `litellm-proxy` at 2 replicas (both currently pinned to `adeo-gpu-03` by the Submariner/Cilium nodeSelector).
+
+---
+
+## 1. Incident summary
+
+On 2026-12-23 the LiteLLM gateway returned `503 Service Temporarily Unavailable` to clients for all models, and multiple client requests exhausted retries:
+
+- 09:46:31–09:46:46Z: nginx-ingress returned **577 x 503** for upstream `adeo-litellm-litellm-proxy-4000` with no active endpoint. A client retry loop (5 retries over 17.58 s) landed inside this window and failed.
+- The 503s came from ingress-nginx because both gateway replicas were not Ready at the same time.
+- The cause was not DS41H: both DeepSeek deployments were Running/Ready with 0 restarts, healthy endpoints, zero 503s in backend logs, and no overload signals. The gateway never forwarded those requests to a model.
+- The gateway pods were being killed by the kubelet **liveness probe** (`timeoutSeconds=1`, `periodSeconds=15`, `failureThreshold=3`; readiness 1 s / 10 s / 3). Exit code was 137 (SIGKILL after the old 30 s grace), not OOM (memory limit 16 GiB, usage ~5.5 GiB; no OOMKilling events).
+- Restart cadence before the fix was roughly every 16 minutes: pod `22d7c` restarted at 08:14, 08:30, 08:50, 09:02, 09:14, 09:30, 09:47, 10:11 UTC; pod `hxvbx` similar. After one pod died, the surviving pod took all traffic and also failed probes, producing a two-pod outage.
+- A second, larger outage occurred at 10:11 UTC when both pods restarted together: ingress logged **1,740 x 502** (in-flight streams reset during termination) and **1,489 x 503** (no endpoints). Startup takes ~32–90 s per pod, so the zero-endpoint window lasted long enough for 5-retry clients to fail.
+
+### Immediate mitigation already applied
+
+Commit `56ef4ac5a98` on branch `jya0-v1.108.33` (local, not pushed), files:
+
+- `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml`
+- `oicm-litellm-layer/deploy/README.md`
+
+Changes (inherited by dev and prod; parity test still passes 180 tests):
+
+- `readinessProbe`: `timeoutSeconds: 5`, `failureThreshold: 5`
+- `livenessProbe`: `timeoutSeconds: 5`, `failureThreshold: 5`
+- `terminationGracePeriodSeconds: 120` (was 30)
+
+Rollout: dev first (`litellm-proxy-dev`, 1/1 Running, 0 restarts), then prod rolling update (`maxUnavailable: 0`, `maxSurge: 1`). New prod pods `litellm-proxy-7c588c699c-jfmtz` and `kmchf` were Running 1/1 with 0 restarts and populated endpoints. During the prod cutover ~539 in-flight streams on the old pod got 502 (old pod terminated before draining); no 5xx after cutover. The probe change stops the kill loop but does not remove the underlying event-loop stalls (queue p99 still 7–9 s, `/metrics` up to ~9 s, tracemalloc windows still active, `took over 1.0s` warning bursts, `Spend update queue is full`).
+
+---
+
+## 2. Findings (five read-only assessments)
+
+### A. Gateway event loop (primary root cause of probe timeouts)
+
+Evidence: probe failures were HTTP timeouts (`context deadline exceeded ... awaiting headers` — connection accepted, worker did not return headers in 1 s). CPU was 0.7–2.3 cores of 4, CFS throttling ~0–1.4%, memory 3.2–5.5 GB of 16 GiB, no OOM. Old pods' `exit 137` matches SIGKILL after the old 30 s grace while draining long streams. Queue waits peaked 28–41 s p99 with 60–120 s buckets; stream-trace gaps max 16.5 s; there is no proof of a single stall >75 s, so 5 s × 5 probes is a stopgap, not a guarantee.
+
+| # | Blocker | Evidence | Verdict |
+|---|---|---|---|
+| 1 | `MemoryMonitor` + tracemalloc on the event loop | Every 60 s per worker: synchronous registry walk (1.6k->6.1k series, old pods 31k samples) + `gc.get_objects()` over 1.8–2.0 M objects; when RSS delta >200 MB starts 300 s tracemalloc (480–588 MB/worker) with snapshots blocking 2–5 s; windows still active on new pods | Must-do; largest single stall source. Stopgap env `LITELLM_MEMORY_MONITOR_INTERVAL=0` exists; no tracemalloc env gate |
+| 2 | `/metrics` scrape path + cardinality | `/metrics` 3.9 MB / ~8–9k samples, scrape duration 0.4–8.9 s (old pods 31k samples, 10 s timeouts), GIL/CPU competition; image already supports `--prometheus_metrics_port` / `PROMETHEUS_METRICS_PORT` separate process | Must-do; solves this blocker. Move scrape to dedicated port; prune labels/metrics optionally |
+| 3 | `SessionIdentityResolver` per-request sync work | `SESSION_IDENTITY_ENABLED=true`; every completion runs Pydantic projection, canonical frames, sha256 chain over 2048-byte chunks, Redis MGET/sets; 300k-token prompt ~600 chain nodes/hundreds of Redis ops; synchronous on event loop | Partial; code change. Skip shadow teach when explicit session id, raise chunk size 8192–16384, offload |
+| 4 | Stream trace diagnostic | `LITELLM_STREAM_TRACE_PATH=/tmp/stream_traces.jsonl` writes ~1.2–1.5 GB/h/pod, ~290 JSON/loguru events/s per chunk (42 MB rotations every ~2 min) | Clear win; config-only. Remove env |
+| 5 | Failure spend counters / spend queue | `took over 1.0s` bursts (205x/23 min earlier, still bursts); `Spend update queue is full`; `aggregate_queue_updates()` synchronous on loop; 499 disconnects ~89% of failures amplify failure-row path | Partial; code/queue hardening |
+| 6 | Request body / JSON allocation churn | Per worker 100–130 MB/300 s: `meteorjson.loads(body)` +129 MB, starlette body join +123 MB, httpx encode +101 MB, stdlib json +99 MB; ~2 M GC objects, RSS 0.9–1.4 GB/worker | Partial; code change |
+| 7 | Worker/process tuning | 4 granian workers/pod; 8 workers total = 8 Prisma engines/schedulers; CPU not saturated; lowering 4->2 cuts RSS ~5->~2.5 GB/pod and spend scheduler multiplicity but raises per-worker concurrency | Optional experiment on dev |
+
+Load context: 92–97% of gateway concurrency is one client `GOVLINK-APP-PROD-DOCPARSE` on `Qwen/Qwen4-35B-A3B` (~900 concurrent streams, avg ~100 s, 6.6 req/s); peak total 26–28 req/s, current ~10.8/s. 499s are client timeouts/cancels (`cancel_on_disconnect` works); 500s are backend connection errors (not DS41H; retry amplification negligible). Admission control is currently inert; rate limits/HTB are inert; `max_request_size_mb` is available (enterprise license; 16 MB blocks only the 16.68 MB outlier); Prometheus scrape interval is 30 s.
+
+### B. Rollout / lifecycle
+
+- `/health/drain` is code-present but disabled (`enable_drain_endpoint` unset -> 404); no `preStop` in the Deployment. Drain state is process-local per Granian worker: one HTTP call drains 1 of 4 workers; readiness/liveness return 503 only when the probe hits that worker. `GRACEFUL_SHUTDOWN_TIMEOUT` default 30 s; kubelet preStop time counts against grace and ignores HTTP status; `httpGet` cannot use `secretKeyRef`; image has python3, no curl/wget.
+- The 10:37Z rollout produced 766 + 539 nginx 502s when old pods terminated in-flight streams. Startup is ~32 s (30 s readiness initialDelay + ~2 s app). `maxUnavailable: 0/maxSurge: 1` kept 2 Ready pods throughout; no single-pod overload window.
+- ~15% of requests take >120 s (0.9% >300 s): 120 s grace still cuts long streams on deletion. Zero-502 rollouts need grace ~620–660 s (with `GRACEFUL_SHUTDOWN_TIMEOUT` ~540–560) or cross-worker drain state in LiteLLM code.
+- PDB `minAvailable: 1` allows one disruption with 2 replicas; dev PDB `minAvailable: 1` with 1 replica blocks dev eviction. Both replicas on `adeo-gpu-03` is a hard nodeSelector constraint (Submariner/Cilium): node failure = gateway outage; anti-affinity is not possible without changing that constraint.
+
+### C. Postgres
+
+- The 7.3 GB "high memory" is page cache (file 7.4–7.6 GB; anon ~190 MB; RSS 150–250 MB; 0 OOM/restarts). DB is 134 GB: SpendLogs 130 GB = heap 19 GB + indexes 12 GB + TOAST 98 GB; metadata avg 10.7 KB, `model_map_information` 8.29 KB (~78% of metadata); `p20261221` 18 GB is payload not bloat.
+- Analytics: `Last30dModelsBySpend` 21.7 s / 657 M blocks; `Last30dKeysBySpend` 23.5 s; team daily spend 33.2 s with 469 GiB temp spill (DB total temp 728 GiB). Existing rollup tables: `LiteLLM_DailyModelUsage` is complete (rewritten query ~3.7 ms, matches raw); `LiteLLM_DailyUserSpend`/`LiteLLM_DailyTeamSpend` undercount under load (71–85% on 12/21) -> fix before switching keys/teams. View DDL is owned by `litellm/proxy/db/spend_view_definitions.py` + migration render/check scripts; do not hand-ALTER prod views.
+- No usable read replica (`instances: 1`, `-ro` endpoints empty); `DATABASE_URL_READ_REPLICA` routes all reads; high effort, not the primary fix.
+- Server tuning: CPU limit 1 (35% throttling alert, CFS 25–31% throttled; max 0.81 cores), `max_parallel_workers=32`, `shared_buffers=256MB`, `work_mem=4MB`, `effective_cache_size=4GB`, `maintenance_work_mem=64MB`; checkpoint 255–270 s is completion-target pacing (sync 0.02–0.09 s), not IO failure. Reload-safe tuning exists; static changes (`shared_buffers`, `max_worker_processes`, `wal_buffers`) and the CPU change require a restart of single-instance prod (downtime). Manifest mirror `deploy/prod/litellm-postgres-cluster.yaml` is not applied by the release path.
+- Lock timeouts (79 `55P03`/24 h): 41 advisory lock (`pg_advisory_xact_lock`; 5 s timeout = `SPEND_ROLLUP_LOCK_TIMEOUT_MS`, not 1 s) from spend writer `_write_team_member_spend` holding multiple team locks while idle in transaction >=5.5 s (observed); other 38 on row/index writes (`DailyTagSpend`, `DailyTeamSpend`, `VerificationToken`, `UserTable`). 8 workers/8 schedulers compete for leader lock (TTL 60 s), drain 100 entries/flush, `update_spend` every 10–14 s and skipping; `lock_timeout=30000` calls are janitor/partition DDL, not spend rollup. Deadlocks 3, statement timeouts 42 (analytics).
+- Retention: janitor 60 d, pressure 75 GiB, one state transition per 2 h (one drop/day observed), `activeDeadlineSeconds: 600`, archive 6.65 GiB ledger / 11.6 GB PVC, **no CNPG backup**, one partition already dropped without artifact (`p20260724`), `BatchJobUnhealthy` firing on stale failed jobs, no janitor/disk alerts. 30 d frees ~38 GB (~10 days to drain); 14 d frees ~62 GB (~15 days); large-day dump/verify (18 GB) may exceed 600 s. Config lever `general_settings.spend_logs_metadata_fields.exclude: [model_map_information]` cuts future TOAST ~75% (needs consumer confirmation).
+
+---
+
+## 3. Fix directions — impact verdicts
+
+| Fix | Kind | Verdict | Expected impact | Phase |
+|---|---|---|---|---|
+| Disable stream trace env | manifest | Clear win / do now | Removes ~1.2–1.5 GB/h/pod disk writes, ~290 events/s JSON/loguru | 1 |
+| Move `/metrics` to dedicated port (`--prometheus_metrics_port 4001`) + ServiceMonitor + optionally trim labels | args/manifest + ServiceMonitor | Solves scrape blocker | Removes 0.4–9 s render CPU/GIL from workers; scrape/samples drop | 1 |
+| Admission control 300/25/2.0 per worker | config | Defensive safety net (not root fix) | Caps runaway concurrency (~1,200/pod), rejects 503 pre-body-parse; health exempt; no impact at current ~530–720/pod | 1 |
+| `max_request_size_mb: 16` | config | Optional guardrail | Blocks >16 MB outlier; does not cut sustained load | 1 |
+| `proxy_batch_write_at: 30` (from 10–14 s) | config | Partial stopgap | ~2–3x fewer spend lock ticks/transactions; test queue growth | 1 |
+| `spend_logs_metadata_fields.exclude: [model_map_information]` | config | Strong future footprint cut; decision needed | Future metadata ~10.7->~2.4 KB/row, TOAST growth ~75% lower; existing rows unchanged | 1 (after confirmation) |
+| Postgres reload-safe tuning (`work_mem` 32 MB, `effective_cache_size` 6 GB, `maintenance_work_mem` 512 MB, `autovacuum_work_mem` 256 MB, `max_parallel_workers` 8, `idle_in_transaction_session_timeout` 60 s, `log_lock_waits` on, `log_min_duration_statement` 1000 ms, `max_wal_size` 4 GB, `checkpoint_timeout` 10 min) | DB parameter patch + mirror manifest | Partial, low risk (no restart) | Cuts 728 GiB temp spill, lock-holder retention, adds observability; does not remove write contention by itself | 1 |
+| PreStop `/health/drain` + secret token + exec fan-out, `GRACEFUL_SHUTDOWN_TIMEOUT=80` | config/secret/deployment | Partial | Removes endpoint-propagation race; one call drains 1/4 workers only; full 502 removal needs grace ~620–660 s or code cross-worker drain | 1 (basic) / 2 (code) |
+| Fix `MemoryMonitor` (gate/disable tracemalloc, offload registry/gc sampling, remove 300 s sleep from job) | image code | Solves major root cause | Removes 2–5 s sync snapshot blocks and 300 s tracing overhead per worker | 2 |
+| Optimize `SessionIdentityResolver` (skip shadow teach for explicit session id, chunk 8–16 KB, offload) | image code | Partial | Less per-request CPU/GC/Redis contention on large prompts | 2 |
+| Spend writer lock fix (`pg_try_advisory_xact_lock` + requeue contended teams, build payload before tx, smaller chunks, instrumentation; maybe set-based TeamTable update) | image code | Strong for advisory locks (41/79 `55P03`) | Eliminates advisory lock timeout/retry storms; preserves billing with integrity test | 2 |
+| Failure spend counter / queue hardening | image code | Partial | Bounded fire-and-forget, no synchronous aggregation on loop; consider skipping pure-499 rows (policy) | 2 |
+| Request body/JSON retention + outbound meteorjson encode | image code | Partial | Lower RSS/GC/tracemalloc re-arm | 2 |
+| `Last30dModelsBySpend` view -> `LiteLLM_DailyModelUsage` via migration tooling | DB view migration | Solves models query | 21.7 s -> ~3.7 ms; removes 5+ TB reads/657 M blocks | 2 (DB) |
+| Fix DailyUser/Team rollup completeness, then switch Keys/Teams views + team endpoint pre-aggregation | image/DB | Partial until pipeline fixed | 23–33 s -> ms; removes 469 GiB temp spill | 2/3 |
+| Lower retention 60->30 or 14 d | janitor config | Enables footprint cut; prerequisites | Frees 38/62 GB; 14 d clears 75 GiB pressure; ~10–15 day drain; needs backup/audit/retention sign-off | 3 |
+| Postgres CPU 1->2 (+ static params later) | CNPG maintenance | Partial; needs restart window | Reduces 25–35% throttling / tail latency; single-instance restart = downtime | 3 |
+| GOVLINK/Qwen concurrency cap or rate limit | DB/OICM key-model config | Product trade-off; not needed for survival | Qwen latency ~6x better but completion throughput -45–50%; set `RateLimitErrorRetries: 0` first | 3 (decision) |
+| Read replica (instances 1->2) | CNPG + env | Not proven/not now | Adds basebackup/IO risk on 1-core primary; unnecessary after rollups | 3 (defer) |
+
+---
+
+## 4. Phased implementation plan
+
+### Phase 0 — Baseline and safety (no behavior change)
+
+1. Capture baseline: `prober_probe_total` failures, `kube_pod_container_status_restarts_total`, `litellm_request_queue_time_seconds` p95/p99, `litellm_in_flight_requests`, `/metrics` scrape duration/samples, stream trace file growth, MemoryMonitor logs (`tracemalloc`, `prom_series`, `gc_objects`), `took over 1.0s`, `Spend update queue is full`, DB temp bytes/lock timeout counts, janitor job status.
+2. Add/verify alerts: pod restarts, probe failures, queue p99, scrape duration, PG `55P03`/`57014`, temp bytes, CPU throttling, janitor failures/last_error, archive free space. Save rollback info (current image digest, ConfigMap hash); config changes require `kubectl rollout restart`.
+3. Run dev functional checks for each upcoming config change; keep `pytest oicm-litellm-layer/tests/deploy` green (180 tests; parity test must be updated for intentional config diffs).
+
+### Phase 1 — Config/manifest-only (dev first, then prod; no image rebuild)
+
+1. Remove `LITELLM_STREAM_TRACE_PATH` and `LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS` from `deploy/base/gateway/proxy/deployment.yaml`.
+2. Move Prometheus scrape off the main port: add `--prometheus_metrics_port 4001` (or `PROMETHEUS_METRICS_PORT=4001`) and `containerPort 4001`; update `deploy/{prod,dev}/litellm-servicemonitor*.yaml` to port `metrics`; verify NetworkPolicy allows Prometheus scrape; validate scrape time/samples and probe stability. (Optional follow-up: prune labels/metrics only after checking dashboards.)
+3. Config hardening in `deploy/base/gateway/config/litellm-config.yaml` + both `deploy/overlays/{dev,prod}/gateway/config.yaml` (ConfigMap is full replacement; keep parity test updated):
+   - `general_settings.max_in_flight_requests_per_worker: 300`, `max_queued_requests_per_worker: 25`, `admission_queue_timeout_seconds: 2.0` (defensive; monitor `litellm_admission_*`; tune if rejections occur at normal load).
+   - `general_settings.max_request_size_mb: 16` (blocks only >16 MB outlier; do not go below 16 MB without checking opencode 500k-token requests).
+   - `general_settings.proxy_batch_write_at: 30` (fewer spend update ticks; watch queue/full logs).
+   - Pending confirmation: `general_settings.spend_logs_metadata_fields: {exclude: [model_map_information]}`.
+4. PreStop drain (basic): add `general_settings.enable_drain_endpoint: true` in config files; add `Secret/litellm-drain-token` (base + dev overlay distinct token, add to kustomization) + `DRAIN_ENDPOINT_TOKEN` env from secret + `GRACEFUL_SHUTDOWN_TIMEOUT=80` + exec preStop that sleeps 5 s then fans out `/health/drain` requests to cover 4 workers (python3 urllib; no curl/wget in image). Do not use a literal token in an `httpGet` header. Decide whether to keep grace 120 or raise later (~620 s) for long streams. Fix dev PDB (`minAvailable: 1` on 1 replica blocks eviction; use `maxUnavailable: 1` or scale dev to 0 during maintenance) as manifest hygiene.
+5. Apply Postgres reload-safe tuning on dev first (permanent changes through CNPG Cluster manifest/parameters; verify `pending_restart=false`), then prod during low traffic:
+   - `work_mem=32MB`, `effective_cache_size=6GB`, `maintenance_work_mem=512MB`, `autovacuum_work_mem=256MB`, `max_parallel_workers=8`, `max_parallel_workers_per_gather=2` (or 1 if CPU stays 1), `idle_in_transaction_session_timeout=60s`, `log_lock_waits=on`, `log_min_duration_statement=1000ms`, `max_wal_size=4GB`, `checkpoint_timeout=10min`.
+   - Update `deploy/prod/litellm-postgres-cluster.yaml` mirror and apply a targeted patch (release path does not own it); verify settings via `SHOW`/`pg_settings`, temp bytes, lock timeout counts, CPU throttling.
+6. Validate Phase 1 on dev (functional: probes, `/health/drain` 401/200, admission 503 test with tiny cap, 413 test, trace file absent) then prod off-peak rolling update; observe 24 h against acceptance criteria.
+
+### Phase 2 — LiteLLM image code changes (build new image, dev then prod; only after Phase 1 measured)
+
+1. `MemoryMonitor` fix (`litellm/proxy/memory_monitor.py`): add env gate for tracemalloc (default off in prod), move registry walk + `gc.get_objects()` off the event loop (`asyncio.to_thread` or cheap counter), remove 300 s sleep from the scheduler job; until image ready optionally set `LITELLM_MEMORY_MONITOR_INTERVAL=0` as a stopgap if stalls persist.
+2. `SessionIdentityResolver`: skip shadow teach/full chain when explicit `metadata.session_id`/`x-litellm-session-id` is present; raise `SESSION_IDENTITY_CHUNK_SIZE_BYTES` 2048->8192/16384; offload CPU work; validate sticky affinity on dev.
+3. Spend writer: build payload before transaction; replace blocking `pg_advisory_xact_lock` with `pg_try_advisory_xact_lock` + requeue contended team chunks; chunk team-member batch into small transactions; add timing logs/metrics around lock->insert->commit; consider bulk TeamTable update; keep `SPEND_ROLLUP_LOCK_TIMEOUT_MS` 5000. Verify billing integrity (no missing/duplicate spend) on dev.
+4. Failure spend/499 path: bounded fire-and-forget counters, avoid synchronous `aggregate_queue_updates()` on the event loop; decide whether pure client-abort 499 with zero cost creates failure rows.
+5. Request body/JSON retention: avoid retaining raw+parsed body for long streams, use `meteorjson` for outbound encode, reduce copies in spend payload; measure RSS/GC/tracemalloc re-arm.
+6. Cross-worker drain state in LiteLLM (shared shutdown flag/metric across granian workers) if zero-502 rollouts are required without raising grace to ~620 s; otherwise raise `terminationGracePeriodSeconds` to ~620–660 and `GRACEFUL_SHUTDOWN_TIMEOUT` ~540–560 after testing.
+7. DB views/rollups:
+   - Add migration for `Last30dModelsBySpend` -> `LiteLLM_DailyModelUsage` via `spend_view_definitions.py` + `render_spend_view_migration.py` + `check_rendered_spend_view_sql.py`; deploy to dev then prod after comparison (7/30-day diff ~0).
+   - Investigate/fix `LiteLLM_DailyUserSpend` / `LiteLLM_DailyTeamSpend` completeness (`MAX_REDIS_BUFFER_DEQUEUE_COUNT=100`, queue drops) + add reconciliation; only then switch Keys/Teams/EndUser views; rewrite `/global/spend/teams` query to aggregate before join.
+   - Optionally test `--num_workers 2` on dev for memory/spend scheduler reduction; keep 4 workers if latency validation shows regression.
+
+### Phase 3 — Decision-gated / maintenance window
+
+1. Retention: after backup/archive audit and finance/audit sign-off, lower janitor `RETENTION_DAYS` to 30 (or 14) and adjust `PRESSURE_THRESHOLD_BYTES`, raise `activeDeadlineSeconds` (e.g. 3600) for large partitions, add janitor/archive alerts; run a restore drill; do not delete without verified backup.
+2. Postgres CPU 1->2 (and static `shared_buffers` 1 GB / `max_worker_processes` 12 / `wal_buffers` if desired) in a planned maintenance window (single-instance restart = downtime; verify CNPG backup first). Update mirror manifest and rollback steps.
+3. GOVLINK/Qwen policy: decide whether to cap `GOVLINK-APP-PROD-DOCPARSE` (`max_parallel_requests` 200–300 or Qwen model rpm 240–300; throughput trade-off) and set `RateLimitErrorRetries: 0`; only with business sign-off.
+4. Revisit the node constraint (both replicas on `adeo-gpu-03` due to Submariner/Cilium) and read replica (`instances: 2`) only if requirements change.
+
+---
+
+## 5. Acceptance criteria / validation
+
+- Probe failures: `prober_probe_total{probe_type=~"Liveness|Readiness",result="failed"}` = 0 over 24 h; `kube_pod_container_status_restarts_total` unchanged; no `Unhealthy` events for gateway pods.
+- Latency/stalls: `litellm_request_queue_time_seconds` p99 <1 s (baseline 7–9 s); `/metrics` scrape <1 s and stable; `tracemalloc attribution window` log count 0; `took over 1.0s` / `Spend update queue is full` near zero.
+- Resource: pod RSS stable, CPU below limit with low throttling; stream-trace file absent; Prometheus samples reduced.
+- Postgres: temp writes drop sharply; CPU throttling ratio <5%; `55P03` advisory lock timeouts 0 (baseline 41/79); `57014` statement timeouts reduce; janitor failures 0 and alert cleared; memory anon stable.
+- Rollout: dev and prod rolling update causes no readiness gap; 502 count during rollout 0 (or documented residual if grace stays 120).
+- Billing: compare `SUM(spend)` per user/key/team against raw `LiteLLM_SpendLogs` over a fixed window before/after spend/lock changes; no duplicate/missing request IDs.
+- Tests: `pytest oicm-litellm-layer/tests/deploy` (180) pass; parity test updated for any intentional dev/prod config difference; dev functional smoke passes before prod.
+
+---
+
+## 6. Open questions / decisions needed
+
+1. Scope: Phase 1 config-only first, or include Phase 2 LiteLLM image rebuild in the same wave?
+2. SpendLogs retention target (keep 60 d / 30 d / 14 d) and approval of archive/backup prerequisites (no CNPG backup today; one partition already lost).
+3. Exclude `model_map_information` from future spend metadata? Confirm no billing/audit/UI consumer.
+4. Allow a Postgres restart window for CPU 1->2 and static params, or reload-only for now?
+5. GOVLINK concurrency cap/rate limit: accept throughput drop for latency, or defer?
+6. Admission control values (300/25/2.0) and acceptance of overload 503 responses at peak; grace period sizing (~620 s) vs rollout time.
+7. Both replicas on `adeo-gpu-03` residual node-failure risk: accept (document) or resource anti-affinity later?
+
+---
+
+## 7. Key references
+
+- Gateway manifests: `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml`, `deploy/overlays/{dev,prod}/gateway/{deployment.yaml,config.yaml}`, `deploy/base/gateway/config/litellm-config.yaml`, `deploy/prod/litellm-postgres-cluster.yaml`.
+- LiteLLM code paths (running pod matches repo): `litellm/proxy/memory_monitor.py`, `litellm/proxy/health_endpoints/_health_endpoints.py`, `litellm/proxy/middleware/admission_control_middleware.py`, `litellm/proxy/db/db_spend_update_writer.py`, `litellm/proxy/db/spend_view_definitions.py`, `litellm/router_utils/session_identity/resolver.py`, `litellm/litellm_core_utils/streaming_handler.py`.
+- Related docs: `docs/operations/performance/spend-logs-ram-and-model-performance-LOGIC-MAP.md`, `docs/operations/performance/analytics-reads-prisma-engine-oom-LOGIC-MAP.md`, `docs/operations/performance/retention-flags-and-oom-LOGIC-MAP-v2.md`, `docs/operations/performance/spend-view-repair-plan.md`, `docs/operations/incidents/2026-09-08-postgres-disk-full/incident-report.md`.
