@@ -15,9 +15,11 @@ references and open future work live in
 NVIDIA NeMo Switchyard runs in namespace `adeo-litellm` as a model router,
 deployed as `switchyard-dev` and `switchyard-prod` with the same pinned fork
 commit. The dev gateway registers one ordinary model, `adeo/auto`, whose
-upstream is Switchyard. Switchyard picks one of three real dev child models
-per turn and calls the child **through the same dev gateway**, so the child
-call is ordinary model inference under the original caller's identity:
+upstream is Switchyard. Switchyard picks one of four configured dev tiers per
+turn and calls the child **through the same dev gateway**, so the child call is
+ordinary model inference under the original caller's identity. The implementation
+plan and alive/dead code inventory is
+[adeo-auto-routing-plan.md](adeo-auto-routing-plan.md):
 
 ```
 caller -> dev gateway (adeo/auto, zero-priced parent)
@@ -39,13 +41,16 @@ Exactly one leaf answers each turn and its response is the final answer: no
 second model reviews or rewrites it afterward, and no review budget exists.
 The two selection origins are disjoint by design:
 
-- Stage's own tool-result escalation (repeated failure, critical error,
-  compaction) lands on GLM (`capable`) exactly as it did before the reasoner
-  existed; the hard paths never reach Kimi.
-- The reasoner tier is reachable only through the clef judge, whose
-  instructions reserve it for genuinely reasoning-heavy turns (multi-step
-  mathematics, deep logical analysis, tight interacting constraints), not
-  merely large tasks.
+- Stage's own tool-result escalation from the default tier lands on GLM
+  (`capable`) as it did before the reasoner existed. When the current tier is
+  already `capable`, the generic rank step in `score_tier` currently selects
+  the next higher non-judge-only rank, so a later signal can reach the reasoner
+  even though the intended contract reserves it for the judge. That conflict is
+  tracked in [adeo-auto-routing-plan.md](adeo-auto-routing-plan.md).
+- In the intended contract the reasoner tier is reachable only through the clef
+  judge, whose instructions reserve it for genuinely reasoning-heavy turns
+  (multi-step mathematics, deep logical analysis, tight interacting constraints),
+  not merely large tasks.
 - When the judge is unavailable or its answer names no tier, the turn falls
   open to the picker default (efficient), which is exactly what a
   `stage_router` without a classifier does on the same request.
@@ -73,7 +78,7 @@ separate surface from Kimi's per-turn reasoner role here.
 | Tier judge | `Cloudflare/clef-flash` over `/v1/systemone`, decision target `clef`, four choices `efficient`/`capable`/`reasoner`/`specialist` |
 | Classifier credential | virtual key `switchyard-dev-systemone` in Secret `switchyard-dev-systemone-key`, env `SWITCHYARD_DEV_SYSTEMONE_KEY` |
 
-The judge's three choice IDs match the three configured target keys by exact
+The judge's four choice IDs match the four configured target keys by exact
 name; the route refuses to load if a choice is missing or an extra one is
 present, so a tier can never be silently unreachable through the judge. The
 binary cutoff (`cutoff`/`apply_cutoff_to`) is rejected on this route type:
@@ -173,6 +178,14 @@ models too**, because `forward_auth` re-authenticates every child call as that
 same caller. A key scoped to `adeo/auto` alone gets 403 on the child when the
 cascade selects a tier it is not entitled to, which is the correct behavior,
 not a bug to work around.
+
+Known live drift (2026-12-23): the dev `litellm-proxy-dev` Deployment still
+mounts an out-of-repo `litellm-hooks-dev` ConfigMap (866-line hook), while the
+repository overlay mounts the shared `litellm-hooks` ConfigMap (804-line current
+hook) and the live shared copy is stale at 464 lines. The hook contract above
+describes the repository hook; reconciling the dev mount and rolling the shared
+hook remain open work tracked in
+[adeo-auto-routing-plan.md](adeo-auto-routing-plan.md).
 
 The tier judge is the one deliberate exception to "no held credential".
 v0.4.0 `decision_clients` cannot forward a caller bearer at all: the

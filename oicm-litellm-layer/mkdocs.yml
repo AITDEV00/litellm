@@ -390,6 +390,7 @@ nav:
       - Implementation Plan: engineering/architecture/IMPLEMENTATION_PLAN.md
       - Secondary Gateway (Edge Mirror) Design: engineering/architecture/EDGE-MIRROR-DESIGN.md
       - Agent Platform Fit Assessment: engineering/architecture/AGENT-PLATFORM-FIT-ASSESSMENT.md
+      - adeo/auto routing plan (SSOT): engineering/architecture/adeo-auto-routing-plan.md
       - Switchyard dev deployment (adeo/auto): engineering/architecture/switchyard-dev-deployment.md
       - Switchyard Phase 2 Kimi review design: engineering/architecture/switchyard-phase2-kimi-review-design.md
       - Session Identity Resolver — Implementation Plan: engineering/session-identity/IMPLEMENTATION-PLAN.md

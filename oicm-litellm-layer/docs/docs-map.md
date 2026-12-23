@@ -312,6 +312,8 @@ than hand-edit; each file states its generation date.
 | Integration-layer implementation plan | `docs/engineering/architecture/IMPLEMENTATION_PLAN.md` |
 | Secondary gateway (edge mirror) design exploration | `docs/engineering/architecture/EDGE-MIRROR-DESIGN.md` |
 | Agent platform fit assessment: the director's one-layer vision mapped to the implemented layer, with gaps and build order | `docs/engineering/architecture/AGENT-PLATFORM-FIT-ASSESSMENT.md` |
+| `adeo/auto` routing plan (SSOT): future improvements, implementation phases, and alive/dormant/dead code inventory | `docs/engineering/architecture/adeo-auto-routing-plan.md` |
+| Switchyard dev deployment record for `adeo/auto` (what is actually running in dev and prod) | `docs/engineering/architecture/switchyard-dev-deployment.md` |
 | **MCP source broker: owning implementation record (start here)** | `docs/mcp/source-broker/running-system/README.md` |
 | MCP source broker: slice index, maps each question to the folder that answers it | `docs/mcp/source-broker/README.md` |
 | MCP source broker: measurements (concurrency batches, proven and inconclusive results) | `docs/mcp/source-broker/measurements/go-driver-concurrency-2026-11-18.md` |
