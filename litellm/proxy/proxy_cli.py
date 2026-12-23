@@ -518,6 +518,8 @@ class ProxyInitializationHelpers:
         ciphers: str | None,
         granian_runtime_threads: int | None = None,
         granian_workers_lifetime: int | None = None,
+        granian_backlog: int | None = None,
+        granian_backpressure: int | None = None,
     ) -> None:
         """
         Run the proxy with Granian (Rust-backed ASGI server, HTTP/1 + HTTP/2).
@@ -549,6 +551,10 @@ class ProxyInitializationHelpers:
             kwargs["runtime_threads"] = granian_runtime_threads
         if granian_workers_lifetime is not None:
             kwargs["workers_lifetime"] = granian_workers_lifetime
+        if granian_backlog is not None:
+            kwargs["backlog"] = granian_backlog
+        if granian_backpressure is not None:
+            kwargs["backpressure"] = granian_backpressure
         if ssl_certfile_path is not None and ssl_keyfile_path is not None:
             print(
                 f"\033[1;32mLiteLLM Proxy: Using SSL with certfile: {ssl_certfile_path} and keyfile: {ssl_keyfile_path}\033[0m\n"
@@ -805,6 +811,28 @@ class ProxyInitializationHelpers:
         "resident high-water mark. Omit for no recycle."
     ),
     envvar="GRANIAN_WORKERS_LIFETIME",
+)
+@click.option(
+    "--granian_backlog",
+    default=None,
+    type=click.IntRange(min=0),
+    help=(
+        "Only with --run_granian: maximum number of connections to hold in the "
+        "listen backlog (Granian --backlog / GRANIAN_BACKLOG). Omit to use "
+        "Granian's default (1024; Granian clamps values below 128)."
+    ),
+    envvar="GRANIAN_BACKLOG",
+)
+@click.option(
+    "--granian_backpressure",
+    default=None,
+    type=click.IntRange(min=0),
+    help=(
+        "Only with --run_granian: maximum number of connections accepted per "
+        "worker before backpressure (Granian --backpressure / GRANIAN_BACKPRESSURE). "
+        "Omit to use Granian's default (backlog // workers)."
+    ),
+    envvar="GRANIAN_BACKPRESSURE",
 )
 @click.option("--api_base", default=None, help="API base URL.")
 @click.option(
@@ -1124,6 +1152,8 @@ def run_server(
     num_workers: int,
     granian_threads,
     granian_workers_lifetime: int | None,
+    granian_backlog: int | None,
+    granian_backpressure: int | None,
     test_async,
     iam_token_db_auth,
     azure_postgresql_auth: bool,
@@ -1691,6 +1721,8 @@ def run_server(
                 ciphers=ciphers,
                 granian_runtime_threads=granian_threads,
                 granian_workers_lifetime=granian_workers_lifetime,
+                granian_backlog=granian_backlog,
+                granian_backpressure=granian_backpressure,
             )
 
 

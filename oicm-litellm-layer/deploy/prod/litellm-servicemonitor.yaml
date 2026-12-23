@@ -9,10 +9,12 @@ metadata:
 spec:
   endpoints:
     - interval: 30s
+      scrapeTimeout: 20s
       path: /metrics/
-      port: http
-      # The proxy config requires auth on /metrics (require_auth_for_metrics_endpoint: true),
-      # so the scrape presents the master key as a bearer token.
+      port: metrics
+      # Port 4001 is the dedicated, cluster-internal metrics listener; the
+      # bearer token is kept for the main-port /metrics endpoint and is ignored
+      # by the dedicated metrics process.
       bearerTokenSecret:
         name: litellm-master-key
         key: master-key

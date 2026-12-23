@@ -4,7 +4,7 @@ Usage::
 
     python scripts/render_spend_view_migration.py [--check]
 
-Writes ``litellm-proxy-extras/litellm_proxy_extras/migrations/20261124120000_spend_view_definitions_and_ownership/migration.sql``.
+Writes ``litellm-proxy-extras/litellm_proxy_extras/migrations/20261223120000_spend_view_model_rollup/migration.sql``.
 With ``--check`` the rendered text is compared against the file on disk and the
 process exits non-zero on drift, so CI (and ``make check`` via the mapped unit
 test) catches a definition edit that missed the regeneration step.
@@ -28,7 +28,7 @@ from litellm.proxy.db.spend_view_definitions import (  # noqa: E402
     spend_view_ddl,
 )
 
-MIGRATION_DIRNAME: Final = "20261124120000_spend_view_definitions_and_ownership"
+MIGRATION_DIRNAME: Final = "20261223120000_spend_view_model_rollup"
 MIGRATION_PATH: Final = (
     REPO_ROOT / "litellm-proxy-extras" / "litellm_proxy_extras" / "migrations" / MIGRATION_DIRNAME / "migration.sql"
 )
@@ -126,21 +126,26 @@ def _render_drop_recreate_block(definition: SpendViewDefinition) -> str:
 """
 
 
-def main() -> int:
+def check_migration_sql() -> int:
     rendered: str = render_migration_sql()
+    if not MIGRATION_PATH.is_file():
+        print(f"missing migration file: {MIGRATION_PATH}")  # noqa: T201
+        return 1
+    on_disk: str = MIGRATION_PATH.read_text()
+    if on_disk != rendered:
+        print(  # noqa: T201
+            "migration SQL drift: rerun python scripts/render_spend_view_migration.py "
+            "after editing litellm/proxy/db/spend_view_definitions.py"
+        )
+        return 1
+    print("migration SQL matches the authoritative view definitions")  # noqa: T201
+    return 0
+
+
+def main() -> int:
     if "--check" in sys.argv:
-        if not MIGRATION_PATH.is_file():
-            print(f"missing migration file: {MIGRATION_PATH}")  # noqa: T201
-            return 1
-        on_disk: str = MIGRATION_PATH.read_text()
-        if on_disk != rendered:
-            print(  # noqa: T201
-                "migration SQL drift: rerun python scripts/render_spend_view_migration.py "
-                "after editing litellm/proxy/db/spend_view_definitions.py"
-            )
-            return 1
-        print("migration SQL matches the authoritative view definitions")  # noqa: T201
-        return 0
+        return check_migration_sql()
+    rendered: str = render_migration_sql()
     MIGRATION_PATH.parent.mkdir(parents=True, exist_ok=True)
     MIGRATION_PATH.write_text(rendered)
     print(f"wrote {MIGRATION_PATH}")  # noqa: T201

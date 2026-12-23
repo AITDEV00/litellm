@@ -53,14 +53,25 @@ spec:
       memory: 2Gi
   postgresql:
     parameters:
+      autovacuum_work_mem: 256MB
+      checkpoint_timeout: 10min
+      effective_cache_size: 6GB
+      idle_in_transaction_session_timeout: 60s
       jit: "off"
       log_destination: csvlog
       log_directory: /controller/log
       log_filename: postgres
+      log_lock_waits: "on"
+      log_min_duration_statement: 1000ms
       log_rotation_age: "0"
       log_rotation_size: "0"
       logging_collector: "on"
+      maintenance_work_mem: 512MB
       max_connections: "100"
+      max_parallel_workers: "8"
+      max_parallel_workers_per_gather: "2"
+      max_wal_size: 4GB
       shared_buffers: 128MB
       wal_level: logical
+      work_mem: 32MB
 

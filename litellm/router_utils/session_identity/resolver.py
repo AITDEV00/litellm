@@ -21,17 +21,23 @@ teach lands, miss the lookup, and get a new id — defeating the pin. Teaching
 here adds one Redis pipeline before routing but makes turn 1's lineage visible
 to turn 2. The success callback is therefore unnecessary and removed.
 
+Explicit/header ids short-circuit before request projection and chain building
+so the common case does no hashing work. Opt-in shadow teaching of their
+history is gated behind ``SESSION_IDENTITY_SHADOW_TEACH`` (default off).
+
 The hook never mutates ``data``: it returns a new dict carrying the updated
 metadata bucket (copy-on-write). Covers only the OpenAI chat surface
 (``completion``/``acompletion``); ``/v1/messages`` and Responses bypass this hook.
 """
 
 import logging
-from typing import TYPE_CHECKING, Final
+import os
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Final, cast
 
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.router_utils.session_identity.config import SessionIdentityConfig
 from litellm.router_utils.session_identity.lineage import (
     IdentityResolution,
@@ -62,6 +68,24 @@ _GENERATED_KEYS: Final = frozenset({"session_id", SESSION_ID_GENERATED_METADATA_
 
 # explicit/header ids larger than this are not shadow-taught into lineage
 _MAX_TEACH_ID_LEN: Final = 4096
+
+_SHADOW_TEACH_ENV: Final = "SESSION_IDENTITY_SHADOW_TEACH"
+_TRUTHY_VALUES: Final = frozenset({"1", "true", "yes", "on"})
+
+
+def _shadow_teach_enabled() -> bool:
+    raw: Final = os.getenv(_SHADOW_TEACH_ENV)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _TRUTHY_VALUES
+
+
+def _header_session_id(data: Mapping[str, object]) -> str | None:
+    normalized: Final = data.get("litellm_session_id")
+    if isinstance(normalized, str) and normalized:
+        return normalized
+    raw_header: Final = data.get("x-litellm-session-id")
+    return raw_header if isinstance(raw_header, str) and raw_header else None
 
 
 class SessionIdentityResolver(CustomLogger):
@@ -109,6 +133,29 @@ class SessionIdentityResolver(CustomLogger):
         except Exception as e:  # noqa: BLE001  # fail-open: teaching must never block a request
             verbose_logger.warning("session_identity: shadow teach failed: %s", e)
 
+    async def _shadow_teach_explicit(
+        self,
+        store: SessionIdentityStore,
+        data: Mapping[str, object],
+        session_id: str,
+        user_api_key_dict: "UserAPIKeyAuth",
+    ) -> None:
+        try:
+            request: Final = project_request(data)
+            model_group: Final = self._model_group(request)
+            scope: Final = self._caller_scope(user_api_key_dict)
+            chain: Final = build_chain(
+                request=request,
+                model_group=model_group,
+                cache_salt=self.config.cache_salt,
+                chunk_size=self.config.chunk_size_bytes,
+            )
+        except Exception as e:  # noqa: BLE001  # fail-open: inference must never block a request
+            verbose_logger.warning("session_identity: shadow teach preparation failed: %s", e)
+            return
+        if chain:
+            await self._shadow_teach(store, chain, model_group, scope, session_id)
+
     async def _resolve(
         self, store: SessionIdentityStore, request: RequestView, chain: tuple[bytes, ...], model_group: str, scope: str
     ) -> IdentityResolution | None:
@@ -131,27 +178,69 @@ class SessionIdentityResolver(CustomLogger):
             source="synthesized",
         )
 
+    async def _teach_resolution(
+        self,
+        store: SessionIdentityStore,
+        chain: tuple[bytes, ...],
+        resolution: IdentityResolution,
+        model_group: str,
+        scope: str,
+    ) -> bool:
+        if resolution.source == "declared":
+            return await store.teach_authoritative(
+                chain=chain, session_id=resolution.session_id, model_group=model_group, scope=scope
+            )
+        start_index: Final = (
+            min(resolution.matched_depth, max(0, len(chain) - 2)) if resolution.source == "history" else 0
+        )
+        return await store.teach(
+            chain=chain,
+            session_id=resolution.session_id,
+            model_group=model_group,
+            scope=scope,
+            start_index=start_index,
+        )
+
     async def async_pre_call_hook(
-        self, user_api_key_dict: "UserAPIKeyAuth", cache: "DualCache", data: dict, call_type: str
-    ) -> dict:
+        self,
+        user_api_key_dict: "UserAPIKeyAuth",
+        cache: "DualCache",
+        data: dict[str, object],  # mutable-ok: CustomLogger callback contract supplies/expects a request dict
+        call_type: str,
+    ) -> dict[str, object]:  # mutable-ok: CustomLogger callback returns a request dict
         if call_type not in _SUPPORTED_CALL_TYPES:
             return data
         store: Final = self._store_for(cache)
         if store is None:
             return data
 
+        request_data: Final[Mapping[str, object]] = data
+        metadata_key: Final = get_metadata_variable_name_from_kwargs(request_data)
+        raw_metadata: Final = request_data.get(metadata_key)
+        metadata: Final[Mapping[str, object]] = (
+            cast(Mapping[str, object], raw_metadata)  # cast-ok: isinstance(Mapping) erases key/value types
+            if isinstance(raw_metadata, Mapping)
+            else {}
+        )
+        existing: Final = metadata.get("session_id")
+        generated: Final = bool(metadata.get(SESSION_ID_GENERATED_METADATA_KEY))
+        header_id: Final = _header_session_id(request_data)
+
+        explicit_id: Final = existing if isinstance(existing, str) and existing and not generated else header_id
+        if isinstance(explicit_id, str) and explicit_id:
+            if _shadow_teach_enabled():
+                await self._shadow_teach_explicit(
+                    store=store, data=request_data, session_id=explicit_id, user_api_key_dict=user_api_key_dict
+                )
+            return data
+
         try:
-            request: Final = project_request(data)
+            request: Final = project_request(request_data)
         except Exception as e:  # noqa: BLE001  # fail-open: inference must never block a request
             verbose_logger.warning("session_identity: request projection failed, routing normally: %s", e)
             return data
         model_group: Final = self._model_group(request)
         scope: Final = self._caller_scope(user_api_key_dict)
-
-        metadata_key, metadata = get_or_create_metadata_bucket(data)
-        existing: Final = metadata.get("session_id")
-        generated: Final = bool(metadata.get(SESSION_ID_GENERATED_METADATA_KEY))
-        header_id: Final = data.get("litellm_session_id")
 
         # Build the chain once and thread it through resolution and teaching.
         try:
@@ -164,15 +253,6 @@ class SessionIdentityResolver(CustomLogger):
         except Exception as e:  # noqa: BLE001  # fail-open: inference must never block a request
             verbose_logger.warning("session_identity: chain build failed, routing normally: %s", e)
             return data
-
-        # Every selection teaches its history, so a later request that loses its
-        # id can still recover the same affinity identity (vLLM Router #219).
-        if isinstance(existing, str) and existing and not generated:
-            await self._shadow_teach(store, chain, model_group, scope, existing)
-            return data  # client-supplied: affinity already uses it
-        if isinstance(header_id, str) and header_id:
-            await self._shadow_teach(store, chain, model_group, scope, header_id)
-            return data  # session/vendor header id: already recognized
 
         try:
             resolution: Final = await self._resolve(
@@ -190,25 +270,9 @@ class SessionIdentityResolver(CustomLogger):
         # if it doesn't, fail open rather than pin an unrecoverable session id.
         if chain:
             try:
-                if resolution.source == "declared":
-                    # declared ids are authoritative: incremental suffix teach
-                    persisted: Final = await store.teach_authoritative(
-                        chain=chain, session_id=resolution.session_id, model_group=model_group, scope=scope
-                    )
-                else:
-                    # history/synthesized: teach from the matched prefix; an exact
-                    # repeat refreshes the last content node + terminal (the
-                    # content node is the bridge a later continuation needs).
-                    start_index: Final = (
-                        min(resolution.matched_depth, max(0, len(chain) - 2)) if resolution.source == "history" else 0
-                    )
-                    persisted: Final = await store.teach(
-                        chain=chain,
-                        session_id=resolution.session_id,
-                        model_group=model_group,
-                        scope=scope,
-                        start_index=start_index,
-                    )
+                persisted: Final = await self._teach_resolution(
+                    store=store, chain=chain, resolution=resolution, model_group=model_group, scope=scope
+                )
                 if resolution.source == "synthesized" and not persisted:
                     verbose_logger.warning(
                         "session_identity: synthesized lineage not persisted; routing without an inferred id"

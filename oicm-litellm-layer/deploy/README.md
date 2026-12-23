@@ -28,7 +28,7 @@ deploy/
 The overlay is the single entry point for the gateway stack:
 
 ```bash
-kubectl apply -k deploy/overlays/prod      # 20 objects, see below
+kubectl apply -k deploy/overlays/prod      # 21 objects, see below
 kubectl apply -k deploy/overlays/dev
 ```
 
@@ -43,7 +43,21 @@ the Python event loop stalled >1s under streaming load (2026-12-23), causing
 503 outages; the 120s grace lets granian drain in-flight streams before
 SIGKILL.
 
-### What the prod overlay manages (20 objects)
+The base Deployment also runs a `preStop` python3 hook that sleeps 5s and then
+fans out concurrent GETs to `http://127.0.0.1:4000/health/drain` with the
+`X-Drain-Token` header from `DRAIN_ENDPOINT_TOKEN`, and sets
+`GRACEFUL_SHUTDOWN_TIMEOUT=80`. The token comes from `Secret/litellm-drain-token`
+(dev gets a different token in `Secret/litellm-drain-token-dev` from the dev
+overlay patch). `general_settings.enable_drain_endpoint: true` enables the
+endpoint in every environment.
+
+Prometheus scrapes the dedicated metrics listener on container and Service port
+`4001` (`name: metrics`), configured by `PROMETHEUS_METRICS_PORT=4001`; both
+ServiceMonitors use `port: metrics`, `path: /metrics/` and `scrapeTimeout: 20s`.
+Port 4001 is cluster-internal and unauthenticated. It must stay off ingress;
+do not add it to any Ingress backend or expose it outside the cluster.
+
+### What the prod overlay manages (21 objects)
 
 ```
 ConfigMap/litellm-config              ConfigMap/litellm-hooks
@@ -51,11 +65,12 @@ ConfigMap/litellm-rustfs-bootstrap    Deployment/litellm-mcp-broker
 Deployment/litellm-proxy              Job/litellm-rustfs-bootstrap
 NetworkPolicy/litellm-mcp-broker      NetworkPolicy/litellm-rustfs-source-broker
 NetworkPolicy/rustfs                  PodDisruptionBudget/litellm-proxy-pdb
-Secret/litellm-db-credentials         Secret/litellm-master-key
-Secret/litellm-mcp-source-broker      Secret/litellm-redis-password
-Secret/litellm-rustfs-credentials     Secret/litellm-salt-key
-Service/litellm-mcp-broker            Service/litellm-proxy
-Service/rustfs                        StatefulSet/rustfs
+Secret/litellm-db-credentials         Secret/litellm-drain-token
+Secret/litellm-master-key             Secret/litellm-mcp-source-broker
+Secret/litellm-redis-password         Secret/litellm-rustfs-credentials
+Secret/litellm-salt-key               Service/litellm-mcp-broker
+Service/litellm-proxy                 Service/rustfs
+StatefulSet/rustfs
 ```
 
 ### What the overlay does NOT manage
@@ -82,7 +97,7 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 
 | Component | Repo / tag | Digest |
 | --------- | ---------- | ------ |
-| gateway | `litellm-src:jya0-v1.108.33-prod` | `sha256:72fb902c09e0963f7df00c18b413e2921d9eee68af437a6639be0915fd246b23` |
+| gateway | `litellm-src:jya0-v1.108.33-prod` | `sha256:a8f5a0e375b0dee23c627ef6aae04142b197b0436a661ecf14d1b250a2a82f5f` |
 | broker | `litellm-mcp-broker:jya0-v1.108.33-prod` | `sha256:bde15dd8b1ee74a35823277562abd4d76da898a1d205141cf38d80bd4a6c6e2f` |
 | sidecar | `mcp-source-link-worker:jya0-v1.108.33-prod` | `sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c` |
 | controller | `oicm-discovery-controller:0.1.0-20261221-2cfe99e` | `sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c` |
@@ -228,8 +243,9 @@ across the overlay before assuming your edit is live.
 
 ## Secrets in git
 
-`Secret/litellm-master-key`, `Secret/litellm-salt-key` and
-`Secret/litellm-db-credentials` are committed in plaintext under
+`Secret/litellm-master-key`, `Secret/litellm-salt-key`,
+`Secret/litellm-db-credentials` and `Secret/litellm-drain-token` are committed
+in plaintext under
 `deploy/base/gateway/secrets/`, and `Secret/litellm-redis-password` under
 `deploy/base/shared/`. `Secret/litellm-mcp-source-broker` carries generated
 values the same way. `Secret/litellm-rustfs-credentials` is declared inside
@@ -306,6 +322,18 @@ overlay:
 ```bash
 python -m pytest tests/deploy/ -q
 ```
+
+Dev's PodDisruptionBudget uses `maxUnavailable: 1` instead of the base
+`minAvailable: 1`, because a single dev replica cannot drain with
+`minAvailable: 1`. Prod keeps `minAvailable: 1`.
+
+The CNPG cluster manifests in `deploy/prod/litellm-postgres-cluster.yaml` and
+`deploy/dev/litellm-postgres-dev-cluster.yaml` mirror reload-safe parameter
+tuning (`work_mem`, `effective_cache_size`, `maintenance_work_mem`,
+`autovacuum_work_mem`, parallel workers, idle-in-transaction timeout, lock and
+slow-statement logging, WAL/checkpoint sizing). They are outside the overlay and
+prod uses `primaryUpdateMethod: restart`, so changing any postmaster-context
+parameter still restarts the primary.
 
 ## Known gaps
 

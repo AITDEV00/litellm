@@ -14,7 +14,9 @@ MODEL = "moonshotai/Kimi-K3"
 
 
 def _chain(messages, **body):
-    return build_chain(request=project_request({"messages": messages, **body}), model_group=MODEL, cache_salt="", chunk_size=512)
+    return build_chain(
+        request=project_request({"messages": messages, **body}), model_group=MODEL, cache_salt="", chunk_size=512
+    )
 
 
 def _big(seed: str, extra=None):
@@ -70,8 +72,15 @@ def test_tool_array_reorder_same_lineage():
         {"type": "function", "function": {"name": "search", "parameters": {}}},
     ]
     msgs = [{"role": "user", "content": "hi"}]
-    a = build_chain(request=project_request({"messages": msgs, "tools": tools}), model_group=MODEL, cache_salt="", chunk_size=512)
-    b = build_chain(request=project_request({"messages": msgs, "tools": list(reversed(tools))}), model_group=MODEL, cache_salt="", chunk_size=512)
+    a = build_chain(
+        request=project_request({"messages": msgs, "tools": tools}), model_group=MODEL, cache_salt="", chunk_size=512
+    )
+    b = build_chain(
+        request=project_request({"messages": msgs, "tools": list(reversed(tools))}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert a == b
 
 
@@ -82,12 +91,27 @@ def test_same_named_tools_tiebreak_by_schema():
     msgs = [{"role": "user", "content": "hi"}]
     tool_a = {"type": "function", "function": {"name": "search", "parameters": {"type": "string"}}}
     tool_b = {"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}
-    forward = build_chain(request=project_request({"messages": msgs, "tools": [tool_a, tool_b]}), model_group=MODEL, cache_salt="", chunk_size=512)
-    reverse = build_chain(request=project_request({"messages": msgs, "tools": [tool_b, tool_a]}), model_group=MODEL, cache_salt="", chunk_size=512)
+    forward = build_chain(
+        request=project_request({"messages": msgs, "tools": [tool_a, tool_b]}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
+    reverse = build_chain(
+        request=project_request({"messages": msgs, "tools": [tool_b, tool_a]}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     # reorder must be stable (deterministic), NOT depend on input order
     assert forward == reverse
     # but a same-named pair with different schema differs from one with identical schema
-    dup = build_chain(request=project_request({"messages": msgs, "tools": [tool_a, tool_a]}), model_group=MODEL, cache_salt="", chunk_size=512)
+    dup = build_chain(
+        request=project_request({"messages": msgs, "tools": [tool_a, tool_a]}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert forward != dup
 
 
@@ -134,3 +158,26 @@ def test_continuation_vs_fork():
     # exact repeat (matched full depth)
     repeat = LineageMatch(session_id="s", matched_depth=7, taught_chain_len=7)
     assert repeat.is_continuation() is True
+
+
+def test_config_reads_chunk_size_env_and_reduces_nodes(monkeypatch):
+    from litellm.router_utils.session_identity.config import SessionIdentityConfig
+
+    monkeypatch.setenv("SESSION_IDENTITY_CHUNK_SIZE_BYTES", "16384")
+    cfg = SessionIdentityConfig()
+    assert cfg.chunk_size_bytes == 16384
+
+    payload = "word " * 6000
+    small = build_chain(
+        request=project_request({"messages": [{"role": "user", "content": payload}]}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=2048,
+    )
+    large = build_chain(
+        request=project_request({"messages": [{"role": "user", "content": payload}]}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=cfg.chunk_size_bytes,
+    )
+    assert 0 < len(large) < len(small)

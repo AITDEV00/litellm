@@ -13,7 +13,7 @@ import os
 import random
 import time
 import traceback
-from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -241,6 +241,8 @@ class _SpendTransaction(Protocol):
 
     async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
+    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
+
 
 class _SpendTransactionManager(Protocol):
     async def __aenter__(self) -> _SpendTransaction: ...
@@ -429,9 +431,10 @@ async def _requeue_daily_spend_the_commit_left_behind(
 
 
 # The per-team advisory lock the team endpoints hold while changing a roster (TEAM_ADVISORY_LOCK_SQL),
-# so the roster check below cannot interleave with their writes. A row lock would deadlock with the
-# access-group endpoints, which lock a team row after an access-group lock.
-_TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
+# taken non-blocking so a contended roster change defers that team's spend instead of stalling the whole
+# flush until lock_timeout. A row lock would deadlock with the access-group endpoints, which lock a team
+# row after an access-group lock.
+_TEAM_ADVISORY_TRY_LOCK_SQL: Final = "SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked"
 
 # One statement adds every member's cost to their membership row. A missing row is created only
 # while the user is still on the team's roster, so a spend flush landing after a removal never
@@ -457,15 +460,79 @@ SET spend = "LiteLLM_TeamMembership".spend + EXCLUDED.spend,
 """
 
 
-async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_member_key: Mapping[str, float]) -> None:
-    # key is "team_id::<value>::user_id::<value>"; locks are taken in sorted team_id order like the team endpoints
-    rows: Final = sorted((key.split("::")[1], key.split("::")[3], cost) for key, cost in spend_by_member_key.items())
-    for team_id in dict.fromkeys(team_id for team_id, _user_id, _cost in rows):
-        _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
-    members: Final = tuple(
-        _MemberSpendRow(user_id=user_id, team_id=team_id, cost=cost) for team_id, user_id, cost in rows
+@dataclasses.dataclass(frozen=True, slots=True)
+class _TeamMemberSpendEntry:
+    transaction_key: str
+    team_id: str
+    user_id: str
+    cost: float
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _TeamMemberSpendBatch:
+    entries: tuple[_TeamMemberSpendEntry, ...]
+    team_ids: tuple[str, ...]
+    payload: str
+
+
+def _team_member_spend_entry(transaction_key: str, cost: float) -> _TeamMemberSpendEntry:
+    parts: Final = transaction_key.split("::")
+    return _TeamMemberSpendEntry(transaction_key=transaction_key, team_id=parts[1], user_id=parts[3], cost=cost)
+
+
+def _team_member_spend_json(entries: Sequence[_TeamMemberSpendEntry]) -> str:
+    return json.dumps(
+        tuple(_MemberSpendRow(user_id=entry.user_id, team_id=entry.team_id, cost=entry.cost) for entry in entries)
     )
-    _ = await transaction.execute_raw(_TEAM_MEMBER_SPEND_SQL, json.dumps(members))
+
+
+def _build_team_member_spend_batch(spend_by_member_key: Mapping[str, float]) -> _TeamMemberSpendBatch:
+    entries: Final = tuple(
+        sorted(
+            (_team_member_spend_entry(key, cost) for key, cost in spend_by_member_key.items()),
+            key=lambda entry: (entry.team_id, entry.user_id, entry.cost),
+        )
+    )
+    return _TeamMemberSpendBatch(
+        entries=entries,
+        team_ids=tuple(sorted({entry.team_id for entry in entries})),
+        payload=_team_member_spend_json(entries),
+    )
+
+
+async def _try_lock_team(transaction: _SpendTransaction, team_id: str) -> bool:
+    rows: Final = await transaction.query_raw(_TEAM_ADVISORY_TRY_LOCK_SQL, team_id)
+    return bool(rows) and rows[0].get("locked") is True
+
+
+async def _write_team_member_spend(transaction: _SpendTransaction, batch: _TeamMemberSpendBatch) -> tuple[str, ...]:
+    """Write the rows of every team whose advisory lock was acquired; return the contended keys."""
+    locked_team_ids: Final = frozenset(
+        [team_id for team_id in batch.team_ids if await _try_lock_team(transaction, team_id)]
+    )
+    locked_entries: Final = tuple(entry for entry in batch.entries if entry.team_id in locked_team_ids)
+    if locked_entries:
+        payload: Final = (
+            batch.payload if len(locked_entries) == len(batch.entries) else _team_member_spend_json(locked_entries)
+        )
+        _ = await transaction.execute_raw(_TEAM_MEMBER_SPEND_SQL, payload)
+    return tuple(entry.transaction_key for entry in batch.entries if entry.team_id not in locked_team_ids)
+
+
+def _team_member_only_transactions(spend_by_member_key: Mapping[str, float]) -> DBSpendUpdateTransactions:
+    return DBSpendUpdateTransactions(
+        user_list_transactions=None,
+        end_user_list_transactions=None,
+        key_list_transactions=None,
+        team_list_transactions=None,
+        team_member_list_transactions=dict(spend_by_member_key),
+        org_list_transactions=None,
+        org_member_list_transactions=None,
+        project_list_transactions=None,
+        tag_list_transactions=None,
+        agent_list_transactions=None,
+        model_access_group_list_transactions=None,
+    )
 
 
 def get_llm_router():
@@ -1872,6 +1939,7 @@ class DBSpendUpdateWriter:
                             proxy_logging_obj=proxy_logging_obj,
                             db_spend_update_transactions=db_spend_update_transactions,
                             on_table_committed=committed_spend_tables.append,
+                            on_team_member_spend_contended=self._restore_team_member_spend_to_redis,
                         )
                     except Exception as e:
                         uncommitted["db_spend_update_transactions"] = _spend_tables_left_to_send(
@@ -2026,6 +2094,7 @@ class DBSpendUpdateWriter:
             n_retry_times=n_retry_times,
             proxy_logging_obj=proxy_logging_obj,
             db_spend_update_transactions=db_spend_update_transactions,
+            on_team_member_spend_contended=self._requeue_team_member_spend_in_memory,
         )
 
         ################## Daily Spend Update Transactions ##################
@@ -2338,6 +2407,43 @@ class DBSpendUpdateWriter:
 
     _handle_spend_update_failure = handle_spend_update_failure
 
+    async def _requeue_team_member_spend_in_memory(self, spend_by_member_key: Mapping[str, float]) -> None:
+        for transaction_key, cost in spend_by_member_key.items():
+            await self.spend_update_queue.add_update(
+                SpendUpdateQueueItem(
+                    entity_type=Litellm_EntityType.TEAM_MEMBER,
+                    entity_id=transaction_key,
+                    response_cost=cost,
+                )
+            )
+
+    async def _restore_team_member_spend_to_redis(self, spend_by_member_key: Mapping[str, float]) -> None:
+        await self.redis_update_buffer.restore_transactions_to_redis(
+            db_spend_update_transactions=_team_member_only_transactions(spend_by_member_key)
+        )
+
+    async def _write_team_member_spend_with_retries(
+        self,
+        prisma_client: PrismaClient,
+        n_retry_times: int,
+        proxy_logging_obj: ProxyLogging,
+        batch: _TeamMemberSpendBatch,
+    ) -> tuple[str, ...]:
+        for i in range(n_retry_times + 1):
+            start_time = time.time()
+            try:
+                async with _spend_update_tx(prisma_client, "LiteLLM_TeamMembership") as transaction:
+                    return await _write_team_member_spend(transaction, batch)
+            except Exception as e:
+                await self.handle_spend_update_failure(
+                    e=e,
+                    attempt=i,
+                    n_retry_times=n_retry_times,
+                    start_time=start_time,
+                    proxy_logging_obj=proxy_logging_obj,
+                )
+        raise RuntimeError("team member spend retry loop exited without committing")
+
     async def _commit_spend_updates_to_db(
         self,
         prisma_client: PrismaClient,
@@ -2345,6 +2451,7 @@ class DBSpendUpdateWriter:
         proxy_logging_obj: ProxyLogging,
         db_spend_update_transactions: DBSpendUpdateTransactions,
         on_table_committed: Callable[[_SpendTableName], None] | None = None,
+        on_team_member_spend_contended: Callable[[Mapping[str, float]], Awaitable[None]] | None = None,
     ):
         """
         Commits all the spend `UPDATE` transactions to the Database
@@ -2459,39 +2566,45 @@ class DBSpendUpdateWriter:
         team_member_list_transactions: Final = db_spend_update_transactions["team_member_list_transactions"]
         verbose_proxy_logger.debug("Team Membership Spend transactions: %s", team_member_list_transactions)
         if team_member_list_transactions is not None and len(team_member_list_transactions.keys()) > 0:
-            # Track which team memberships will be updated for cache invalidation
-            team_memberships_to_invalidate: Final[list[tuple[str, str]]] = []
-            for key in team_member_list_transactions:
-                # key is "team_id::<value>::user_id::<value>"
-                team_id = key.split("::")[1]
-                user_id = key.split("::")[3]
-                team_memberships_to_invalidate.append((user_id, team_id))
-
-            for i in range(n_retry_times + 1):
-                start_time = time.time()
-                try:
-                    async with _spend_update_tx(prisma_client, "LiteLLM_TeamMembership") as transaction:
-                        await _write_team_member_spend(transaction, team_member_list_transactions)
-                    # Transaction succeeded, break out of retry loop
-                    break
-                except Exception as e:
-                    await self.handle_spend_update_failure(
-                        e=e,
-                        attempt=i,
-                        n_retry_times=n_retry_times,
-                        start_time=start_time,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
+            team_member_batch: Final = _build_team_member_spend_batch(team_member_list_transactions)
+            contended_keys: Final = await self._write_team_member_spend_with_retries(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                batch=team_member_batch,
+            )
+            contended: Final = frozenset(contended_keys)
+            updated_memberships: Final = tuple(
+                (entry.user_id, entry.team_id)
+                for entry in team_member_batch.entries
+                if entry.transaction_key not in contended
+            )
             if on_table_committed is not None:
                 on_table_committed("team_member_list_transactions")
 
+            if contended:
+                contended_spend: Final = MappingProxyType(
+                    {
+                        entry.transaction_key: entry.cost
+                        for entry in team_member_batch.entries
+                        if entry.transaction_key in contended
+                    }
+                )
+                verbose_proxy_logger.warning(
+                    "Spend tracking - deferring %d team membership spend rows across %d contended team(s)",
+                    len(contended_spend),
+                    len({entry.team_id for entry in team_member_batch.entries if entry.transaction_key in contended}),
+                )
+                requeue: Final = on_team_member_spend_contended or self._requeue_team_member_spend_in_memory
+                await requeue(contended_spend)
+
             # Invalidate cache for updated team memberships
             # This ensures budget checks read fresh spend data from the database
-            if team_memberships_to_invalidate and proxy_logging_obj is not None:
+            if updated_memberships and proxy_logging_obj is not None:
                 user_api_key_cache: Final = proxy_logging_obj.call_details.get("user_api_key_cache")
                 if user_api_key_cache is not None:
                     with service_target(AUTH_OBJECTS_TARGET):
-                        for user_id, team_id in team_memberships_to_invalidate:
+                        for user_id, team_id in updated_memberships:
                             cache_key = f"team_membership:{user_id}:{team_id}"
                             await user_api_key_cache.async_delete_cache(key=cache_key)
                             verbose_proxy_logger.debug(

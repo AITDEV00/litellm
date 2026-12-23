@@ -17,6 +17,7 @@ resources:
   - secrets/litellm-salt-key.yaml
   - secrets/litellm-db-credentials.yaml
   - secrets/litellm-mcp-source-broker.yaml
+  - secrets/litellm-drain-token.yaml
   - config/litellm-config.yaml
   - proxy/deployment.yaml
   - proxy/service.yaml

@@ -27,7 +27,7 @@ MIGRATION_PATH: Path = (
     / "litellm-proxy-extras"
     / "litellm_proxy_extras"
     / "migrations"
-    / "20261124120000_spend_view_definitions_and_ownership"
+    / "20261223120000_spend_view_model_rollup"
     / "migration.sql"
 )
 
@@ -111,14 +111,23 @@ def test_migration_sets_bounded_locks_and_no_row_writes():
         assert statement not in upper, f"row-rewrite statement {statement!r} must never appear in the migration"
 
 
-def test_last30_views_keep_their_30_day_predicates():
-    """The model/key views are bounded 30-day reads; the repair must not rewrite them
-    into unbounded scans."""
+def test_last30d_models_by_spend_reads_the_rollup_with_the_same_30_day_window_and_columns():
+    """The model view must aggregate the daily rollup, keep its two output columns,
+    and use the calendar-date counterpart of the raw 30-day predicate."""
     models: str = spend_view_ddl("Last30dModelsBySpend")
-    keys: str = spend_view_ddl("Last30dKeysBySpend")
-    assert "CURRENT_DATE - INTERVAL '30 days'" in models
-    assert "CURRENT_DATE - INTERVAL '30 days'" in keys
+    assert '"LiteLLM_DailyModelUsage"' in models
+    assert '"LiteLLM_SpendLogs"' not in models
+    assert 'SUM("spend") AS total_spend' in models
     assert "AND \"model\" != ''" in models
+    assert "\"date\" >= TO_CHAR(CURRENT_DATE - INTERVAL '30 days', 'YYYY-MM-DD')" in models
+    assert "ORDER BY\ntotal_spend DESC" in models
+
+
+def test_last30d_keys_by_spend_keeps_its_raw_30_day_predicate():
+    """The keys view still reads raw spend logs until daily key rollup completeness is resolved."""
+    keys: str = spend_view_ddl("Last30dKeysBySpend")
+    assert '"LiteLLM_SpendLogs"' in keys
+    assert "CURRENT_DATE - INTERVAL '30 days'" in keys
 
 
 def test_daily_tag_spend_contract_has_four_columns():

@@ -27,7 +27,7 @@ from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
 from litellm.proxy.db.db_spend_update_writer import (
-    _TEAM_ADVISORY_LOCK_SQL,
+    _TEAM_ADVISORY_TRY_LOCK_SQL,
     _TEAM_MEMBER_SPEND_SQL,
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
@@ -1289,6 +1289,7 @@ def _team_member_flush_fixtures() -> tuple[AsyncMock, MagicMock]:
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
     mock_transaction.execute_raw = AsyncMock(return_value=1)
+    mock_transaction.query_raw = AsyncMock(return_value=[{"locked": True}])
 
     mock_prisma_client = MagicMock()
     mock_prisma_client.db = MagicMock()
@@ -1338,11 +1339,12 @@ async def test_commit_spend_updates_to_db_writes_team_member_spend_in_one_roster
         ),
     )
 
-    _lock_timeout_call, lock_call, spend_call = mock_transaction.execute_raw.await_args_list
+    _lock_timeout_call, spend_call = mock_transaction.execute_raw.await_args_list
+    (lock_call,) = mock_transaction.query_raw.await_args_list
     lock_statement, locked_team_id = lock_call.args
-    assert lock_statement is _TEAM_ADVISORY_LOCK_SQL
+    assert lock_statement is _TEAM_ADVISORY_TRY_LOCK_SQL
     assert locked_team_id == team_id
-    assert "pg_advisory_xact_lock(hashtext($1))" in lock_statement
+    assert "pg_try_advisory_xact_lock(hashtext($1))" in lock_statement
     statement, members = spend_call.args
     assert statement is _TEAM_MEMBER_SPEND_SQL
     assert json.loads(members) == [{"user_id": user_id, "team_id": team_id, "cost": response_cost}]
@@ -1382,12 +1384,12 @@ async def test_commit_spend_updates_to_db_orders_team_member_rows_by_team_then_u
         ),
     )
 
-    _lock_timeout_call, *lock_calls, spend_call = mock_transaction.execute_raw.await_args_list
+    _lock_timeout_call, spend_call = mock_transaction.execute_raw.await_args_list
     _statement, members = spend_call.args
-    assert [lock_call.args for lock_call in lock_calls] == [
-        (_TEAM_ADVISORY_LOCK_SQL, "eng"),
-        (_TEAM_ADVISORY_LOCK_SQL, "eng-b"),
-        (_TEAM_ADVISORY_LOCK_SQL, "eng2"),
+    assert [lock_call.args for lock_call in mock_transaction.query_raw.await_args_list] == [
+        (_TEAM_ADVISORY_TRY_LOCK_SQL, "eng"),
+        (_TEAM_ADVISORY_TRY_LOCK_SQL, "eng-b"),
+        (_TEAM_ADVISORY_TRY_LOCK_SQL, "eng2"),
     ]
     assert [(row["team_id"], row["user_id"], row["cost"]) for row in json.loads(members)] == [
         ("eng", "user_x", 0.3),
@@ -1395,6 +1397,168 @@ async def test_commit_spend_updates_to_db_orders_team_member_rows_by_team_then_u
         ("eng-b", "user_x", 0.4),
         ("eng2", "user_x", 0.1),
     ]
+
+
+@pytest.mark.asyncio
+async def test_commit_spend_updates_to_db_defers_only_contended_team_member_spend():
+    """
+    A team whose roster lock is already held is deferred for the next tick while the
+    uncontended teams still commit in the same transaction, so a contended team never
+    stalls or rolls back the whole batch and is never inserted twice.
+    """
+    db_writer: Final = DBSpendUpdateWriter()
+    mock_transaction, mock_prisma_client = _team_member_flush_fixtures()
+
+    async def try_lock(_query, team_id):
+        return [{"locked": team_id != "eng-b"}]
+
+    mock_transaction.query_raw = AsyncMock(side_effect=try_lock)
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.call_details.get = MagicMock(return_value=None)
+    requeue_contended: Final = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db(
+        prisma_client=mock_prisma_client,
+        n_retry_times=0,
+        proxy_logging_obj=mock_proxy_logging,
+        db_spend_update_transactions=_team_member_only_transactions(
+            {
+                "team_id::eng2::user_id::user_x": 0.1,
+                "team_id::eng-b::user_id::user_x": 0.4,
+                "team_id::eng::user_id::user_y": 0.2,
+                "team_id::eng::user_id::user_x": 0.3,
+            }
+        ),
+        on_team_member_spend_contended=requeue_contended,
+    )
+
+    _lock_timeout_call, spend_call = mock_transaction.execute_raw.await_args_list
+    _statement, members = spend_call.args
+    assert [lock_call.args for lock_call in mock_transaction.query_raw.await_args_list] == [
+        (_TEAM_ADVISORY_TRY_LOCK_SQL, "eng"),
+        (_TEAM_ADVISORY_TRY_LOCK_SQL, "eng-b"),
+        (_TEAM_ADVISORY_TRY_LOCK_SQL, "eng2"),
+    ]
+    assert [(row["team_id"], row["user_id"], row["cost"]) for row in json.loads(members)] == [
+        ("eng", "user_x", 0.3),
+        ("eng", "user_y", 0.2),
+        ("eng2", "user_x", 0.1),
+    ]
+    requeue_contended.assert_awaited_once_with({"team_id::eng-b::user_id::user_x": 0.4})
+
+
+@pytest.mark.asyncio
+async def test_commit_spend_updates_to_db_writes_no_team_member_rows_when_every_team_is_contended(monkeypatch):
+    sleep_mock: Final = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.db.db_spend_update_writer.asyncio.sleep", sleep_mock)
+    db_writer: Final = DBSpendUpdateWriter()
+    mock_transaction, mock_prisma_client = _team_member_flush_fixtures()
+    mock_transaction.query_raw = AsyncMock(return_value=[{"locked": False}])
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.call_details.get = MagicMock(return_value=None)
+    requeue_contended: Final = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db(
+        prisma_client=mock_prisma_client,
+        n_retry_times=2,
+        proxy_logging_obj=mock_proxy_logging,
+        db_spend_update_transactions=_team_member_only_transactions(
+            {
+                "team_id::eng::user_id::u1": 0.2,
+                "team_id::eng::user_id::u2": 0.3,
+            }
+        ),
+        on_team_member_spend_contended=requeue_contended,
+    )
+
+    assert [call.args[0] for call in mock_transaction.execute_raw.await_args_list] == [ROLLUP_LOCK_TIMEOUT_SQL]
+    assert mock_prisma_client.db.tx.call_count == 1
+    assert sleep_mock.await_count == 0
+    requeue_contended.assert_awaited_once_with({"team_id::eng::user_id::u1": 0.2, "team_id::eng::user_id::u2": 0.3})
+
+
+@pytest.mark.asyncio
+async def test_commit_spend_updates_to_db_builds_team_member_payload_before_opening_its_transaction():
+    events: Final = []
+
+    class _RecordingSpendDict(dict[str, float]):
+        def items(self):
+            events.append("build_payload")
+            return super().items()
+
+    db_writer: Final = DBSpendUpdateWriter()
+    mock_transaction, mock_prisma_client = _team_member_flush_fixtures()
+
+    def open_tx(*, timeout: object) -> AsyncMock:
+        _ = timeout
+        events.append("open_transaction")
+        return mock_transaction
+
+    mock_prisma_client.db.tx = MagicMock(side_effect=open_tx)
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.call_details.get = MagicMock(return_value=None)
+
+    await db_writer._commit_spend_updates_to_db(
+        prisma_client=mock_prisma_client,
+        n_retry_times=0,
+        proxy_logging_obj=mock_proxy_logging,
+        db_spend_update_transactions=_team_member_only_transactions(
+            _RecordingSpendDict({"team_id::eng::user_id::u1": 0.2})
+        ),
+    )
+
+    assert events == ["build_payload", "open_transaction"]
+
+
+@pytest.mark.asyncio
+async def test_commit_with_redis_restores_only_contended_team_member_spend():
+    db_writer: Final = DBSpendUpdateWriter()
+    db_spend: Final = {
+        "user_list_transactions": {},
+        "end_user_list_transactions": {},
+        "key_list_transactions": {},
+        "team_list_transactions": {},
+        "team_member_list_transactions": {
+            "team_id::eng::user_id::u1": 0.25,
+            "team_id::finance::user_id::u1": 0.5,
+        },
+        "org_list_transactions": {},
+        "tag_list_transactions": {},
+        "agent_list_transactions": {},
+    }
+    mock_redis_update_buffer: Final = AsyncMock()
+    mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
+        return_value=(db_spend, None, None, None, None, None, None)
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    db_writer.redis_update_buffer = mock_redis_update_buffer
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
+
+    mock_transaction: Final = AsyncMock()
+    mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
+    mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.execute_raw = AsyncMock(return_value=1)
+    mock_transaction.query_raw = AsyncMock(side_effect=lambda _query, team_id: [{"locked": team_id != "finance"}])
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db = MagicMock()
+    mock_prisma_client.db.tx = MagicMock(return_value=mock_transaction)
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.call_details.get = MagicMock(return_value=None)
+
+    await db_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=mock_prisma_client,
+        n_retry_times=0,
+        proxy_logging_obj=mock_proxy_logging,
+    )
+
+    mock_redis_update_buffer.restore_transactions_to_redis.assert_awaited_once()
+    restored: Final = mock_redis_update_buffer.restore_transactions_to_redis.call_args.kwargs[
+        "db_spend_update_transactions"
+    ]
+    assert restored["team_member_list_transactions"] == {"team_id::finance::user_id::u1": 0.5}
+    assert all(value is None for field, value in restored.items() if field != "team_member_list_transactions")
 
 
 @pytest.mark.asyncio
@@ -4136,7 +4300,7 @@ def _good_tx(mock_batcher):
     tx = AsyncMock()
     tx.__aenter__ = AsyncMock(return_value=tx)
     tx.__aexit__ = engine_call(False)
-    tx.query_raw = engine_call([])
+    tx.query_raw = engine_call([{"locked": True}])
     tx.batch_ = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_batcher),

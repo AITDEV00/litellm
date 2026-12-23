@@ -431,6 +431,8 @@ class TestProxyInitializationHelpers:
         assert call_kwargs["interface"] == "asgi"
         assert call_kwargs["websockets"] is True
         assert "runtime_threads" not in call_kwargs
+        assert "backlog" not in call_kwargs
+        assert "backpressure" not in call_kwargs
         mock_start_reaper.assert_called_once()
         mock_server.serve.assert_called_once()
 
@@ -456,6 +458,105 @@ class TestProxyInitializationHelpers:
                 granian_runtime_threads=4,
             )
         assert mock_granian_cls.call_args.kwargs["runtime_threads"] == 4
+
+    @patch("granian.Granian")
+    @patch("builtins.print")
+    def test_init_granian_server_connection_limits(self, mock_print, mock_granian_cls):
+        pytest.importorskip("granian")
+        mock_granian_cls.return_value = MagicMock()
+        fake_interfaces = SimpleNamespace(ASGI="asgi")
+        with (
+            patch("granian.constants.Interfaces", fake_interfaces),
+            patch("litellm.proxy.proxy_cli.start_query_engine_reaper"),
+        ):
+            ProxyInitializationHelpers._init_granian_server(
+                host="0.0.0.0",
+                port=4000,
+                num_workers=1,
+                ssl_certfile_path=None,
+                ssl_keyfile_path=None,
+                max_requests_before_restart=None,
+                ciphers=None,
+                granian_runtime_threads=None,
+                granian_backlog=2048,
+                granian_backpressure=512,
+            )
+        call_kwargs = mock_granian_cls.call_args.kwargs
+        assert call_kwargs["backlog"] == 2048
+        assert call_kwargs["backpressure"] == 512
+
+    @patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.init_granian_server")
+    @patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.is_port_in_use", return_value=False)
+    def test_run_server_forwards_granian_connection_limits(self, mock_port_in_use, mock_init_granian):
+        from click.testing import CliRunner
+
+        from litellm.proxy.proxy_cli import run_server
+
+        runner = CliRunner()
+        mock_proxy_module = MagicMock(
+            app=MagicMock(),
+            ProxyConfig=MagicMock(),
+            KeyManagementSettings=MagicMock(),
+            save_worker_config=MagicMock(),
+        )
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")}
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.dict(
+                "sys.modules",
+                {
+                    "proxy_server": mock_proxy_module,
+                    "litellm.proxy.proxy_server": mock_proxy_module,
+                },
+            ),
+        ):
+            result = runner.invoke(
+                run_server,
+                [
+                    "--local",
+                    "--run_granian",
+                    "--granian_backlog",
+                    "4096",
+                    "--granian_backpressure",
+                    "1024",
+                ],
+            )
+            assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
+            granian_kwargs = mock_init_granian.call_args.kwargs
+            assert granian_kwargs["granian_backlog"] == 4096
+            assert granian_kwargs["granian_backpressure"] == 1024
+
+    @patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.init_granian_server")
+    @patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.is_port_in_use", return_value=False)
+    def test_run_server_forwards_granian_connection_limits_from_env(self, mock_port_in_use, mock_init_granian):
+        from click.testing import CliRunner
+
+        from litellm.proxy.proxy_cli import run_server
+
+        runner = CliRunner()
+        mock_proxy_module = MagicMock(
+            app=MagicMock(),
+            ProxyConfig=MagicMock(),
+            KeyManagementSettings=MagicMock(),
+            save_worker_config=MagicMock(),
+        )
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")}
+        env = {**clean_env, "GRANIAN_BACKLOG": "3072", "GRANIAN_BACKPRESSURE": "768"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.dict(
+                "sys.modules",
+                {
+                    "proxy_server": mock_proxy_module,
+                    "litellm.proxy.proxy_server": mock_proxy_module,
+                },
+            ),
+        ):
+            result = runner.invoke(run_server, ["--local", "--run_granian"])
+            assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
+            granian_kwargs = mock_init_granian.call_args.kwargs
+            assert granian_kwargs["granian_backlog"] == 3072
+            assert granian_kwargs["granian_backpressure"] == 768
 
     @patch("granian.Granian")
     @patch("builtins.print")

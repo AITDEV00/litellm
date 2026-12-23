@@ -89,6 +89,8 @@ spec:
           ports:
             - containerPort: 4000
               name: http
+            - containerPort: 4001
+              name: metrics
           env:
             - name: STORE_MODEL_IN_DB
               value: "True"
@@ -127,17 +129,15 @@ spec:
                   key: password
             - name: REDIS_CONNECTION_POOL_TIMEOUT
               value: "10"
-            # Per-request stream trace (opt-in). Records chunk timing, gaps,
-            # and terminal state per stream to JSONL so we can answer
-            # "client disconnect vs. server stall" without packet capture.
-            # NOTE: /tmp is emptyDir on prod (no PVC) so traces die with the pod;
-            # for durable captures route NODE_LOG or stdout via fluent-bit.
-            - name: LITELLM_STREAM_TRACE_PATH
-              value: "/tmp/stream_traces.jsonl"
-            # Only record gap samples above this threshold; below it, chunk
-            # flow is normal. 500ms buckets match the dev tuning.
-            - name: LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS
-              value: "500"
+            - name: PROMETHEUS_METRICS_PORT
+              value: "4001"
+            - name: DRAIN_ENDPOINT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-drain-token
+                  key: drain-token
+            - name: GRACEFUL_SHUTDOWN_TIMEOUT
+              value: "80"
             - name: UI_LOGO_PATH
               value: /app/assets/adeo-ai-gateway.jpg
             - name: LITELLM_FAVICON_URL
@@ -149,6 +149,8 @@ spec:
               value: "true"
             - name: SESSION_IDENTITY_TTL_SECONDS
               value: "86400"
+            - name: SESSION_IDENTITY_CHUNK_SIZE_BYTES
+              value: "16384"
             - name: PROMETHEUS_URL
               value: "http://kube-prometheus-stack-prometheus.kube-prometheus-stack:9090"
             # Client-distribution slice: the gateway streams artifacts from
@@ -198,6 +200,36 @@ spec:
             - "--granian_workers_lifetime"
             - "43200"
             - "--use_v2_migration_resolver"
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - python3
+                  - -c
+                  - |
+                    import os
+                    import threading
+                    import time
+                    import urllib.request
+
+                    time.sleep(5)
+                    token = os.environ.get("DRAIN_ENDPOINT_TOKEN", "")
+
+                    def drain():
+                        try:
+                            request = urllib.request.Request(
+                                "http://127.0.0.1:4000/health/drain",
+                                headers={"X-Drain-Token": token},
+                            )
+                            urllib.request.urlopen(request, timeout=10).read()
+                        except Exception:
+                            pass
+
+                    threads = [threading.Thread(target=drain, daemon=True) for _ in range(16)]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join(timeout=15)
           volumeMounts:
             - name: config
               mountPath: /app/config.yaml

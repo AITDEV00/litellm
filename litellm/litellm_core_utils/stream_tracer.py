@@ -10,27 +10,42 @@ PVC/Loki/CloudWatch to answer:
   * Per-chunk gap times — the exact distribution before a timeout fired.
   * Terminal state: success / client_abort / upstream_timeout / provider_error.
 
-Uses loguru with enqueue=True for async buffered writes and rotation
-to cap the file at LITELLM_STREAM_TRACE_MAX_BYTES (default 42MB).
+Chunk events are emitted for the first chunk and only for gaps at or above
+`LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS` (default 500ms), plus one bounded end
+summary; healthy streams do not serialize every chunk. Uses loguru with
+enqueue=True for async buffered writes and rotation to cap the file at
+LITELLM_STREAM_TRACE_MAX_BYTES (default 42MB).
 """
 
 from __future__ import annotations
 
 import datetime
-import json
 import os
 import time
-from dataclasses import asdict, dataclass, field
-from typing import Final, Literal
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Final, Literal, TypeAlias
 
-StreamEndKind = Literal["success", "client_abort", "upstream_timeout", "provider_error", "stream_error", "unknown"]
+import meteorjson
+
+StreamEndKind: TypeAlias = Literal[
+    "success", "client_abort", "upstream_timeout", "provider_error", "stream_error", "unknown"
+]
 
 _ENABLED: Final = bool(os.getenv("LITELLM_STREAM_TRACE_PATH"))
 _PATH: Final = os.getenv("LITELLM_STREAM_TRACE_PATH", "")
 _MAX_BYTES: Final = int(os.getenv("LITELLM_STREAM_TRACE_MAX_BYTES", str(42 * 1024 * 1024)))
-_RECORD_GAPS_EV: Final = int(os.getenv("LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS", "0"))  # 0 = record every chunk
+_RECORD_GAPS_EV: Final = int(os.getenv("LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS", "500"))
+_MAX_LARGE_GAPS: Final = 64
 
-if _ENABLED:
+
+def _noop_emit(_msg: str) -> None:
+    return None
+
+
+def _build_emit_fn(enabled: bool) -> Callable[[str], None]:
+    if not enabled:
+        return _noop_emit
     from loguru import logger as _loguru
 
     _loguru.remove(0)
@@ -43,9 +58,14 @@ if _ENABLED:
         level="INFO",
         filter=lambda record: record["extra"].get("_stream_trace", False),
     )
-    _emit_fn = lambda msg: _loguru.bind(_stream_trace=True).info(msg)
-else:
-    _emit_fn = lambda _: None  # noqa: E731
+
+    def _loguru_emit(msg: str) -> None:
+        _loguru.bind(_stream_trace=True).info(msg)
+
+    return _loguru_emit
+
+
+_emit_fn: Final[Callable[[str], None]] = _build_emit_fn(_ENABLED)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +91,31 @@ class StreamEvent:
     gap_histogram_ms: tuple[int, ...] = ()  # recorded gaps > threshold, sorted
 
 
+def _event_record(event: StreamEvent) -> bytes:
+    record: Final[Mapping[str, object]] = {
+        "event": event.event,
+        "request_id": event.request_id,
+        "ts": event.ts,
+        "model": event.model,
+        "provider": event.provider,
+        "api_base": event.api_base,
+        "elapsed_ms": event.elapsed_ms,
+        "since_prev_chunk_ms": event.since_prev_chunk_ms,
+        "chunk_seq": event.chunk_seq,
+        "chunk_chars": event.chunk_chars,
+        "finish_reason": event.finish_reason,
+        "error_type": event.error_type,
+        "error_msg": event.error_msg,
+        "end_kind": event.end_kind,
+        "gap_histogram_ms": event.gap_histogram_ms,
+    }
+    return meteorjson.dumps(record)
+
+
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+
+
 @dataclass(slots=True)
 class _StreamTracer:
     """Per-request state. Lives on CustomStreamWrapper so it survives re-entry."""
@@ -84,29 +129,38 @@ class _StreamTracer:
     chunk_seq: int = 0
     first_chunk_recorded: bool = False
     last_chunk_monotonic: float | None = None
-    large_gaps: list[int] = field(default_factory=list)  # python list, converted at end
+    large_gaps: list[int] = field(default_factory=list)  # mutable-ok: capped append-only ring of gaps
 
     def elapsed_ms(self) -> float:
         return (time.monotonic() - self.started_monotonic) * 1000.0
 
+    def _record_gap(self, gap_ms: float) -> None:
+        if len(self.large_gaps) < _MAX_LARGE_GAPS:
+            self.large_gaps.append(int(gap_ms))
+
     def record_chunk(self, *, chars: int, finish_reason: str | None = None) -> None:
         if not _ENABLED:
             return
-        now = time.monotonic()
-        since_prev: float | None = None
-        if self.last_chunk_monotonic is not None:
-            since_prev = (now - self.last_chunk_monotonic) * 1000.0
-            if _RECORD_GAPS_EV and since_prev and since_prev >= _RECORD_GAPS_EV:
-                self.large_gaps.append(int(since_prev))
+        now: Final = time.monotonic()
+        since_prev: Final = (
+            (now - self.last_chunk_monotonic) * 1000.0 if self.last_chunk_monotonic is not None else None
+        )
+        if since_prev is not None and _RECORD_GAPS_EV > 0 and since_prev >= _RECORD_GAPS_EV:
+            self._record_gap(since_prev)
         self.chunk_seq += 1
-        kind = "first_chunk" if not self.first_chunk_recorded else "chunk"
+        is_first: Final = not self.first_chunk_recorded
+        should_emit: Final = is_first or (
+            _RECORD_GAPS_EV > 0 and since_prev is not None and since_prev >= _RECORD_GAPS_EV
+        )
         self.first_chunk_recorded = True
         self.last_chunk_monotonic = now
+        if not should_emit:
+            return
 
-        event = StreamEvent(
-            event=kind,
+        event: Final = StreamEvent(
+            event="first_chunk" if is_first else "chunk",
             request_id=self.request_id,
-            ts=datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
+            ts=_utc_now_iso(),
             model=self.model,
             provider=self.provider,
             api_base=self.api_base,
@@ -121,10 +175,10 @@ class _StreamTracer:
     def record_end(self, kind: StreamEndKind, *, error_type: str | None = None, error_msg: str | None = None) -> None:
         if not _ENABLED:
             return
-        event = StreamEvent(
+        event: Final = StreamEvent(
             event="end" if kind == "success" else "error",
             request_id=self.request_id,
-            ts=datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
+            ts=_utc_now_iso(),
             model=self.model,
             provider=self.provider,
             api_base=self.api_base,
@@ -139,25 +193,25 @@ class _StreamTracer:
 
     def _emit(self, event: StreamEvent) -> None:
         try:
-            _emit_fn(json.dumps(asdict(event), default=str))
+            _emit_fn(_event_record(event).decode("utf-8"))
         except OSError:
             pass  # disk full / rotated away — do not break streaming
 
 
-def begin_trace(*, request_id: str, model: str, provider: str, api_base: str) -> "_StreamTracer | None":
+def begin_trace(*, request_id: str, model: str, provider: str, api_base: str) -> _StreamTracer | None:
     """Called when a CustomStreamWrapper is created. Returns None when disabled."""
     if not _ENABLED:
         return None
-    started_monotonic = time.monotonic()
-    tracer = _StreamTracer(
+    started_monotonic: Final = time.monotonic()
+    tracer: Final = _StreamTracer(
         request_id=request_id,
         model=model,
         provider=provider,
         api_base=api_base,
         started_monotonic=started_monotonic,
-        started_iso=datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
+        started_iso=_utc_now_iso(),
     )
-    event = StreamEvent(
+    event: Final = StreamEvent(
         event="start",
         request_id=request_id,
         model=model,

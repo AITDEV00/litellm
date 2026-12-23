@@ -1,7 +1,8 @@
 """The one authoritative definition set for the spend aggregation views.
 
-Seven ordinary views over ``LiteLLM_SpendLogs`` back the Admin UI spend dashboards
-and the ``/global/spend/*`` read paths:
+Seven ordinary views back the Admin UI spend dashboards and the ``/global/spend/*``
+read paths. ``Last30dModelsBySpend`` reads the ``LiteLLM_DailyModelUsage`` rollup;
+the remaining views read ``LiteLLM_SpendLogs``:
 
 =========================  ==========================================
 View                       Consumed by
@@ -104,9 +105,9 @@ SELECT
 "model",
 SUM("spend") AS total_spend
 FROM
-"LiteLLM_SpendLogs"
+"LiteLLM_DailyModelUsage"
 WHERE
-"startTime" >= (CURRENT_DATE - INTERVAL '30 days')
+"date" >= TO_CHAR(CURRENT_DATE - INTERVAL '30 days', 'YYYY-MM-DD')
 AND "model" != ''
 GROUP BY
 "model"

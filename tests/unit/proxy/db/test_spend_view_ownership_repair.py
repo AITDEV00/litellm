@@ -67,6 +67,22 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_VerificationToken" (
     "key_alias" TEXT,
     "key_name" TEXT
 );
+CREATE TABLE IF NOT EXISTS "LiteLLM_DailyModelUsage" (
+    "date" TEXT NOT NULL,
+    "model_group" TEXT NOT NULL,
+    "model" TEXT NOT NULL,
+    "custom_llm_provider" TEXT NOT NULL,
+    "task_type" TEXT NOT NULL,
+    "spend" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "prompt_tokens" BIGINT NOT NULL DEFAULT 0,
+    "completion_tokens" BIGINT NOT NULL DEFAULT 0,
+    "request_count" BIGINT NOT NULL DEFAULT 0,
+    "successful_requests" BIGINT NOT NULL DEFAULT 0,
+    "failed_requests" BIGINT NOT NULL DEFAULT 0,
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMP(3) NOT NULL,
+    CONSTRAINT "LiteLLM_DailyModelUsage_pkey" PRIMARY KEY ("date", "model_group", "model", "custom_llm_provider", "task_type")
+);
 """
 
 
@@ -128,6 +144,36 @@ class TestGuardedMigrationOnCleanSchema:
             owner, relkind, _ = _view_state(clean_schema, name)
             assert owner == current
             assert relkind == "v"
+
+
+class TestLast30dModelsBySpendRollup:
+    def test_reads_rollup_rows_in_the_inclusive_30_day_window_and_keeps_the_model_column(self, clean_schema):
+        _apply_migration(clean_schema)
+        try:
+            clean_schema.execute(
+                """
+                INSERT INTO "LiteLLM_DailyModelUsage"
+                    ("date", "model_group", "model", "custom_llm_provider", "task_type", "spend", "updated_at")
+                VALUES
+                    (TO_CHAR(CURRENT_DATE - INTERVAL '30 days', 'YYYY-MM-DD'),
+                     'model-a', 'model-a', 'provider', 'chat', 3.0, CURRENT_TIMESTAMP),
+                    (TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD'),
+                     'model-a', 'model-a', 'provider', 'chat', 1.0, CURRENT_TIMESTAMP),
+                    (TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD'),
+                     'model-b', 'model-b', 'provider', 'chat', 2.0, CURRENT_TIMESTAMP),
+                    (TO_CHAR(CURRENT_DATE - INTERVAL '31 days', 'YYYY-MM-DD'),
+                     'model-a', 'model-a', 'provider', 'chat', 100.0, CURRENT_TIMESTAMP),
+                    (TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD'),
+                     'empty', '', 'provider', 'chat', 5.0, CURRENT_TIMESTAMP)
+                """
+            )
+            rows = clean_schema.execute(
+                'SELECT "model", "total_spend" FROM "Last30dModelsBySpend" ORDER BY "total_spend" DESC'
+            ).fetchall()
+        finally:
+            clean_schema.execute('DELETE FROM "LiteLLM_DailyModelUsage"')
+        assert [str(row[0]) for row in rows] == ["model-a", "model-b"]
+        assert [float(row[1]) for row in rows] == [pytest.approx(4.0), pytest.approx(2.0)]
 
 
 class TestGuardedMigrationRefusals:

@@ -1,26 +1,30 @@
 """Periodic memory monitor for the LiteLLM proxy.
 
-Samples process RSS, GC state, thread count and Prometheus series count on a
+Samples process RSS, GC state, thread count and allocated-block count on a
 schedule, logging one structured line per sample so growth is visible in
 container logs (and therefore Loki). When RSS grows beyond a threshold
-between samples, opens a bounded tracemalloc window and logs the top growing
-allocation sites — the "which function is causing it" answer.
+between samples and tracemalloc attribution is explicitly enabled, opens a
+bounded tracemalloc window in a detached task and logs the top growing
+allocation sites.
 
 Overhead design (see docs/operations/performance/retention-flags-and-oom-LOGIC-MAP-v2.md):
-- Tier 1 (always): one /proc read + registry walk per sample. ~0% cost.
-- Tier 2 (duty-cycled): tracemalloc depth 1 for a bounded window, only when
-  growth is detected, always stopped in a finally block. Never left running.
+- Tier 1 (always): one /proc read plus cheap counters per sample. ~0% cost.
+- Tier 2 (opt-in, detached): tracemalloc depth 1 for a bounded window, only
+  when LITELLM_MEMORY_MONITOR_TRACEMALLOC is enabled and growth is detected,
+  always stopped in a finally block. Never left running.
 
-The monitor retains exactly one previous sample and one previous snapshot —
-each cycle replaces, never appends, so the monitor itself cannot leak.
+The monitor retains exactly one previous sample — each cycle replaces, never
+appends, so the monitor itself cannot leak.
 """
 
 import asyncio
 import gc
 import logging
 import os
+import sys
 import threading
 import time
+import tracemalloc
 from typing import Final
 
 # The proxy logger is NOTSET unless --detailed_debug is passed, which makes
@@ -43,13 +47,17 @@ monitor_logger.propagate = False
 _MONITOR_LOG_PREFIX: Final = "mem_monitor"
 
 # Tier 2 thresholds. RSS growth between samples beyond this opens one
-# tracemalloc attribution window.
+# tracemalloc attribution window when attribution is enabled.
 _GROWTH_ALERT_MB: Final = 200.0
 _ATTRIBUTION_WINDOW_SECONDS: Final = 300.0
 _TRACEMALLOC_DEPTH: Final = 1
 _TOP_GROWING_SITES: Final = 10
 
 _DEFAULT_SAMPLE_INTERVAL_SECONDS: Final = 60
+
+_MEMORY_MONITOR_INTERVAL_ENV: Final = "LITELLM_MEMORY_MONITOR_INTERVAL"
+_MEMORY_MONITOR_TRACEMALLOC_ENV: Final = "LITELLM_MEMORY_MONITOR_TRACEMALLOC"
+_TRUTHY_VALUES: Final = frozenset({"1", "true", "yes", "on"})
 
 
 def _current_rss_mb() -> float | None:
@@ -63,46 +71,51 @@ def _current_rss_mb() -> float | None:
     return resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
 
 
-def _prometheus_series_count() -> int | None:
-    """Total number of live label-series across all Prometheus collectors.
+def _prometheus_metric_count() -> int | None:
+    """Bounded count of registered Prometheus metric names.
 
-    Growing series count = metric-cardinality growth, the top suspect for
-    slow RSS creep in a long-lived gateway.
+    Avoids walking every collector's ``collect()`` output (label cardinality),
+    which is expensive on a large registry and ran on the event loop.
     """
     try:
         from prometheus_client import REGISTRY
 
-        # REGISTRY exposes no series-count API, so walk the private
-        # collector map: each collector maps to its metric names, and each
-        # name expands to one series per label combination (sampled via
-        # collect() so the count reflects live label children).
-        total: Final = 0
-        for collector in REGISTRY._collector_to_names:
-            for metric_family in collector.collect():
-                for _sample in metric_family.samples:
-                    total += 1
+        return len(REGISTRY._names_to_collectors)  # pyright: ignore[reportPrivateUsage]  # prometheus_client exposes no public family-count API
     except Exception:  # noqa: BLE001 - a sampling problem must never fail the proxy
         return None
-    return total
+
+
+def _allocated_block_count() -> int | None:
+    try:
+        return sys.getallocatedblocks()
+    except Exception:  # noqa: BLE001 - a sampling problem must never fail the proxy
+        return None
 
 
 def _gc_summary() -> str:
-    """Per-generation object counts from the garbage collector."""
-    counts: Final = [str(gen.get("collections", 0)) for gen in gc.get_stats()]
-    objects: Final = len(gc.get_objects())
-    return f"gc_collections={','.join(counts)} gc_objects={objects}"
+    """Cheap GC counters: collections per generation, allocation debt, and
+    allocated blocks. Deliberately avoids ``gc.get_objects()``, which walks
+    every live object synchronously."""
+    try:
+        collections: Final = ",".join(str(gen.get("collections", 0)) for gen in gc.get_stats())
+        counts: Final = ",".join(str(count) for count in gc.get_count())
+    except Exception:  # noqa: BLE001 - a sampling problem must never fail the proxy
+        return "gc_collections=unknown gc_count=unknown alloc_blocks=unknown"
+    blocks: Final = _allocated_block_count()
+    return f"gc_collections={collections} gc_count={counts} alloc_blocks={blocks if blocks is not None else 'unknown'}"
 
 
 def _log_sample(extra: str = "") -> None:
     """Emit one structured mem_monitor line with all Tier-1 gauges."""
     rss: Final = _current_rss_mb()
-    series: Final = _prometheus_series_count()
+    peak_rss: Final = _peak_rss_mb()
+    metrics: Final = _prometheus_metric_count()
     monitor_logger.info(
-        "%s rss_mb=%s peak_rss_mb=%s prom_series=%s threads=%d %s %s",
+        "%s rss_mb=%s peak_rss_mb=%s prom_metrics=%s threads=%d %s %s",
         _MONITOR_LOG_PREFIX,
         f"{rss:.1f}" if rss is not None else "unknown",
-        f"{_peak_rss_mb():.1f}" if _peak_rss_mb() is not None else "unknown",
-        series,
+        f"{peak_rss:.1f}" if peak_rss is not None else "unknown",
+        metrics,
         threading.active_count(),
         _gc_summary(),
         extra,
@@ -120,21 +133,50 @@ def _peak_rss_mb() -> float | None:
     return float(ru_maxrss) / 1024
 
 
+def get_tracemalloc_attribution_enabled() -> bool:
+    """Tracemalloc attribution windows are opt-in; default off."""
+    raw: Final = os.getenv(_MEMORY_MONITOR_TRACEMALLOC_ENV)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _TRUTHY_VALUES
+
+
 class MemoryMonitor:
-    """Scheduler-driven sampler: Tier 1 every interval, Tier 2 on growth."""
+    """Scheduler-driven sampler: Tier 1 every interval, Tier 2 opt-in detached."""
 
     def __init__(
         self,
         sample_interval_seconds: int = _DEFAULT_SAMPLE_INTERVAL_SECONDS,
         attribution_window_seconds: float = _ATTRIBUTION_WINDOW_SECONDS,
     ) -> None:
-        """Retains only the previous sample/snapshot: each cycle replaces,
-        never appends, so the monitor itself cannot leak."""
+        """Retains only the previous sample: each cycle replaces, never
+        appends, so the monitor itself cannot leak."""
         self.sample_interval_seconds: Final = sample_interval_seconds
         self.attribution_window_seconds: Final = attribution_window_seconds
         self._last_rss_mb: float | None = None
         self._last_sample_monotonic: float | None = None
         self._attribution_running: bool = False
+        self._attribution_task: asyncio.Task[None] | None = None
+
+    def _should_arm_attribution(self) -> bool:
+        return not self._attribution_running and get_tracemalloc_attribution_enabled()
+
+    def _start_attribution_task(self) -> None:
+        if self._attribution_running:
+            return
+        self._attribution_running = True
+        try:
+            loop: Final = asyncio.get_running_loop()
+            task: Final = loop.create_task(self._run_attribution_window())
+        except RuntimeError:
+            self._attribution_running = False
+            return
+        self._attribution_task = task
+        task.add_done_callback(self._on_attribution_task_done)
+
+    def _on_attribution_task_done(self, _task: asyncio.Task[None]) -> None:
+        self._attribution_task = None
+        self._attribution_running = False
 
     async def sample(self) -> None:
         """One scheduled sample. Cheap; safe to run concurrently with traffic."""
@@ -143,39 +185,39 @@ class MemoryMonitor:
             monitor_logger.warning("%s could not read RSS", _MONITOR_LOG_PREFIX)
             return
 
-        extra_parts: list[str] = []
         previous: Final = self._last_rss_mb
-        if previous is not None:
-            delta: Final = rss - previous
-            extra_parts.append(f"delta_mb={delta:+.1f}")
-            if delta > _GROWTH_ALERT_MB and not self._attribution_running:
-                extra_parts.append("growth_detected=true arming_tracemalloc=true")
+        growth: Final = previous is not None and (rss - previous) > _GROWTH_ALERT_MB
+        arm_attribution: Final = growth and self._should_arm_attribution()
+
+        extra: Final = (
+            f"delta_mb={rss - previous:+.1f}"
+            + (f" growth_detected=true arming_tracemalloc={'true' if arm_attribution else 'false'}" if growth else "")
+            if previous is not None
+            else ""
+        )
         self._last_rss_mb = rss
         self._last_sample_monotonic = time.monotonic()
 
-        _log_sample(" ".join(extra_parts))
+        _log_sample(extra)
 
-        if previous is not None and (rss - previous) > _GROWTH_ALERT_MB:
-            await self._run_attribution_window()
+        if arm_attribution:
+            self._start_attribution_task()
 
     async def _run_attribution_window(self) -> None:
-        """Tier 2: tracemalloc for a bounded window, log top growing sites, stop.
+        """Tier 2: tracemalloc for a bounded window in a detached task.
 
         Stops the tracer even on error so tracing memory is never left behind,
         but only when this window started it. Tracing that was already running
         belongs to someone else and is left alone.
         """
-        if self._attribution_running:
+        if not get_tracemalloc_attribution_enabled():
             return
         self._attribution_running = True
-        started_tracing = False
+        # Only the starter may stop it. Another component may already have
+        # tracing on for its own reasons, and stopping that would blind it
+        # for the rest of the process.
+        started_tracing: Final = not tracemalloc.is_tracing()
         try:
-            import tracemalloc
-
-            # Only the starter may stop it. Another component may already have
-            # tracing on for its own reasons, and stopping that would blind it
-            # for the rest of the process.
-            started_tracing = not tracemalloc.is_tracing()
             if started_tracing:
                 tracemalloc.start(_TRACEMALLOC_DEPTH)
 
@@ -217,8 +259,6 @@ class MemoryMonitor:
         finally:
             if started_tracing:
                 try:
-                    import tracemalloc
-
                     tracemalloc.stop()
                 except Exception as stop_err:  # noqa: BLE001 - releasing the tracer must never crash the proxy
                     monitor_logger.warning("%s tracemalloc.stop() failed: %s", _MONITOR_LOG_PREFIX, stop_err)
@@ -227,7 +267,7 @@ class MemoryMonitor:
 
 def get_sample_interval_seconds() -> int:
     """Env-configured sample interval; 0 disables the monitor."""
-    raw: Final = os.getenv("LITELLM_MEMORY_MONITOR_INTERVAL")
+    raw: Final = os.getenv(_MEMORY_MONITOR_INTERVAL_ENV)
     if raw is None:
         return _DEFAULT_SAMPLE_INTERVAL_SECONDS
     try:

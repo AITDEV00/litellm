@@ -33,9 +33,8 @@ data:
         # body content type on the outbound header map it rebuilds. Both
         # environments carry it: dev validated the cascade, prod follows.
         - litellm_hooks.switchyard_forward_auth.switchyard_forward_auth
-      # Require auth on the /metrics scrape endpoint. Prometheus keeps scraping
-      # because the ServiceMonitor (litellm-servicemonitor.yaml) presents the
-      # master key as a bearer token.
+      # Require auth on the main-port /metrics endpoint. Prometheus scrapes the
+      # dedicated listener on port 4001 instead, which has no virtual-key auth.
       require_auth_for_metrics_endpoint: true
       priority_reservation:
         prior1: 0.50
@@ -129,3 +128,6 @@ data:
       # generator's disconnect handling; this flag covers the non-streaming
       # path.
       cancel_on_disconnect: true
+      max_request_size_mb: 16
+      proxy_batch_write_at: 30
+      enable_drain_endpoint: true

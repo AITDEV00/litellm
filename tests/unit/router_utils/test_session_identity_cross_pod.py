@@ -39,6 +39,7 @@ def _resolver(cache, **cfg) -> SessionIdentityResolver:
 async def _hook(resolver, data, key=None):
     class K:
         api_key = "sk-test"
+
     return await resolver.async_pre_call_hook(
         user_api_key_dict=key or K(), cache=resolver._store.cache, data=data, call_type="acompletion"
     )
@@ -63,7 +64,10 @@ async def test_lineage_shared_across_pods():
     out_a = await _hook(resolver_a, {"model": MODEL, "messages": _big("p"), "metadata": {}})
     sid_a = out_a["metadata"]["session_id"]
 
-    grown = _big("p") + [{"role": "assistant", "content": "answer " * 120}, {"role": "user", "content": "follow up " * 120}]
+    grown = _big("p") + [
+        {"role": "assistant", "content": "answer " * 120},
+        {"role": "user", "content": "follow up " * 120},
+    ]
     out_b = await _hook(resolver_b, {"model": MODEL, "messages": grown, "metadata": {}})
     assert out_b["metadata"]["session_id"] == sid_a
 
@@ -75,7 +79,12 @@ async def test_fresh_teach_visible_immediately_no_stale_miss(dual_cache):
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
     store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
-    chain = build_chain(request=project_request({"messages": _big("q"), "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain = build_chain(
+        request=project_request({"messages": _big("q"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert await store.lookup(chain=chain, model_group=MODEL, scope="caller-1") is None
 
     await store.teach(chain=chain, session_id="sess-x", model_group=MODEL, scope="caller-1")
@@ -113,12 +122,22 @@ async def test_long_conversation_beyond_old_cap():
     messages = []
     for i in range(300):
         messages.append({"role": "user" if i % 2 == 0 else "assistant", "content": f"turn {i} " * 40})
-    chain = build_chain(request=project_request({"messages": messages, "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain = build_chain(
+        request=project_request({"messages": messages, "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert len(chain) > 256
 
     # a conversation identical for 299 turns but different on the 300th differs
     messages2 = list(messages[:-1]) + [{"role": "assistant", "content": "different last turn " * 40}]
-    chain2 = build_chain(request=project_request({"messages": messages2, "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain2 = build_chain(
+        request=project_request({"messages": messages2, "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert chain != chain2
 
 
@@ -153,11 +172,18 @@ async def test_teach_authoritative_incremental_suffix(dual_cache):
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
     store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
-    chain1 = build_chain(request=project_request({"messages": _big("t1"), "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain1 = build_chain(
+        request=project_request({"messages": _big("t1"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert await store.teach_authoritative(chain=chain1, session_id="sess-t", model_group=MODEL, scope="s")
 
     grown = _big("t1") + [{"role": "assistant", "content": "answer " * 120}, {"role": "user", "content": "next " * 120}]
-    chain2 = build_chain(request=project_request({"messages": grown, "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain2 = build_chain(
+        request=project_request({"messages": grown, "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512
+    )
 
     captured: list = []
     original_write = store._write
@@ -178,7 +204,12 @@ async def test_teach_authoritative_sid_switch_full_teach(dual_cache):
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
     store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
-    chain = build_chain(request=project_request({"messages": _big("t2"), "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain = build_chain(
+        request=project_request({"messages": _big("t2"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert await store.teach_authoritative(chain=chain, session_id="synthetic-old", model_group=MODEL, scope="s")
 
     captured: list = []
@@ -205,7 +236,12 @@ async def test_redis_namespace_teach_lookup_consistent():
     cache = DualCache(redis_cache=rc)
     store = SessionIdentityStore(cache=cache, ttl_seconds=3600)
 
-    chain = build_chain(request=project_request({"messages": _big("ns"), "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain = build_chain(
+        request=project_request({"messages": _big("ns"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert await store.teach(chain=chain, session_id="sess-ns", model_group=MODEL, scope="s")
     hit = await store.lookup(chain=chain, model_group=MODEL, scope="s")
     assert hit is not None and hit.session_id == "sess-ns"
@@ -242,7 +278,9 @@ async def test_declared_conversation_incremental_teach(dual_cache):
 
     await _hook(resolver, {"model": MODEL, "messages": _big("dc"), "prompt_cache_key": "chat-1", "metadata": {}})
     grown = _big("dc") + [{"role": "assistant", "content": "answer " * 120}, {"role": "user", "content": "next " * 120}]
-    chain2 = build_chain(request=project_request({"messages": grown, "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain2 = build_chain(
+        request=project_request({"messages": grown, "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512
+    )
 
     captured: list = []
     original_write = store._write
@@ -263,7 +301,12 @@ async def test_exact_repeat_refreshes_content_and_terminal(dual_cache):
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
     store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
-    chain = build_chain(request=project_request({"messages": _big("er"), "model": MODEL}), model_group=MODEL, cache_salt="", chunk_size=512)
+    chain = build_chain(
+        request=project_request({"messages": _big("er"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
     assert await store.teach(chain=chain, session_id="sess-er", model_group=MODEL, scope="s")
 
     captured: list = []
@@ -277,3 +320,126 @@ async def test_exact_repeat_refreshes_content_and_terminal(dual_cache):
     assert await store.teach_authoritative(chain=chain, session_id="sess-er", model_group=MODEL, scope="s")
     # exact repeat: refreshes the tail (last content + terminal), a small non-empty write
     assert captured and 0 < captured[0] <= 2
+
+
+def _long_chain():
+    payload = "x" * (140 * 512 + 1000)
+    return build_chain(
+        request=project_request({"messages": [{"role": "user", "content": payload}], "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
+
+
+@pytest.mark.asyncio
+async def test_blake2b_prefix_computed_once_per_store_operation(dual_cache, monkeypatch):
+    """Namespace hashing is cached once per lookup/teach/teach_authoritative,
+    not recomputed per chain node."""
+    from litellm.router_utils.session_identity import store as store_module
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    real_blake2b = store_module.hashlib.blake2b
+    calls = []
+
+    def counting_blake2b(*args, **kwargs):
+        calls.append(args)
+        return real_blake2b(*args, **kwargs)
+
+    monkeypatch.setattr(store_module.hashlib, "blake2b", counting_blake2b)
+    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
+    chain = _long_chain()
+    assert len(chain) > 128
+
+    before = len(calls)
+    assert await store.teach(chain=chain, session_id="sess-perf", model_group=MODEL, scope="s")
+    assert len(calls) - before == 1
+
+    before = len(calls)
+    hit = await store.lookup(chain=chain, model_group=MODEL, scope="s")
+    assert hit is not None and hit.session_id == "sess-perf"
+    assert len(calls) - before == 1
+
+    before = len(calls)
+    assert await store.teach_authoritative(chain=chain, session_id="sess-perf", model_group=MODEL, scope="s")
+    assert len(calls) - before == 1
+
+
+@pytest.mark.asyncio
+async def test_payload_serialized_once_per_teach(monkeypatch):
+    """The lineage payload JSON is serialized once per teach, not per node."""
+    from litellm.router_utils.session_identity import store as store_module
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    server = fakeredis.FakeServer()
+    store = SessionIdentityStore(cache=_make_cache(server), ttl_seconds=3600)
+    chain = _long_chain()
+    assert len(chain) > 3
+
+    real_dumps = store_module.json.dumps
+    payload_dumps = []
+
+    def counting_dumps(value, *args, **kwargs):
+        if isinstance(value, dict) and "session_id" in value:
+            payload_dumps.append(value)
+        return real_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.json, "dumps", counting_dumps)
+    assert await store.teach(chain=chain, session_id="sess-json", model_group=MODEL, scope="s")
+    assert len(payload_dumps) == 1
+
+
+@pytest.mark.asyncio
+async def test_lookup_bypasses_service_logged_redis_batch_path():
+    """When the raw async Redis client is available, lookup uses its MGET
+    directly and never calls redis_cache.async_batch_get_cache."""
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    server = fakeredis.FakeServer()
+    cache = _make_cache(server)
+    store = SessionIdentityStore(cache=cache, ttl_seconds=3600)
+    chain = _long_chain()
+    assert await store.teach(chain=chain, session_id="sess-raw", model_group=MODEL, scope="s")
+
+    calls = []
+
+    async def _forbidden(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("lookup must bypass redis_cache.async_batch_get_cache")
+
+    cache.redis_cache.async_batch_get_cache = _forbidden
+    hit = await store.lookup(chain=chain, model_group=MODEL, scope="s")
+    assert hit is not None and hit.session_id == "sess-raw"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_mode", ["no_client", "init_raises"])
+async def test_lookup_falls_back_when_raw_redis_client_unavailable(raw_mode):
+    """If the raw Redis client cannot be obtained, lookup falls back to the
+    connector reader's async_batch_get_cache path."""
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    class _ReaderOnly:
+        def __init__(self, chain_len):
+            self.chain_len = chain_len
+            self.calls = 0
+
+        def init_async_client(self):
+            if raw_mode == "init_raises":
+                raise ConnectionError("no raw client")
+            return object()
+
+        def check_and_fix_namespace(self, key):
+            return key
+
+        async def async_batch_get_cache(self, keys):
+            self.calls += 1
+            return {key: {"session_id": "sess-fallback", "chain_len": self.chain_len} for key in keys}
+
+    chain = _long_chain()
+    reader = _ReaderOnly(len(chain))
+    store = SessionIdentityStore(cache=DualCache(redis_cache=reader), ttl_seconds=3600)
+    hit = await store.lookup(chain=chain, model_group=MODEL, scope="s")
+    assert hit is not None and hit.session_id == "sess-fallback"
+    assert reader.calls == 1

@@ -1,9 +1,8 @@
 ---
 # Dev-only ServiceMonitor for the dev proxy (litellm-proxy-dev).
-# Because the dev config enables require_auth_for_metrics_endpoint: true, the
-# scrape must present the dev master key as a bearer token or it gets 401.
-# Reads the token from the litellm-master-key-dev Secret (same source the dev
-# deployment uses for LITELLM_MASTER_KEY).
+# Port 4001 is the dedicated, cluster-internal metrics listener. The bearer
+# token is kept for the main-port /metrics endpoint and is ignored by the
+# dedicated metrics process.
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -14,8 +13,9 @@ metadata:
 spec:
   endpoints:
     - interval: 30s
+      scrapeTimeout: 20s
       path: /metrics/
-      port: http
+      port: metrics
       bearerTokenSecret:
         name: litellm-master-key-dev
         key: master-key

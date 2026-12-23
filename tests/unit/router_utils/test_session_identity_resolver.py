@@ -139,8 +139,16 @@ async def test_shared_prefix_fork_gets_fresh_id(dual_cache):
     session id."""
     resolver = _resolver(dual_cache)
     shared = "identical fleet prompt " * 200  # ~30KB
-    conv_a = {"model": MODEL, "messages": [{"role": "system", "content": shared}, {"role": "user", "content": "question A " * 100}], "metadata": {}}
-    conv_b = {"model": MODEL, "messages": [{"role": "system", "content": shared}, {"role": "user", "content": "question B " * 100}], "metadata": {}}
+    conv_a = {
+        "model": MODEL,
+        "messages": [{"role": "system", "content": shared}, {"role": "user", "content": "question A " * 100}],
+        "metadata": {},
+    }
+    conv_b = {
+        "model": MODEL,
+        "messages": [{"role": "system", "content": shared}, {"role": "user", "content": "question B " * 100}],
+        "metadata": {},
+    }
 
     # A's pre-call hook teaches its lineage synchronously
     out_a = await _hook(resolver, conv_a)
@@ -160,7 +168,10 @@ async def test_continuation_recovers_id(dual_cache):
     out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {}})
     sid = out1["metadata"]["session_id"]
 
-    grown = _big_messages() + [{"role": "assistant", "content": "answer " * 120}, {"role": "user", "content": "follow up " * 120}]
+    grown = _big_messages() + [
+        {"role": "assistant", "content": "answer " * 120},
+        {"role": "user", "content": "follow up " * 120},
+    ]
     out2 = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})
     assert out2["metadata"]["session_id"] == sid
     assert out2["metadata"]["_session_identity_source"] == "history"
@@ -174,7 +185,10 @@ async def test_compaction_gets_new_id(dual_cache):
     out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {}})
     sid1 = out1["metadata"]["session_id"]
 
-    compacted = [{"role": "system", "content": "Summary of prior conversation. " * 50}, {"role": "user", "content": "next"}]
+    compacted = [
+        {"role": "system", "content": "Summary of prior conversation. " * 50},
+        {"role": "user", "content": "next"},
+    ]
     out2 = await _hook(resolver, {"model": MODEL, "messages": compacted, "metadata": {}})
     assert out2["metadata"]["session_id"] != sid1
 
@@ -192,15 +206,20 @@ async def test_inferred_id_creates_affinity_pin_end_to_end(dual_cache):
     assert not metadata.get(SESSION_ID_GENERATED_METADATA_KEY)
 
     dep = DeploymentAffinityCheck(
-        cache=dual_cache, ttl_seconds=3600,
-        enable_user_key_affinity=False, enable_responses_api_affinity=False, enable_session_id_affinity=True,
+        cache=dual_cache,
+        ttl_seconds=3600,
+        enable_user_key_affinity=False,
+        enable_responses_api_affinity=False,
+        enable_session_id_affinity=True,
     )
     deployments = [
         {"model_info": {"id": "dep-aaa"}, "model_name": MODEL, "litellm_params": {"model": MODEL}},
         {"model_info": {"id": "dep-bbb"}, "model_name": MODEL, "litellm_params": {"model": MODEL}},
     ]
     request_kwargs = {"litellm_metadata": metadata}
-    passed = await dep.async_filter_deployments(model=MODEL, healthy_deployments=deployments, messages=None, request_kwargs=request_kwargs)
+    passed = await dep.async_filter_deployments(
+        model=MODEL, healthy_deployments=deployments, messages=None, request_kwargs=request_kwargs
+    )
     assert len(passed) == 2
 
     pin_kwargs = dict(request_kwargs)
@@ -209,20 +228,26 @@ async def test_inferred_id_creates_affinity_pin_end_to_end(dual_cache):
     pin_kwargs["litellm_metadata"]["deployment_model_name"] = MODEL
     await dep.async_pre_call_deployment_hook(kwargs=pin_kwargs, call_type=None)
 
-    narrowed = await dep.async_filter_deployments(model=MODEL, healthy_deployments=deployments, messages=None, request_kwargs=request_kwargs)
+    narrowed = await dep.async_filter_deployments(
+        model=MODEL, healthy_deployments=deployments, messages=None, request_kwargs=request_kwargs
+    )
     assert [d["model_info"]["id"] for d in narrowed] == ["dep-bbb"]
 
 
 @pytest.mark.asyncio
-async def test_explicit_id_shadow_taught_and_recovered(dual_cache):
+async def test_explicit_id_shadow_taught_and_recovered(dual_cache, monkeypatch):
     """A client that sends an explicit session id gets its history taught under
-    that id; a later request that drops the id recovers the SAME id via history."""
+    that id (opt-in); a later request that drops the id recovers the SAME id via history."""
+    monkeypatch.setenv("SESSION_IDENTITY_SHADOW_TEACH", "1")
     resolver = _resolver(dual_cache)
     out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "ABC"}})
     assert out1["metadata"]["session_id"] == "ABC"  # explicit id passes through
 
     # turn 2 drops the explicit id but grows history: recovers ABC, not a new id
-    grown = _big_messages() + [{"role": "assistant", "content": "answer " * 120}, {"role": "user", "content": "next " * 120}]
+    grown = _big_messages() + [
+        {"role": "assistant", "content": "answer " * 120},
+        {"role": "user", "content": "next " * 120},
+    ]
     out2 = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})
     assert out2["metadata"]["session_id"] == "ABC"
 
@@ -232,11 +257,16 @@ async def test_declared_id_shadow_taught_and_recovered(dual_cache):
     """A declared prompt_cache_key gets its history taught; a later request
     without the declared field recovers the SAME deterministic id via history."""
     resolver = _resolver(dual_cache)
-    out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "prompt_cache_key": "chat-9", "metadata": {}})
+    out1 = await _hook(
+        resolver, {"model": MODEL, "messages": _big_messages(), "prompt_cache_key": "chat-9", "metadata": {}}
+    )
     sid = out1["metadata"]["session_id"]
     assert out1["metadata"]["_session_identity_source"] == "declared"
 
-    grown = _big_messages() + [{"role": "assistant", "content": "answer " * 120}, {"role": "user", "content": "next " * 120}]
+    grown = _big_messages() + [
+        {"role": "assistant", "content": "answer " * 120},
+        {"role": "user", "content": "next " * 120},
+    ]
     out2 = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})  # declared field dropped
     assert out2["metadata"]["session_id"] == sid
 
@@ -253,3 +283,73 @@ async def test_synthesized_teach_failure_fails_open(dual_cache, monkeypatch):
     monkeypatch.setattr(resolver._store, "teach", _failing_teach)
     out = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {}})
     assert "litellm_session_id_inferred" not in out["metadata"]  # no inferred id stamped
+
+
+@pytest.mark.asyncio
+async def test_explicit_metadata_id_short_circuits_projection_and_chain(dual_cache, monkeypatch):
+    """Explicit metadata.session_id is trusted: no request projection, no chain
+    hashing, and the input metadata bucket is returned untouched."""
+    from litellm.router_utils.session_identity import resolver as resolver_module
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("explicit session id must short-circuit before projection/chain")
+
+    monkeypatch.setattr(resolver_module, "project_request", _boom)
+    monkeypatch.setattr(resolver_module, "build_chain", _boom)
+    resolver = _resolver(dual_cache)
+    data = {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "client-owned"}}
+    out = await _hook(resolver, data)
+    assert out is data
+    assert out["metadata"] == {"session_id": "client-owned"}
+
+
+@pytest.mark.asyncio
+async def test_header_session_id_short_circuits_without_mutating_metadata(dual_cache, monkeypatch):
+    """Header ids (x-litellm-session-id normalized to litellm_session_id, or raw
+    header key) return immediately without creating a metadata bucket."""
+    from litellm.router_utils.session_identity import resolver as resolver_module
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("header session id must short-circuit before projection/chain")
+
+    monkeypatch.setattr(resolver_module, "project_request", _boom)
+    monkeypatch.setattr(resolver_module, "build_chain", _boom)
+    resolver = _resolver(dual_cache)
+
+    normalized = {"model": MODEL, "messages": _big_messages(), "litellm_session_id": "from-header"}
+    out = await _hook(resolver, normalized)
+    assert out is normalized
+    assert "metadata" not in out
+
+    raw_header = {"model": MODEL, "messages": _big_messages(), "x-litellm-session-id": "raw-header"}
+    out_raw = await _hook(resolver, raw_header)
+    assert out_raw is raw_header
+    assert "metadata" not in out_raw
+
+
+@pytest.mark.asyncio
+async def test_explicit_id_shadow_teach_is_off_by_default(dual_cache, monkeypatch):
+    """Without SESSION_IDENTITY_SHADOW_TEACH, an explicit id is not taught, so a
+    later id-less request does not recover it."""
+    monkeypatch.delenv("SESSION_IDENTITY_SHADOW_TEACH", raising=False)
+    resolver = _resolver(dual_cache)
+    await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "ABC"}})
+    grown = _big_messages() + [
+        {"role": "assistant", "content": "answer " * 120},
+        {"role": "user", "content": "next " * 120},
+    ]
+    out2 = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})
+    assert out2["metadata"]["session_id"] != "ABC"
+
+
+@pytest.mark.asyncio
+async def test_declared_flow_does_not_mutate_input_metadata(dual_cache):
+    """Copy-on-write: the caller's metadata dict is not filled in place."""
+    resolver = _resolver(dual_cache)
+    original_metadata = {"keep": "me"}
+    data = {"model": MODEL, "messages": _big_messages(), "prompt_cache_key": "chat-cow", "metadata": original_metadata}
+    out = await _hook(resolver, data)
+    assert original_metadata == {"keep": "me"}
+    assert data["metadata"] is original_metadata
+    assert out["metadata"]["keep"] == "me"
+    assert out["metadata"]["_session_identity_source"] == "declared"

@@ -9,6 +9,10 @@ TTL must outlive the deployment-affinity pin (86400s in the prod/dev yaml): a
 shorter lineage TTL makes the resolver forget "history -> session id" while the
 pin still exists, and the resumed conversation gets a NEW id while the old pin
 is unreachable.
+
+Changing ``chunk_size_bytes`` changes the chain hashes and therefore every
+Redis cache key. Roll it out across all pods together (or bump the key prefix
+and let the old TTL drain); mixed versions cannot share lineage.
 """
 
 from pydantic import Field

@@ -1,7 +1,7 @@
 # 2026-12-23 gateway 503 outage, probe restart loop, and stability plan
 
-**Status:** OPEN — immediate probe fix applied to dev and prod; stability work is still a plan (not implemented).
-**Trust labels:** Dated deployment observation (2026-12-23) + Plan (remaining phases).
+**Status:** OPEN — immediate probe fix applied to dev and prod; stability code and manifest changes are implemented locally on branch `litellm_stability-perf-research` and have not yet been built, rolled out, or pushed. See section 8.
+**Trust labels:** Dated deployment observation (2026-12-23) + Plan (historical sections 3 to 5, superseded by section 8).
 **Scope:** `adeo-litellm` gateway (`litellm-proxy`, 2 replicas, Granian 4 workers each) and its Postgres (`adeo-litellm-postgres-1`).
 **Constraint:** keep `litellm-proxy` at 2 replicas (both currently pinned to `adeo-gpu-03` by the Submariner/Cilium nodeSelector).
 
@@ -166,7 +166,57 @@ Load context: 92–97% of gateway concurrency is one client `GOVLINK-APP-PROD-DO
 
 ---
 
-## 7. Key references
+## 7. Confirmed decisions (2026-12-23)
+
+The open questions in section 6 were resolved by the user:
+
+- Treat manifest/config fixes and gateway code fixes as one workstream. The phased framing in sections 3 to 5 is historical.
+- Keep SpendLogs retention at 60 days. Do not touch janitor retention or delete data; backup remains a prerequisite for any future retention change.
+- Do not exclude `model_map_information` from spend metadata.
+- Apply Postgres reload-safe tuning now. CPU 1 to 2 and static parameters wait for a planned restart window with a verified CNPG backup.
+- Leave admission control unset for now. Keep termination grace at 120 seconds.
+- Defer GOVLINK/Qwen rate limiting and capping.
+- Accept the residual risk that both gateway replicas run on `adeo-gpu-03`.
+- Fix MemoryMonitor in gateway code. Do not set `LITELLM_MEMORY_MONITOR_INTERVAL=0` as a stopgap.
+
+## 8. Implementation status (2026-12-23T13:25Z)
+
+### Live state
+
+- `litellm-proxy`: 2/2 Ready, pods `litellm-proxy-7c588c699c-jfmtz` and `litellm-proxy-7c588c699c-kmchf` on `adeo-gpu-03`, both 0 restarts since 10:35:30Z and 10:36:03Z (about 168 minutes).
+- `litellm-proxy-dev`: 1/1 Ready, pod `litellm-proxy-dev-65598d477c-78mhf` on `adeo-gpu-03`, 0 restarts since about 10:35Z.
+- Live probes remain liveness `5s/15s/5`, readiness `5s/10s/5`, and `terminationGracePeriodSeconds: 120` on both Deployments.
+- Prometheus over the last hour: gateway probe failures 0, gateway restarts 0, request queue p99 about 0.51s, in-flight requests about 50. The aggregate `prober_probe_total` failure count was from `elasticsearch-metrics` and `oicm-discovery-controller` pods, not the gateway.
+- Ingress observed 2 x 503 on `GET /` for host `litellm.adeoaiengine.ecouncil.ae` around 11:26Z to 11:30Z. The `/v1/chat/completions` path had no 5xx in the last two hours, and the gateway had no probe failure or restart.
+- `oicm-discovery-controller` and `oicm-discovery-controller-dev` in `adeo-litellm` still show probe timeout warnings unrelated to this gateway work.
+
+### Implemented locally but not rolled out
+
+- Manifests and config (`oicm-litellm-layer`):
+  - Removed `LITELLM_STREAM_TRACE_PATH` and `LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS`.
+  - Added dedicated metrics port 4001 on Deployment and Service, updated both ServiceMonitors to port `metrics` with `scrapeTimeout: 20s`.
+  - Added `max_request_size_mb: 16`, `proxy_batch_write_at: 30`, `enable_drain_endpoint: true` to base and dev/prod config replacements.
+  - Added drain token Secret, dev distinct token, `DRAIN_ENDPOINT_TOKEN`, `GRACEFUL_SHUTDOWN_TIMEOUT: 80`, Python preStop fan-out hook, and dev PDB `maxUnavailable: 1`.
+  - Added reload-safe CNPG parameters on prod and dev mirrors.
+  - Fixed stale gateway digest in `deploy/README.md` and added drain token inventory and deploy regression tests.
+- Gateway code:
+  - `MemoryMonitor`: added opt-in `LITELLM_MEMORY_MONITOR_TRACEMALLOC` (default off), replaced registry `collect()` and `gc.get_objects()` walks with bounded counters, moved the 300s attribution window into a detached task gated by RSS growth.
+  - Stream tracer: default gap threshold 500ms, first chunk plus gap-only chunk events, bounded `large_gaps` at 64, `meteorjson` serialization, no per-chunk ISO timestamp.
+  - Session identity: explicit metadata or header session ids short-circuit before projection and chain build, shadow teaching gated by `SESSION_IDENTITY_SHADOW_TEACH` (default off), cached blake2b prefix and payload JSON, raw async Redis MGET with standalone and cluster `mget_nonatomic` handling and fallback, chunk size env set to 16384 in the Deployment.
+  - Spend views: `Last30dModelsBySpend` reads `LiteLLM_DailyModelUsage` through guarded migration `20261223120000_spend_view_model_rollup`.
+  - Spend writer: sorted `pg_try_advisory_xact_lock` per team, prebuilt payload before transaction, per-team commit and requeue of contended teams through Redis or in-memory queues, with integrity tests.
+  - Granian: added `--granian_backlog` / `--granian_backpressure` with env fallback, omitted unless explicitly set.
+- Local validation: `tests/deploy` 188 passed; combined manifest, writer, view, and Granian run 569 passed; monitor, stream tracer, and session identity run 107 passed; Postgres view ownership tests passed on disposable Postgres.
+
+### Still open
+
+- Merge `v1.108.34` and cherry-pick `60af2c601da` and `1cd1bfb330d`.
+- Enable the existing spend-event collector sidecar and replace destructive Redis LPOP spend buffering with a durable stream or outbox before switching Keys or Teams views.
+- Reconcile `LiteLLM_DailyUserSpend` and `LiteLLM_DailyTeamSpend` completeness.
+- Streaming accumulator and outbound JSON changes remain measurement-gated. The one-million concurrent stream data plane remains a separate custom workstream.
+- Build a new image and roll out dev first, then prod, with functional proof and 24-hour observation.
+
+## 9. Key references
 
 - Gateway manifests: `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml`, `deploy/overlays/{dev,prod}/gateway/{deployment.yaml,config.yaml}`, `deploy/base/gateway/config/litellm-config.yaml`, `deploy/prod/litellm-postgres-cluster.yaml`.
 - LiteLLM code paths (running pod matches repo): `litellm/proxy/memory_monitor.py`, `litellm/proxy/health_endpoints/_health_endpoints.py`, `litellm/proxy/middleware/admission_control_middleware.py`, `litellm/proxy/db/db_spend_update_writer.py`, `litellm/proxy/db/spend_view_definitions.py`, `litellm/router_utils/session_identity/resolver.py`, `litellm/litellm_core_utils/streaming_handler.py`.

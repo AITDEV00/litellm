@@ -52,6 +52,7 @@ _EXPECTED_ENV_DIFFS: Final = frozenset(
         "LITELLM_MASTER_KEY",  # dev has its own master key Secret
         "UI_PASSWORD",  # follows the master key
         "LITELLM_SALT_KEY",  # dev has its own salt key Secret
+        "DRAIN_ENDPOINT_TOKEN",  # dev: litellm-drain-token-dev Secret with its own token
         # Client-distribution slice: per-environment store and base URL.
         "RUSTFS_ENDPOINT_URL",  # dev: rustfs-dev, prod: rustfs
         "RUSTFS_ACCESS_KEY",  # dev: litellm-rustfs-credentials-dev
@@ -340,7 +341,7 @@ def test_deployment_image_and_probe_shape_match(prod: dict[str, dict], dev: dict
     """
     prod_container = _container(prod["Deployment/litellm-proxy"])
     dev_container = _container(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"])
-    for field in ("ports", "readinessProbe", "livenessProbe", "resources"):
+    for field in ("ports", "readinessProbe", "livenessProbe", "resources", "lifecycle"):
         assert prod_container.get(field) == dev_container.get(field), (
             f"container field {field!r} differs between prod and dev"
         )

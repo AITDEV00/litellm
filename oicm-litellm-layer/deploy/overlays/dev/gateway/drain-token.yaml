@@ -1,0 +1,9 @@
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: litellm-drain-token
+  namespace: adeo-litellm
+type: Opaque
+stringData:
+  drain-token: 8e335443bafac5f876fe61425bd976c888fa1aa206703e35fc3e7dc1eed97e0d
