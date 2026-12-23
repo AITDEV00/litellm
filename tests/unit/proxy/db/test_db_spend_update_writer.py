@@ -39,7 +39,7 @@ from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdate
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.spend_tracking.spend_event import (
     SpendEvent,
     build_spend_event,
@@ -598,7 +598,7 @@ class _RecordingDb:
         self._execute_raw = execute_raw
 
     async def execute_raw(self, query: str, *args: object) -> int:
-        if query == ROLLUP_LOCK_TIMEOUT_SQL:
+        if query == rollup_lock_timeout_sql():
             self.session_settings.append((query, args))
             return 0
         self.statements.append((query, args))
@@ -1471,7 +1471,7 @@ async def test_commit_spend_updates_to_db_writes_no_team_member_rows_when_every_
         on_team_member_spend_contended=requeue_contended,
     )
 
-    assert [call.args[0] for call in mock_transaction.execute_raw.await_args_list] == [ROLLUP_LOCK_TIMEOUT_SQL]
+    assert [call.args[0] for call in mock_transaction.execute_raw.await_args_list] == [rollup_lock_timeout_sql()]
     assert mock_prisma_client.db.tx.call_count == 1
     assert sleep_mock.await_count == 0
     requeue_contended.assert_awaited_once_with({"team_id::eng::user_id::u1": 0.2, "team_id::eng::user_id::u2": 0.3})
@@ -5527,7 +5527,7 @@ def _lock_timeout_error() -> PrismaDataError:
 @pytest.mark.asyncio
 async def test_daily_spend_upsert_runs_under_the_rollup_lock_timeout():
     """The bulk daily upsert opens its transaction by bounding how long it may wait on
-    rows another pod holds; the setting is transaction-local and bound as a parameter."""
+    rows another pod holds; the setting is transaction-local."""
     prisma_client = _RecordingPrisma()
     daily_spend_transactions = {
         "key": {
@@ -5554,7 +5554,7 @@ async def test_daily_spend_upsert_runs_under_the_rollup_lock_timeout():
         entity_id_field="user_id",
     )
 
-    assert prisma_client.db.session_settings == [(ROLLUP_LOCK_TIMEOUT_SQL, (f"{SPEND_ROLLUP_LOCK_TIMEOUT_MS}ms",))]
+    assert prisma_client.db.session_settings == [(f"SET LOCAL lock_timeout = {SPEND_ROLLUP_LOCK_TIMEOUT_MS}", ())]
     assert len(prisma_client.db.statements) == 1
     assert daily_spend_transactions == {}
 
