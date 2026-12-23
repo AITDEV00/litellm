@@ -8,6 +8,7 @@ Module responsible for
 import asyncio
 import copy
 import dataclasses
+import inspect
 import json
 import os
 import random
@@ -21,11 +22,8 @@ from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
-    Dict,
     Final,
-    List,
     Literal,
-    Optional,
     Protocol,
     TypeAlias,
     TypeVar,
@@ -44,9 +42,18 @@ from litellm.caching import RedisCache
 from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DB_DAILY_TAG_SPEND_UPDATE_JOB_NAME,
-    DB_SPEND_UPDATE_JOB_NAME,
     DB_MODEL_PERFORMANCE_ROLLUP_UPDATE_JOB_NAME,
+    DB_SPEND_UPDATE_JOB_NAME,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,
+    REDIS_UPDATE_BUFFER_KEY,
+    REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY,
 )
 from litellm.litellm_core_utils.litellm_logging import coerce_model_access_groups
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -394,13 +401,28 @@ async def _settle_interrupted_commits(commits: set[asyncio.Task[None]]) -> None:
         await asyncio.wait(tuple(commits))
 
 
+async def _ack_spend_buffer_entries(
+    redis_update_buffer: RedisUpdateBuffer,
+    *redis_keys: str,
+) -> None:
+    ack: Final = getattr(redis_update_buffer, "ack_spend_buffer_entries", None)
+    if not callable(ack):
+        return
+    outcome: Final = ack(*redis_keys)
+    if inspect.isawaitable(outcome):
+        _ = await outcome
+
+
 async def _restore_tag_spend_the_commit_left_behind(
     commit_task: "asyncio.Task[None]",
     redis_update_buffer: RedisUpdateBuffer,
     transactions: dict[str, DailyTagSpendTransaction],
 ) -> None:
     await asyncio.wait({commit_task})
-    if commit_task.cancelled() or commit_task.exception() is None:
+    if commit_task.cancelled():
+        return
+    if commit_task.exception() is None:
+        await _ack_spend_buffer_entries(redis_update_buffer, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
         return
     await redis_update_buffer.restore_transactions_to_redis(
         daily_tag_spend_update_transactions=transactions,
@@ -597,7 +619,7 @@ def debitable_model_access_groups(
 
 async def _execute_rollup_upsert(
     prisma_client: "PrismaClient",
-    transactions: List[ModelPerformanceRollupTransaction],
+    transactions: list[ModelPerformanceRollupTransaction],
 ) -> None:
     """Single multi-row INSERT ... ON CONFLICT DO UPDATE for the rollup table.
 
@@ -665,7 +687,7 @@ async def _execute_rollup_upsert(
     await prisma_client.db.execute_raw(sql, *args)
 
 
-def _fmt_sql_float(value: Optional[float]) -> str:
+def _fmt_sql_float(value: float | None) -> str:
     if value is None:
         return "NULL"
     return repr(float(value))
@@ -1942,10 +1964,14 @@ class DBSpendUpdateWriter:
                             on_team_member_spend_contended=self._restore_team_member_spend_to_redis,
                         )
                     except Exception as e:
-                        uncommitted["db_spend_update_transactions"] = _spend_tables_left_to_send(
+                        remaining_transactions: Final = _spend_tables_left_to_send(
                             db_spend_update_transactions, committed_spend_tables, e
                         )
+                        uncommitted["db_spend_update_transactions"] = remaining_transactions
+                        if remaining_transactions is None:
+                            await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_UPDATE_BUFFER_KEY)
                         raise
+                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_UPDATE_BUFFER_KEY)
                 uncommitted.pop("db_spend_update_transactions", None)
 
                 if daily_spend_update_transactions is not None:
@@ -1955,6 +1981,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_spend_update_transactions,
                     )
+                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("daily_spend_update_transactions", None)
 
                 if daily_team_spend_update_transactions is not None:
@@ -1964,6 +1991,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_team_spend_update_transactions,
                     )
+                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("daily_team_spend_update_transactions", None)
 
                 if daily_org_spend_update_transactions is not None:
@@ -1973,6 +2001,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_org_spend_update_transactions,
                     )
+                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("daily_org_spend_update_transactions", None)
 
                 if daily_end_user_spend_update_transactions is not None:
@@ -1981,6 +2010,9 @@ class DBSpendUpdateWriter:
                         prisma_client=prisma_client,
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_end_user_spend_update_transactions,
+                    )
+                    await _ack_spend_buffer_entries(
+                        self.redis_update_buffer, REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY
                     )
                 uncommitted.pop("daily_end_user_spend_update_transactions", None)
 
@@ -1991,6 +2023,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_agent_spend_update_transactions,
                     )
+                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("daily_agent_spend_update_transactions", None)
                 if window_spend_update_transactions is not None:
                     try:
@@ -2001,6 +2034,10 @@ class DBSpendUpdateWriter:
                     except Exception as e:
                         if not db_write_failure_is_requeue_safe(e):
                             uncommitted.pop("window_spend_update_transactions", None)
+                            await _ack_spend_buffer_entries(
+                                self.redis_update_buffer,
+                                REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY,
+                            )
                             spend_log_error(
                                 "Spend tracking - dropped %d budget window increments: the failed statement may have "
                                 "applied or the database refused the data, so re-sending it is not safe. Error: %s",
@@ -2009,6 +2046,7 @@ class DBSpendUpdateWriter:
                                 exc=e,
                             )
                         raise
+                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("window_spend_update_transactions", None)
             except Exception as e:
                 spend_log_error(
@@ -2317,6 +2355,9 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         rollup_transactions=rollup_transactions,
                     )
+                    await _ack_spend_buffer_entries(
+                        self.redis_update_buffer, REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY
+                    )
             except Exception as e:
                 spend_log_error(
                     "Spend tracking - failed to commit model performance rollup updates from Redis to DB. "
@@ -2360,6 +2401,7 @@ class DBSpendUpdateWriter:
         )
         try:
             await asyncio.shield(commit_task)
+            await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
         except BaseException:  # noqa: BLE001  # a cancel must restore the drained rows before its rollback returns
             if commit_started.is_set():
                 _track_interrupted_commit(
@@ -2419,7 +2461,8 @@ class DBSpendUpdateWriter:
 
     async def _restore_team_member_spend_to_redis(self, spend_by_member_key: Mapping[str, float]) -> None:
         await self.redis_update_buffer.restore_transactions_to_redis(
-            db_spend_update_transactions=_team_member_only_transactions(spend_by_member_key)
+            db_spend_update_transactions=_team_member_only_transactions(spend_by_member_key),
+            replace_pending=False,
         )
 
     async def _write_team_member_spend_with_retries(
@@ -3140,7 +3183,7 @@ class DBSpendUpdateWriter:
         n_retry_times: int,
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
-        rollup_transactions: Dict[str, ModelPerformanceRollupTransaction],
+        rollup_transactions: dict[str, ModelPerformanceRollupTransaction],
     ) -> None:
         """
         Batch upsert model performance rollup transactions into
@@ -3544,7 +3587,7 @@ class DBSpendUpdateWriter:
         # the true peak. So the start bucket gets the +1; if the end falls in a
         # different minute that minute bucket gets a dedicated -1 (a
         # request_count=0 transaction, since metrics live in the start bucket).
-        end_dt: Optional[datetime] = None
+        end_dt: datetime | None = None
         if end_time is not None:
             if isinstance(end_time, datetime):
                 end_dt = end_time

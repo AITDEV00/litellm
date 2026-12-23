@@ -95,6 +95,13 @@ _DEV_ONLY_ENV_VARS: Final = frozenset(
         # limits, pod locks, and transaction buffers out of prod's keyspace.
         "REDIS_DB",
         "HAMSA_API_KEY",
+        # The collector sidecar is dev-only until prod opt-in, so its producer
+        # settings exist only on the dev gateway.
+        "LITELLM_COLLECTOR_ENABLED",
+        "LITELLM_COLLECTOR_ADDRESS",
+        "LITELLM_COLLECTOR_BUFFER_SIZE",
+        "LITELLM_COLLECTOR_ON_UNAVAILABLE",
+        "LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS",
     }
 )
 
@@ -368,13 +375,18 @@ def test_deployment_image_and_probe_shape_match(prod: dict[str, dict], dev: dict
         f"dev image must run the -dev channel tag, got {dev_tag!r}. "
         "The bare branch tag is not a channel; publishing it must stay impossible."
     )
-    assert prod_container.get("volumeMounts") == dev_container.get("volumeMounts"), (
-        "the two Deployments must mount the same volumes at the same paths"
+    dev_mounts = [
+        mount for mount in dev_container.get("volumeMounts", []) if mount.get("name") != "collector-socket"
+    ]
+    assert prod_container.get("volumeMounts") == dev_mounts, (
+        "the two Deployments must mount the same volumes at the same paths bar the dev-only collector socket"
     )
 
     prod_volumes = {v["name"]: v for v in prod["Deployment/litellm-proxy"]["spec"]["template"]["spec"]["volumes"]}
     dev_volumes = {
-        v["name"]: v for v in dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"]["spec"]["template"]["spec"]["volumes"]
+        v["name"]: v
+        for v in dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"]["spec"]["template"]["spec"]["volumes"]
+        if v["name"] != "collector-socket"
     }
     assert set(prod_volumes) == set(dev_volumes), "the two Deployments must declare the same volume names"
 
@@ -597,3 +609,52 @@ def test_dev_and_prod_database_urls_target_different_hosts(prod: dict[str, dict]
     assert key == "host", f"dev DATABASE_HOST must read the Secret's `host` key, got {key!r}"
     assert prod_host != f"{_DEV_CNPG_SECRET}", "prod must not point at the dev cluster"
     assert _DEV_DB_HOST not in prod_url, f"prod DATABASE_URL points at the dev host {_DEV_DB_HOST!r}: {prod_url!r}"
+
+
+def _container_named(doc: dict, name: str) -> dict:
+    return next(
+        container for container in doc["spec"]["template"]["spec"]["containers"] if container["name"] == name
+    )
+
+
+def _env_sources_for(doc: dict, container_name: str) -> dict[str, object]:
+    """Map one container's env vars to where their values come from."""
+    out: dict[str, object] = {}
+    for entry in _container_named(doc, container_name).get("env", []):
+        value_from = entry.get("valueFrom") or {}
+        if "secretKeyRef" in value_from:
+            ref = value_from["secretKeyRef"]
+            out[entry["name"]] = ("secret", ref["name"], ref["key"])
+        elif "configMapKeyRef" in value_from:
+            ref = value_from["configMapKeyRef"]
+            out[entry["name"]] = ("configmap", ref["name"], ref["key"])
+        else:
+            out[entry["name"]] = ("value", entry.get("value"))
+    return out
+
+
+def test_collector_sidecar_is_dev_only(prod: dict[str, dict], dev: dict[str, dict]) -> None:
+    """The collector sidecar is scoped to dev; prod must not gain a collector container."""
+    prod_names = {
+        container["name"] for container in prod["Deployment/litellm-proxy"]["spec"]["template"]["spec"]["containers"]
+    }
+    dev_deployment = dev["Deployment/litellm-proxy-dev"]
+    dev_names = {container["name"] for container in dev_deployment["spec"]["template"]["spec"]["containers"]}
+    assert "collector" not in prod_names
+    assert "collector" in dev_names
+    dev_collector = _container_named(dev_deployment, "collector")
+    dev_gateway = _container_named(dev_deployment, "litellm")
+    assert dev_collector["image"] == dev_gateway["image"]
+
+
+def test_dev_collector_env_matches_gateway_env(dev: dict[str, dict]) -> None:
+    """The dev collector must never see a different DB, Redis, or secret source than the dev gateway."""
+    deployment = dev["Deployment/litellm-proxy-dev"]
+    gateway = _env_sources_for(deployment, "litellm")
+    collector = _env_sources_for(deployment, "collector")
+    assert set(collector) - set(gateway) == {"CONFIG_FILE_PATH", "LITELLM_JOB_ROLE"}
+    assert set(gateway) - set(collector) == set()
+    for key, source in gateway.items():
+        assert collector[key] == source, (
+            f"collector {key} differs from the gateway's source: {collector[key]} != {source}"
+        )

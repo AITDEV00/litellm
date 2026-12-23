@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Final, Literal, Optional, Union
 
@@ -107,6 +108,21 @@ class RedisPipelineLpopOperation(TypedDict):
 
     key: str
     count: int | None
+
+
+class RedisStreamAddOperation(TypedDict):
+    """
+    TypedDict for 1 Redis Stream XADD Operation
+    """
+
+    key: str
+    fields: ReadOnly[Mapping[str, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class RedisStreamEntry:
+    entry_id: str
+    payload: str
 
 
 DynamicCacheControl = TypedDict(

@@ -46,6 +46,8 @@ from litellm.types.caching import (
     RedisPipelineIncrementOperation,
     RedisPipelineLpopOperation,
     RedisPipelineRpushOperation,
+    RedisStreamAddOperation,
+    RedisStreamEntry,
 )
 from litellm.types.services import ServiceTypes
 
@@ -90,6 +92,56 @@ class _AsyncRedisCommands(Protocol):
     def rpush(self, name: str, *values: str | bytes | float) -> Awaitable[int]: ...
 
     def lpop(self, name: str, count: int | None = None) -> Awaitable[object]: ...
+
+    def xadd(
+        self,
+        name: str,
+        fields: Mapping[str, str],
+        maxlen: int | None = None,
+        approximate: bool = True,
+    ) -> Awaitable[object]: ...
+
+    def xlen(self, name: str) -> Awaitable[int]: ...
+
+    def xgroup_create(self, name: str, groupname: str, id: str = "0", mkstream: bool = True) -> Awaitable[object]: ...
+
+    def xreadgroup(
+        self,
+        groupname: str,
+        consumername: str,
+        streams: Mapping[str, str],
+        count: int | None = None,
+    ) -> Awaitable[object]: ...
+
+    def xack(self, name: str, groupname: str, *ids: str) -> Awaitable[int]: ...
+
+    def xautoclaim(
+        self,
+        name: str,
+        groupname: str,
+        consumername: str,
+        min_idle_time: int | None,
+        start_id: str = "0-0",
+        count: int | None = None,
+    ) -> Awaitable[object]: ...
+
+    def xpending_range(
+        self,
+        name: str,
+        groupname: str,
+        min: str,
+        max: str,
+        count: int,
+    ) -> Awaitable[object]: ...
+
+    def xclaim(
+        self,
+        name: str,
+        groupname: str,
+        consumername: str,
+        min_idle_time: int,
+        message_ids: Sequence[str],
+    ) -> Awaitable[object]: ...
 
     def pipeline(self, transaction: bool = True) -> "Pipeline[bytes]": ...
 
@@ -2510,3 +2562,249 @@ class RedisCache(BaseCache):
                 e,
             )
             raise e
+
+    @staticmethod
+    def _decode_stream_fields(fields: object) -> str | None:
+        if not isinstance(fields, Mapping):
+            return None
+        for key, value in fields.items():
+            if key in (b"payload", "payload"):
+                if isinstance(value, bytes):
+                    return value.decode("utf-8", errors="replace")
+                return str(value)
+        return None
+
+    @staticmethod
+    def _decode_stream_message(message: object) -> RedisStreamEntry | None:
+        if not isinstance(message, (tuple, list)) or len(message) < 2:
+            return None
+        raw_id, fields = message[0], message[1]
+        if raw_id is None:
+            return None
+        entry_id: Final = raw_id.decode("utf-8", errors="replace") if isinstance(raw_id, bytes) else str(raw_id)
+        payload: Final = RedisCache._decode_stream_fields(fields)
+        if payload is None:
+            return None
+        return RedisStreamEntry(entry_id=entry_id, payload=payload)
+
+    @staticmethod
+    def _decode_stream_messages(messages: object) -> tuple[RedisStreamEntry, ...]:
+        if not isinstance(messages, list):
+            return ()
+        decoded: Final = (RedisCache._decode_stream_message(message) for message in messages)
+        return tuple(entry for entry in decoded if entry is not None)
+
+    @staticmethod
+    def _decode_xreadgroup_response(response: object) -> tuple[RedisStreamEntry, ...]:
+        if not isinstance(response, list):
+            return ()
+        entries: Final[list[RedisStreamEntry]] = []
+        for stream_result in response:
+            if not isinstance(stream_result, (tuple, list)) or len(stream_result) < 2:
+                continue
+            entries.extend(RedisCache._decode_stream_messages(stream_result[1]))
+        return tuple(entries)
+
+    @_redis_circuit_breaker_guard
+    async def async_xadd_pipeline(
+        self,
+        xadd_list: Sequence[RedisStreamAddOperation],
+        max_len: int,
+    ) -> list[int]:
+        if len(xadd_list) == 0:
+            return []
+
+        _redis_client: Final = self._async_commands()
+        start_time: Final = time.time()
+        try:
+            async with _redis_client.pipeline(transaction=False) as pipe:
+                for xadd_op in xadd_list:
+                    key = self.check_and_fix_namespace(key=xadd_op["key"])
+                    pipe.xadd(key, xadd_op["fields"], maxlen=max_len, approximate=True)
+                for xadd_op in xadd_list:
+                    key = self.check_and_fix_namespace(key=xadd_op["key"])
+                    pipe.xlen(key)
+                results: Final = await pipe.execute()
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result
+            lengths: Final = [int(result) for result in results[len(xadd_list) :]]
+            asyncio.create_task(
+                self.service_logger_obj.async_service_success_hook(
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    call_type="async_xadd_pipeline",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            return lengths  # noqa: TRY300  # success return kept alongside the logging block
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            asyncio.create_task(
+                self.service_logger_obj.async_service_failure_hook(
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    error=e,
+                    call_type="async_xadd_pipeline",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XADD pipeline failed", e)
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_ensure_stream_consumer_group(self, key: str, group: str) -> bool:
+        from redis.exceptions import ResponseError
+
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        try:
+            await _redis_client.xgroup_create(namespaced_key, group, id="0", mkstream=True)
+            return True  # noqa: TRY300  # success return kept alongside the logging block
+        except ResponseError as e:
+            if "BUSYGROUP" in str(e):
+                return True
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XGROUP CREATE failed", e)
+            raise
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XGROUP CREATE failed", e)
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_xreadgroup(
+        self,
+        key: str,
+        group: str,
+        consumer: str,
+        count: int,
+        start_id: str = ">",
+    ) -> tuple[RedisStreamEntry, ...]:
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        try:
+            response: Final = await _redis_client.xreadgroup(
+                group,
+                consumer,
+                {namespaced_key: start_id},
+                count=count,
+            )
+            return self._decode_xreadgroup_response(response)
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XREADGROUP failed", e)
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_xack(self, key: str, group: str, entry_ids: Sequence[str]) -> int:
+        if len(entry_ids) == 0:
+            return 0
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        try:
+            acknowledged: Final = await _redis_client.xack(namespaced_key, group, *entry_ids)
+            return int(acknowledged or 0)
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XACK failed", e)
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_xautoclaim(
+        self,
+        key: str,
+        group: str,
+        consumer: str,
+        min_idle_ms: int,
+        count: int,
+    ) -> tuple[RedisStreamEntry, ...]:
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        try:
+            response: Final = await _redis_client.xautoclaim(
+                namespaced_key,
+                group,
+                consumer,
+                min_idle_time=min_idle_ms,
+                start_id="0-0",
+                count=count,
+            )
+            if not isinstance(response, (tuple, list)) or len(response) < 2:
+                return ()
+            return self._decode_stream_messages(response[1])
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XAUTOCLAIM failed", e)
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_xpending_ids(self, key: str, group: str, count: int) -> tuple[str, ...]:
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        try:
+            pending: Final = await _redis_client.xpending_range(
+                namespaced_key,
+                group,
+                min="-",
+                max="+",
+                count=count,
+            )
+            if not isinstance(pending, list):
+                return ()
+            ids: Final[list[str]] = []
+            for item in pending:
+                if not isinstance(item, Mapping):
+                    continue
+                raw_id: object = item.get("message_id")
+                if raw_id is None:
+                    continue
+                ids.append(raw_id.decode("utf-8", errors="replace") if isinstance(raw_id, bytes) else str(raw_id))
+            return tuple(ids)
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XPENDING failed", e)
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_xclaim(
+        self,
+        key: str,
+        group: str,
+        consumer: str,
+        min_idle_ms: int,
+        entry_ids: Sequence[str],
+    ) -> tuple[RedisStreamEntry, ...]:
+        if len(entry_ids) == 0:
+            return ()
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        try:
+            response: Final = await _redis_client.xclaim(
+                namespaced_key,
+                group,
+                consumer,
+                min_idle_time=min_idle_ms,
+                message_ids=tuple(entry_ids),
+            )
+            return self._decode_stream_messages(response)
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XCLAIM failed", e)
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_replace_stream_entries(
+        self,
+        key: str,
+        group: str,
+        entry_ids: Sequence[str],
+        payload: str,
+        max_len: int,
+    ) -> None:
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        try:
+            async with _redis_client.pipeline(transaction=True) as pipe:
+                pipe.xadd(namespaced_key, {"payload": payload}, maxlen=max_len, approximate=True)
+                if entry_ids:
+                    pipe.xack(namespaced_key, group, *entry_ids)
+                results: Final = await pipe.execute()
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache replace stream entries failed", e)
+            raise
