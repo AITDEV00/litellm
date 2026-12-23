@@ -97,7 +97,8 @@ on the LiteLLM response as `x-switchyard-decision-id` when the router emits it.
 A generic `stage_cascade_tiers` route can declare arbitrary tier IDs, targets,
 ranks, categories, vision constraints, descriptions, and judge-only flags
 without engine code changes. The legacy three-tier `stage_cascade` remains the
-compatibility path for the current `adeo/auto` config.
+compatibility path for the prod `adeo/auto` config and older pinned binaries;
+dev runs the four-tier `stage_cascade_tiers` route.
 
 ## Image requests route only to vision-capable leaves
 
