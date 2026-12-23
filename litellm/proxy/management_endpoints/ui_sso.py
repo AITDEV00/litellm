@@ -1400,9 +1400,9 @@ def generic_response_convertor(
         user_role=user_role,
         extra_fields=extra_fields,
         email_verified=read_email_verified(
-            cast(dict[str, object], response).get(
-                "email_verified"
-            )  # cast-ok: the IdP userinfo JSON object fastapi-sso hands back
+            cast(  # cast-ok: the IdP userinfo JSON object fastapi-sso hands back
+                dict[str, object], response
+            ).get("email_verified")
         ),
     )
 

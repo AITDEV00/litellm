@@ -115,7 +115,7 @@ class RedisStreamAddOperation(TypedDict):
     TypedDict for 1 Redis Stream XADD Operation
     """
 
-    key: str
+    key: ReadOnly[str]
     fields: ReadOnly[Mapping[str, str]]
 
 

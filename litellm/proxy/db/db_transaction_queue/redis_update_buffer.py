@@ -570,7 +570,9 @@ class RedisUpdateBuffer:
                     xadd_list=[
                         RedisStreamAddOperation(
                             key=op["key"],
-                            fields={"payload": cast(str, op["values"][0])},
+                            fields={"payload": cast(  # cast-ok: rpush values are typed object but always a str JSON payload
+                                str, op["values"][0]
+                            )},
                         )
                         for op in rpush_list
                     ],
@@ -770,7 +772,7 @@ class RedisUpdateBuffer:
             for op in rpush_list:
                 await self._restore_stream_transactions(
                     op["key"],
-                    cast(str, op["values"][0]),
+                    cast(str, op["values"][0]),  # cast-ok: rpush values are typed object but always a str
                     replace_pending=replace_pending,
                 )
             return

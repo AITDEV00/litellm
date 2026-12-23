@@ -2643,7 +2643,7 @@ class DBSpendUpdateWriter:
 
             # Invalidate cache for updated team memberships
             # This ensures budget checks read fresh spend data from the database
-            if updated_memberships and proxy_logging_obj is not None:
+            if updated_memberships and proxy_logging_obj is not None:  # pyright: ignore[reportUnnecessaryComparison]  # retained None guard
                 user_api_key_cache: Final = proxy_logging_obj.call_details.get("user_api_key_cache")
                 if user_api_key_cache is not None:
                     with service_target(AUTH_OBJECTS_TARGET):

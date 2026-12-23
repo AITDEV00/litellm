@@ -2567,22 +2567,22 @@ class RedisCache(BaseCache):
     def _decode_stream_fields(fields: object) -> str | None:
         if not isinstance(fields, Mapping):
             return None
-        for key, value in fields.items():
+        for key, value in fields.items():  # pyright: ignore[reportUnknownVariableType]  # stream fields come from raw Redis
             if key in (b"payload", "payload"):
                 if isinstance(value, bytes):
                     return value.decode("utf-8", errors="replace")
-                return str(value)
+                return str(value)  # pyright: ignore[reportUnknownArgumentType]  # untrusted field value
         return None
 
     @staticmethod
     def _decode_stream_message(message: object) -> RedisStreamEntry | None:
-        if not isinstance(message, (tuple, list)) or len(message) < 2:
+        if not isinstance(message, (tuple, list)) or len(message) < 2:  # pyright: ignore[reportUnknownArgumentType]  # untrusted Redis message
             return None
         raw_id, fields = message[0], message[1]
         if raw_id is None:
             return None
-        entry_id: Final = raw_id.decode("utf-8", errors="replace") if isinstance(raw_id, bytes) else str(raw_id)
-        payload: Final = RedisCache._decode_stream_fields(fields)
+        entry_id: Final = raw_id.decode("utf-8", errors="replace") if isinstance(raw_id, bytes) else str(raw_id)  # pyright: ignore[reportUnknownArgumentType]  # raw_id from untrusted message
+        payload: Final = RedisCache._decode_stream_fields(fields)  # pyright: ignore[reportUnknownArgumentType]  # fields from untrusted message
         if payload is None:
             return None
         return RedisStreamEntry(entry_id=entry_id, payload=payload)
@@ -2591,7 +2591,10 @@ class RedisCache(BaseCache):
     def _decode_stream_messages(messages: object) -> tuple[RedisStreamEntry, ...]:
         if not isinstance(messages, list):
             return ()
-        decoded: Final = (RedisCache._decode_stream_message(message) for message in messages)
+        decoded: Final = (
+            RedisCache._decode_stream_message(message)  # pyright: ignore[reportUnknownArgumentType]  # untrusted stream messages
+            for message in messages  # pyright: ignore[reportUnknownVariableType]  # untrusted stream messages
+        )
         return tuple(entry for entry in decoded if entry is not None)
 
     @staticmethod
@@ -2600,9 +2603,13 @@ class RedisCache(BaseCache):
             return ()
         entries: Final[list[RedisStreamEntry]] = []
         for stream_result in response:
-            if not isinstance(stream_result, (tuple, list)) or len(stream_result) < 2:
+            if not isinstance(stream_result, (tuple, list)) or len(stream_result) < 2:  # pyright: ignore[reportUnknownArgumentType]  # untrusted Redis response
                 continue
-            entries.extend(RedisCache._decode_stream_messages(stream_result[1]))
+            entries.extend(
+                RedisCache._decode_stream_messages(  # pyright: ignore[reportUnknownArgumentType]  # stream entry list from Redis
+                    stream_result[1]  # pyright: ignore[reportUnknownArgumentType]  # untrusted stream entry list
+                )
+            )
         return tuple(entries)
 
     @_redis_circuit_breaker_guard
@@ -2620,17 +2627,20 @@ class RedisCache(BaseCache):
             async with _redis_client.pipeline(transaction=False) as pipe:
                 for xadd_op in xadd_list:
                     key = self.check_and_fix_namespace(key=xadd_op["key"])
-                    pipe.xadd(key, xadd_op["fields"], maxlen=max_len, approximate=True)
+                    pipe.xadd(key, xadd_op["fields"], maxlen=max_len, approximate=True)  # pyright: ignore[reportUnknownMemberType]  # redis client methods lack stubs
                 for xadd_op in xadd_list:
                     key = self.check_and_fix_namespace(key=xadd_op["key"])
                     pipe.xlen(key)
-                results: Final = await pipe.execute()
-            for result in results:
+                results: Final = await pipe.execute()  # pyright: ignore[reportUnknownMemberType]  # redis client methods lack stubs
+            for result in results:  # pyright: ignore[reportUnknownVariableType]  # untyped pipe results
                 if isinstance(result, Exception):
                     raise result
-            lengths: Final = [int(result) for result in results[len(xadd_list) :]]
+            lengths: Final = [  # pyright: ignore[reportUnknownArgumentType]  # pipe results may be untyped
+                int(result)  # pyright: ignore[reportUnknownArgumentType]  # pipe results may be untyped
+                for result in results[len(xadd_list) :]
+            ]
             asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
+                self.service_logger_obj.async_service_success_hook(  # pyright: ignore[reportUnknownMemberType]  # service logger untyped
                     service=ServiceTypes.REDIS,
                     duration=time.time() - start_time,
                     call_type="async_xadd_pipeline",
@@ -2640,7 +2650,7 @@ class RedisCache(BaseCache):
             return lengths  # noqa: TRY300  # success return kept alongside the logging block
         except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
             asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
+                self.service_logger_obj.async_service_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # service logger untyped
                     service=ServiceTypes.REDIS,
                     duration=time.time() - start_time,
                     error=e,

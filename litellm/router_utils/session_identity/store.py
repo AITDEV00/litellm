@@ -134,7 +134,9 @@ class SessionIdentityStore:
     async def _raw_mget(client: _AsyncRedisClient, keys: Sequence[str]) -> Sequence[object] | None:
         cluster_mget: Final = getattr(client, "mget_nonatomic", None)
         if callable(cluster_mget):
-            return await cast("Callable[..., Awaitable[Sequence[object] | None]]", cluster_mget)(keys=keys)
+            return await cast(  # cast-ok: cluster client mget_nonatomic is looked up dynamically
+                "Callable[..., Awaitable[Sequence[object] | None]]", cluster_mget
+            )(keys=keys)
         return await client.mget(keys=keys)
 
     async def _write(self, cache_list: tuple[WriteEntry, ...]) -> None:
