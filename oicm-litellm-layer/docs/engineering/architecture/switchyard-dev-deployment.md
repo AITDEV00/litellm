@@ -60,7 +60,8 @@ separate surface from Kimi's per-turn reasoner role here.
 | Item | Value |
 | --- | --- |
 | Submodule | `vendor/switchyard`, URL `https://github.com/AITDEV00/Switchyard.git` (the fork; upstream has no `stage_cascade`) |
-| Pinned commit | `d508ac0d9e` on the fork's `jya0-switchyard-v1.108.21` branch (see `git submodule status vendor/switchyard` for the full SHA) |
+| Pinned commit | `394643e443` on the fork's `jya0-switchyard-v1.108.21` branch (implementation `d508ac0d9e` plus the pinned third-party reference recipe; see `git submodule status vendor/switchyard` for the full SHA) |
+| Reference recipe | `vendor/switchyard/references/third_party_repos.toml` pins each third-party repo the implementation uses; `vendor/switchyard/scripts/fetch_third_party_repos.py` checks them out |
 | Image | `.../mlops-serving/switchyard:v0.4.0-d508ac0@sha256:3c00d6b19cbfc1c122d73ae9196c5c1bf6bff188ee9c1b6f16ab3b85c5e5a69e` |
 | Namespace | `adeo-litellm` |
 | Service | `switchyard-dev` (ClusterIP, port 8800) |
