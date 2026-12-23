@@ -36,6 +36,13 @@ kubectl apply -k deploy/overlays/dev
 `--exclude` does not exist. `kubectl apply -f <dir>` silently skips non-YAML
 files. Use `-k` on the overlay.
 
+The base Deployment sets probe `timeoutSeconds: 5` and `failureThreshold: 5`
+on both readiness and liveness, plus `terminationGracePeriodSeconds: 120`.
+The Kubernetes defaults (1s timeout, 3 failures) killed the gateway pods when
+the Python event loop stalled >1s under streaming load (2026-12-23), causing
+503 outages; the 120s grace lets granian drain in-flight streams before
+SIGKILL.
+
 ### What the prod overlay manages (20 objects)
 
 ```

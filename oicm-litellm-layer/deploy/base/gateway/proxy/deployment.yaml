@@ -48,6 +48,9 @@ spec:
       labels:
         app: litellm-proxy
     spec:
+      # 120s lets granian drain hundreds of long SSE streams before SIGKILL.
+      # The previous 30s grace killed the container mid-drain (exit 137).
+      terminationGracePeriodSeconds: 120
       nodeSelector:
         kubernetes.io/hostname: adeo-gpu-03
       tolerations:
@@ -205,18 +208,25 @@ spec:
             - name: logo
               mountPath: /app/assets
               readOnly: true
+          # Probes must tolerate event-loop stalls >1s. Under streaming load a
+          # 1s probe timeout caused a liveness-kill loop and 503 outages
+          # (2026-12-23). 5s x 5 failures gives ~75s of tolerance before restart.
           readinessProbe:
             httpGet:
               path: /health/readiness
               port: http
             initialDelaySeconds: 30
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
           livenessProbe:
             httpGet:
               path: /health/liveliness
               port: http
             initialDelaySeconds: 60
             periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 5
           resources:
             requests:
               cpu: "500m"
