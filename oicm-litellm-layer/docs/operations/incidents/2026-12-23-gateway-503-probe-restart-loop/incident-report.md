@@ -221,6 +221,25 @@ The open questions in section 6 were resolved by the user:
 - Streaming accumulator and outbound JSON changes remain measurement-gated. The one-million concurrent stream data plane remains a separate custom workstream.
 - Build a new image and roll out dev only, with functional proof and 24-hour observation. Prod rollout is deferred per the dev-only instruction.
 
+### Audit blockers and next steps (2026-12-24)
+
+Live prod at 2026-12-24T07:08Z is degraded: `1/2` Ready, pod restarts at 14 and 13, liveness probe timeouts and exit code 137. Prod still runs the old `jya0-v1.108.33-prod` image and old env, with MemoryMonitor logging `prom_series` around 10k and `gc_objects` around 2M per worker. The branch fixes are not live there.
+
+The code-smell and test-solidity audit (report retained in the session workspace) found these open issues to fix before a prod rollout:
+
+- Spend-view migration is a no-op on existing same-owner views, so `Last30dModelsBySpend` never switches to `LiteLLM_DailyModelUsage`; fix replace semantics, regenerate the migration, and add an old-to-new real-Postgres test.
+- Redis stream mode defaults on while reusing legacy list keys; a rolling deploy or leftover list key can raise `WRONGTYPE` and strand entries. Default streams off or use distinct keys, with explicit migration.
+- XACK failures are swallowed and additive spend writes are not idempotent, so redelivery can double-apply spend; restore failures are swallowed before the original stream entry is acknowledged, losing contended team-member spend; team-member rows are marked committed before requeue succeeds.
+- Prod-rendered base/prod manifests still carry non-collector changes despite the dev-only instruction; resolve scope before any prod apply.
+- Prod Postgres reload-safe tuning includes postmaster-context `max_parallel_workers`; move it to the restart/backup window and correct the reload-safe wording.
+- PreStop drain hook is not tied to worker count or grace and can exit before long streams finish.
+- Session identity raw MGET/writes bypass the Redis circuit breaker; the chunk-size change has mixed-version rolling-deploy key risk.
+- Stream queue size uses `XLEN` retained history instead of pending backlog, `MAXLEN` can trim pending entries, and stream drain performs about 28 sequential Redis round trips per tick.
+- Rollup upsert errors are swallowed before stream ACK; several weak or skipped tests still need hardening, including real-Postgres view tests in a required gate.
+- Failure-spend counter stalls (`Spend counters for failure spend rows took over 1.0s`) and streaming/outbound JSON allocation work remain unchanged.
+
+Next steps: implement the audit fixes, build a new image, validate on dev under realistic worker count and load, observe for 24 hours, then request explicit prod approval. A separate prod channel image build may be prepared without touching the prod cluster or prod manifest pins.
+
 ## 9. Key references
 
 - Gateway manifests: `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml`, `deploy/overlays/{dev,prod}/gateway/{deployment.yaml,config.yaml}`, `deploy/base/gateway/config/litellm-config.yaml`, `deploy/prod/litellm-postgres-cluster.yaml`.

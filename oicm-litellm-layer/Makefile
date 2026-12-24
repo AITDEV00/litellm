@@ -128,6 +128,7 @@ REPO_PYTHON  ?= $(LITELLM_SRC_DIR)/.venv/bin/python
 OVERLAY_PROD := deploy/overlays/prod
 
 GATEWAY_MANIFEST := deploy/base/gateway/proxy/deployment.yaml
+GATEWAY_DEV_MANIFEST := deploy/overlays/dev/gateway/deployment.yaml
 GATEWAY_PROD_MANIFEST := deploy/overlays/prod/gateway/deployment.yaml
 GATEWAY_DEPLOYMENT_DEV  := litellm-proxy-dev
 GATEWAY_DEPLOYMENT_PROD := litellm-proxy
@@ -888,13 +889,11 @@ litellm-src-build-push-dev: litellm-src-build litellm-src-push-dev
 ## Build, then publish to the PROD channel. Pin and roll out separately.
 litellm-src-build-push-prod: litellm-src-build litellm-src-push-prod
 
-## Point the base gateway manifest, which the dev overlay builds on, at the dev
-## channel tag. No cluster access. This is the only pin target for dev because
-## the dev overlay inherits the base image and the parity test requires the
-## same repository on both.
+## Point the base gateway manifest, which the dev overlay builds on, and the
+## dev-only collector sidecar image at the dev channel tag. No cluster access.
 litellm-src-pin-dev:
-	@echo "Pinning $(LITELLM_SRC_HARBOR_IMG):$(LITELLM_SRC_DEV_CHANNEL_TAG) in $(GATEWAY_MANIFEST)"
-	$(call pin_image,$(LITELLM_SRC_HARBOR_IMG),$(LITELLM_SRC_DEV_CHANNEL_TAG),$(GATEWAY_MANIFEST))
+	@echo "Pinning $(LITELLM_SRC_HARBOR_IMG):$(LITELLM_SRC_DEV_CHANNEL_TAG) in $(GATEWAY_MANIFEST) and $(GATEWAY_DEV_MANIFEST)"
+	$(call pin_image,$(LITELLM_SRC_HARBOR_IMG),$(LITELLM_SRC_DEV_CHANNEL_TAG),$(GATEWAY_MANIFEST) $(GATEWAY_DEV_MANIFEST))
 
 ## Pin the prod overlay at the prod channel tag plus its registry manifest
 ## digest. No cluster access; roll out with litellm-src-deploy-prod or
