@@ -68,7 +68,7 @@ spec:
       logging_collector: "on"
       maintenance_work_mem: 512MB
       max_connections: "100"
-      max_parallel_workers: "8"
+      # max_parallel_workers is postmaster-context; defer to the planned restart window.
       max_parallel_workers_per_gather: "2"
       max_wal_size: 4GB
       shared_buffers: 128MB
