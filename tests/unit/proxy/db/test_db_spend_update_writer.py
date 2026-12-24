@@ -12,8 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
-
-from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
 from prisma.errors import DataError as PrismaDataError
 from prisma.errors import RawQueryError
 from redis.exceptions import DataError
@@ -21,11 +19,21 @@ from redis.exceptions import DataError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes
-from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
+from litellm.constants import (
+    REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,
+    REDIS_UPDATE_BUFFER_KEY,
+    SPEND_ROLLUP_LOCK_TIMEOUT_MS,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
+from litellm.proxy._types import (
+    DailyTagSpendTransaction,
+    Litellm_EntityType,
+    ModelPerformanceRollupTransaction,
+    SpendUpdateQueueItem,
+)
 from litellm.proxy.db.db_spend_update_writer import (
     _TEAM_ADVISORY_TRY_LOCK_SQL,
     _TEAM_MEMBER_SPEND_SQL,
@@ -46,6 +54,7 @@ from litellm.proxy.spend_tracking.spend_event import (
     decode_spend_event,
     spend_event_callback_args,
 )
+from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
 from litellm.types.utils import ModelResponse
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
@@ -5699,3 +5708,356 @@ async def test_update_database_conforms_post_logging_payload_overrides() -> None
     assert queued_row["spend"] == 0
     assert queued_row["team_id"] is None
     assert queued_row["organization_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_ack_failure_after_commit_does_not_restore_committed_category_but_restores_others():
+    db_writer: Final = DBSpendUpdateWriter()
+    daily_user: Final = {"user_key1": {"spend": 1.5, "api_requests": 1}}
+    daily_team: Final = {"team_key1": {"spend": 2.0, "api_requests": 1}}
+    mock_redis_update_buffer: Final = AsyncMock()
+    mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
+        return_value=(None, daily_user, daily_team, None, None, None, None)
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=Exception("xack failed"))
+    db_writer.redis_update_buffer = mock_redis_update_buffer
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
+
+    with patch.object(DBSpendUpdateWriter, "update_daily_user_spend", new=AsyncMock()):
+        await db_writer._commit_spend_updates_to_db_with_redis(
+            prisma_client=MagicMock(),
+            n_retry_times=0,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    mock_redis_update_buffer.ack_spend_buffer_entries.assert_awaited_once_with(REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY)
+    mock_redis_update_buffer.restore_transactions_to_redis.assert_awaited_once_with(
+        daily_team_spend_update_transactions=daily_team
+    )
+    db_writer.pod_lock_manager.release_lock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_spend_buffer_entries_are_acked_only_after_their_commit_returns():
+    db_writer: Final = DBSpendUpdateWriter()
+    events: Final[list[tuple[str, object]]] = []
+    daily_user: Final = {"user_key1": {"spend": 1.5, "api_requests": 1}}
+    mock_redis_update_buffer: Final = AsyncMock()
+    mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
+        return_value=(None, daily_user, None, None, None, None, None)
+    )
+
+    async def record_ack(*redis_keys: str) -> None:
+        events.append(("ack", redis_keys))
+
+    async def commit_daily_user(**kwargs: object) -> None:
+        _ = kwargs
+        events.append(("commit", None))
+
+    mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=record_ack)
+    db_writer.redis_update_buffer = mock_redis_update_buffer
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
+
+    with patch.object(DBSpendUpdateWriter, "update_daily_user_spend", new=AsyncMock(side_effect=commit_daily_user)):
+        await db_writer._commit_spend_updates_to_db_with_redis(
+            prisma_client=MagicMock(),
+            n_retry_times=0,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert events == [
+        ("commit", None),
+        ("ack", (REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ack_is_called_for_all_committed_spend_tables_even_when_post_commit_step_fails_and_ack_raises():
+    db_writer: Final = DBSpendUpdateWriter()
+    db_spend: Final = _empty_spend_transactions(project_list_transactions={"p1": 0.5})
+    mock_redis_update_buffer: Final = AsyncMock()
+    mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
+        return_value=(db_spend, None, None, None, None, None, None)
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=Exception("xack failed"))
+    db_writer.redis_update_buffer = mock_redis_update_buffer
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
+
+    user_api_key_cache: Final = MagicMock()
+    user_api_key_cache.async_delete_cache = AsyncMock(side_effect=ConnectionError("redis down"))
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.call_details = {"user_api_key_cache": user_api_key_cache}
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db = MagicMock()
+    mock_prisma_client.db.tx = MagicMock(return_value=_good_tx(MagicMock()))
+
+    await db_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=mock_prisma_client,
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+    mock_redis_update_buffer.ack_spend_buffer_entries.assert_awaited_once_with(REDIS_UPDATE_BUFFER_KEY)
+    mock_redis_update_buffer.restore_transactions_to_redis.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_contended_team_member_requeue_failure_withholds_table_commit():
+    db_writer: Final = DBSpendUpdateWriter()
+    mock_transaction, mock_prisma_client = _team_member_flush_fixtures()
+
+    async def try_lock(_query: str, team_id: str):
+        return [{"locked": team_id != "eng-b"}]
+
+    mock_transaction.query_raw = AsyncMock(side_effect=try_lock)
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.call_details.get = MagicMock(return_value=None)
+    requeue_contended: Final = AsyncMock(side_effect=Exception("redis restore failed"))
+    on_table_committed: Final = MagicMock()
+
+    with pytest.raises(Exception, match="redis restore failed"):
+        await db_writer._commit_spend_updates_to_db(
+            prisma_client=mock_prisma_client,
+            n_retry_times=0,
+            proxy_logging_obj=mock_proxy_logging,
+            db_spend_update_transactions=_team_member_only_transactions(
+                {
+                    "team_id::eng::user_id::user_x": 0.3,
+                    "team_id::eng-b::user_id::user_x": 0.4,
+                }
+            ),
+            on_table_committed=on_table_committed,
+            on_team_member_spend_contended=requeue_contended,
+        )
+
+    requeue_contended.assert_awaited_once_with({"team_id::eng-b::user_id::user_x": 0.4})
+    assert call("team_member_list_transactions") not in on_table_committed.call_args_list
+
+
+@pytest.mark.asyncio
+async def test_contended_team_member_requeue_failure_withholds_ack_and_restores_team_member_rows():
+    db_writer: Final = DBSpendUpdateWriter()
+    db_spend: Final = _team_member_only_transactions(
+        {
+            "team_id::eng::user_id::u1": 0.25,
+            "team_id::finance::user_id::u1": 0.5,
+        }
+    )
+    mock_redis_update_buffer: Final = AsyncMock()
+    mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
+        return_value=(db_spend, None, None, None, None, None, None)
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock(side_effect=[Exception("restore failed"), None])
+    mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock()
+    db_writer.redis_update_buffer = mock_redis_update_buffer
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
+
+    mock_transaction: Final = AsyncMock()
+    mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
+    mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.execute_raw = AsyncMock(return_value=1)
+    mock_transaction.query_raw = AsyncMock(side_effect=lambda _query, team_id: [{"locked": team_id != "finance"}])
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db = MagicMock()
+    mock_prisma_client.db.tx = MagicMock(return_value=mock_transaction)
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.call_details.get = MagicMock(return_value=None)
+
+    await db_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=mock_prisma_client,
+        n_retry_times=0,
+        proxy_logging_obj=mock_proxy_logging,
+    )
+
+    mock_redis_update_buffer.ack_spend_buffer_entries.assert_not_awaited()
+    assert mock_redis_update_buffer.restore_transactions_to_redis.await_count == 2
+    first_restore: Final = mock_redis_update_buffer.restore_transactions_to_redis.await_args_list[0].kwargs
+    assert first_restore["db_spend_update_transactions"]["team_member_list_transactions"] == {
+        "team_id::finance::user_id::u1": 0.5
+    }
+    assert first_restore["replace_pending"] is False
+    second_restore: Final = mock_redis_update_buffer.restore_transactions_to_redis.await_args_list[1].kwargs
+    restored_spend: Final = second_restore["db_spend_update_transactions"]
+    assert restored_spend["team_member_list_transactions"] == {"team_id::finance::user_id::u1": 0.5}
+    assert all(not value for field, value in restored_spend.items() if field != "team_member_list_transactions")
+    db_writer.pod_lock_manager.release_lock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_contended_team_member_requeue_success_marks_table_committed_and_acks():
+    db_writer: Final = DBSpendUpdateWriter()
+    db_spend: Final = _team_member_only_transactions(
+        {
+            "team_id::eng::user_id::u1": 0.25,
+            "team_id::finance::user_id::u1": 0.5,
+        }
+    )
+    mock_redis_update_buffer: Final = AsyncMock()
+    mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
+        return_value=(db_spend, None, None, None, None, None, None)
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock()
+    db_writer.redis_update_buffer = mock_redis_update_buffer
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
+
+    mock_transaction: Final = AsyncMock()
+    mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
+    mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.execute_raw = AsyncMock(return_value=1)
+    mock_transaction.query_raw = AsyncMock(side_effect=lambda _query, team_id: [{"locked": team_id != "finance"}])
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db = MagicMock()
+    mock_prisma_client.db.tx = MagicMock(return_value=mock_transaction)
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.call_details.get = MagicMock(return_value=None)
+
+    await db_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=mock_prisma_client,
+        n_retry_times=0,
+        proxy_logging_obj=mock_proxy_logging,
+    )
+
+    mock_redis_update_buffer.restore_transactions_to_redis.assert_awaited_once()
+    restore_kwargs: Final = mock_redis_update_buffer.restore_transactions_to_redis.call_args.kwargs
+    restored_spend: Final = restore_kwargs["db_spend_update_transactions"]
+    assert restored_spend["team_member_list_transactions"] == {"team_id::finance::user_id::u1": 0.5}
+    assert all(value is None for field, value in restored_spend.items() if field != "team_member_list_transactions")
+    assert restore_kwargs["replace_pending"] is False
+    mock_redis_update_buffer.ack_spend_buffer_entries.assert_awaited_once_with(REDIS_UPDATE_BUFFER_KEY)
+
+
+def _rollup_transaction() -> ModelPerformanceRollupTransaction:
+    return ModelPerformanceRollupTransaction(
+        model_group="gpt-4o",
+        bucket_start="2026-08-11T00:00:00+00:00",
+        request_count=1,
+        completion_tokens=2,
+        throughput_tokens_sum=3.0,
+        ttft_seconds_sum=0.1,
+        ttft_seconds_sum_sq=0.01,
+        ttft_seconds_min=0.1,
+        ttft_seconds_max=0.1,
+        ttft_histogram_edges=[0.0, float("inf")],
+        ttft_histogram_counts=[0, 1],
+        starts=1,
+        ends=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_model_performance_rollup_raises_after_final_retry_failure(monkeypatch):
+    sleep_mock: Final = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.db.db_spend_update_writer.asyncio.sleep", sleep_mock)
+    upsert_mock: Final = AsyncMock(side_effect=Exception("dashboard down"))
+    monkeypatch.setattr("litellm.proxy.db.db_spend_update_writer._execute_rollup_upsert", upsert_mock)
+    rollup_transactions: Final = {"gpt-4o::2026-08-11T00:00:00": _rollup_transaction()}
+
+    with pytest.raises(Exception, match="dashboard down"):
+        await DBSpendUpdateWriter.update_model_performance_rollup(
+            n_retry_times=2,
+            prisma_client=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+            rollup_transactions=rollup_transactions,
+        )
+
+    assert upsert_mock.await_count == 3
+    assert sleep_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_model_performance_rollup_redis_db_failure_restores_drained_transactions_without_ack():
+    db_writer: Final = DBSpendUpdateWriter()
+    rollup_transactions: Final = {"gpt-4o::2026-08-11T00:00:00": _rollup_transaction()}
+    mock_redis_update_buffer: Final = AsyncMock()
+    mock_redis_update_buffer.get_all_model_performance_rollup_transactions_from_redis_buffer = AsyncMock(
+        return_value=rollup_transactions
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock()
+    db_writer.redis_update_buffer = mock_redis_update_buffer
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
+
+    with patch.object(
+        DBSpendUpdateWriter,
+        "update_model_performance_rollup",
+        new=AsyncMock(side_effect=Exception("dashboard down")),
+    ):
+        await db_writer._commit_model_performance_rollup_to_db_with_redis(
+            prisma_client=MagicMock(),
+            n_retry_times=0,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    mock_redis_update_buffer.restore_transactions_to_redis.assert_awaited_once_with(
+        model_performance_rollup_transactions=rollup_transactions
+    )
+    mock_redis_update_buffer.ack_spend_buffer_entries.assert_not_awaited()
+    db_writer.pod_lock_manager.release_lock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_model_performance_rollup_redis_ack_failure_does_not_restore_committed_transactions():
+    db_writer: Final = DBSpendUpdateWriter()
+    rollup_transactions: Final = {"gpt-4o::2026-08-11T00:00:00": _rollup_transaction()}
+    mock_redis_update_buffer: Final = AsyncMock()
+    mock_redis_update_buffer.get_all_model_performance_rollup_transactions_from_redis_buffer = AsyncMock(
+        return_value=rollup_transactions
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=Exception("xack failed"))
+    db_writer.redis_update_buffer = mock_redis_update_buffer
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db_writer.pod_lock_manager.release_lock = AsyncMock()
+
+    with patch.object(DBSpendUpdateWriter, "update_model_performance_rollup", new=AsyncMock()):
+        await db_writer._commit_model_performance_rollup_to_db_with_redis(
+            prisma_client=MagicMock(),
+            n_retry_times=0,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    mock_redis_update_buffer.ack_spend_buffer_entries.assert_awaited_once_with(
+        REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tag_ack_failure_after_commit_retries_ack_without_restoring_committed_rows():
+    db_writer: Final = DBSpendUpdateWriter()
+    drained: Final = {"key-a": cast(DailyTagSpendTransaction, _daily_entity_txn("tag"))}
+    mock_redis_update_buffer: Final = MagicMock()
+    mock_redis_update_buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer = AsyncMock(
+        return_value=drained
+    )
+    mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=Exception("xack failed"))
+    db_writer.redis_update_buffer = cast(RedisUpdateBuffer, mock_redis_update_buffer)
+    db = _DailySpendFakeDB(failing_table=None)
+
+    with pytest.raises(Exception, match="xack failed"):
+        await db_writer._drain_and_commit_daily_tag_spend_from_redis(
+            prisma_client=_WindowSpendFakePrisma(db),
+            n_retry_times=0,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert mock_redis_update_buffer.ack_spend_buffer_entries.await_count == 2
+    mock_redis_update_buffer.restore_transactions_to_redis.assert_not_awaited()
+    assert len(_daily_upserts(db, "LiteLLM_DailyTagSpend")) == 1

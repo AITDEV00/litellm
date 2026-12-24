@@ -1,6 +1,7 @@
 import json
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Final
+from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,20 +11,34 @@ from redis.exceptions import RedisError
 from litellm._service_logger import ServiceLogging
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreaker
 from litellm.constants import (
+    REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,
     REDIS_SPEND_UPDATE_STREAM_GROUP,
     REDIS_UPDATE_BUFFER_KEY,
 )
-from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, ModelPerformanceRollupTransaction
+from litellm.proxy._types import (
+    BaseDailySpendTransaction,
+    DailyTagSpendTransaction,
+    DBSpendUpdateTransactions,
+    Litellm_EntityType,
+    ModelPerformanceRollupTransaction,
+)
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.model_performance_rollup_update_queue import (
     ModelPerformanceRollupUpdateQueue,
     ttft_histogram_edges,
 )
-from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
+from litellm.proxy.db.db_transaction_queue.redis_update_buffer import (
+    _PIPELINE_SPEND_BUFFER_KEYS,
+    RedisUpdateBuffer,
+)
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import WindowSpendUpdateQueue
 from litellm.proxy.proxy_server import ProxyStartupEvent
+from litellm.types.caching import RedisStreamAddOperation, RedisStreamEntry
+
+_UPDATE_STREAM_KEY: Final = f"{REDIS_UPDATE_BUFFER_KEY}:stream"
 
 
 @pytest.fixture
@@ -410,15 +425,14 @@ async def test_restore_transactions_to_redis_noop_when_empty(redis_update_buffer
 
 
 @pytest.mark.asyncio
-async def test_restore_transactions_to_redis_swallows_redis_error(redis_update_buffer, mock_redis_cache):
-    """A Redis failure during restore must not propagate to the caller's finally block."""
-    from redis.exceptions import RedisError
-
+async def test_restore_transactions_to_redis_propagates_redis_error(redis_update_buffer, mock_redis_cache):
+    """A Redis failure during restore must propagate so callers know transactions were not restored."""
     mock_redis_cache.async_rpush_pipeline = AsyncMock(side_effect=RedisError("redis down"))
 
-    await redis_update_buffer.restore_transactions_to_redis(
-        db_spend_update_transactions={"key_list_transactions": {"key1": 1.0}},
-    )
+    with pytest.raises(RedisError):
+        await redis_update_buffer.restore_transactions_to_redis(
+            db_spend_update_transactions={"key_list_transactions": {"key1": 1.0}},
+        )
 
     mock_redis_cache.async_rpush_pipeline.assert_called_once()
 
@@ -857,13 +871,13 @@ class _DurableRedisCache(RedisCache):
         return self._injected_client
 
 
-async def _store_one_key_spend(buffer: RedisUpdateBuffer) -> None:
+async def _store_key_spend(buffer: RedisUpdateBuffer, entity_id: str, response_cost: float) -> None:
     spend_queue: Final = SpendUpdateQueue()
     await spend_queue.add_update(
         {
             "entity_type": Litellm_EntityType.KEY,
-            "entity_id": "key-stream-1",
-            "response_cost": 1.5,
+            "entity_id": entity_id,
+            "response_cost": response_cost,
         }
     )
     empty: Final = DailySpendUpdateQueue()
@@ -878,6 +892,22 @@ async def _store_one_key_spend(buffer: RedisUpdateBuffer) -> None:
     )
 
 
+async def _store_one_key_spend(buffer: RedisUpdateBuffer) -> None:
+    await _store_key_spend(buffer, "key-stream-1", 1.5)
+
+
+async def _pending_stream_ids(client: FakeAsyncRedis, key: str) -> tuple[str, ...]:
+    cache: Final = _DurableRedisCache(client)
+    return await cache.async_xpending_ids(key, REDIS_SPEND_UPDATE_STREAM_GROUP, 10)
+
+
+async def _key_type(client: FakeAsyncRedis, key: str) -> bytes:
+    return cast(  # cast-ok: fakeredis stubs return untyped bytes
+        bytes,
+        await client.type(key),  # pyright: ignore[reportUnknownMemberType]  # fakeredis stubs lack typed type()
+    )
+
+
 @pytest.mark.asyncio
 async def test_durable_stream_keeps_entries_pending_until_acknowledged():
     """Draining a stream leaves entries pending; acknowledging them prevents redelivery."""
@@ -889,16 +919,12 @@ async def test_durable_stream_keeps_entries_pending_until_acknowledged():
 
     assert drained[0] is not None
     assert drained[0]["key_list_transactions"] == {"key-stream-1": 1.5}
-    pending_ids: Final = await client.xpending_range(
-        REDIS_UPDATE_BUFFER_KEY, REDIS_SPEND_UPDATE_STREAM_GROUP, "-", "+", count=10
-    )
+    pending_ids: Final = await _pending_stream_ids(client, _UPDATE_STREAM_KEY)
     assert len(pending_ids) == 1
 
     await buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
 
-    assert (
-        await client.xpending_range(REDIS_UPDATE_BUFFER_KEY, REDIS_SPEND_UPDATE_STREAM_GROUP, "-", "+", count=10) == []
-    )
+    assert await _pending_stream_ids(client, _UPDATE_STREAM_KEY) == ()
     redrained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
     assert redrained == (None, None, None, None, None, None, None)
 
@@ -974,9 +1000,7 @@ async def test_restore_replaces_pending_stream_entry_without_duplicating():
 
     retried: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
     assert retried[0]["key_list_transactions"] == {"key-stream-1": 1.5}
-    pending_ids: Final = await client.xpending_range(
-        REDIS_UPDATE_BUFFER_KEY, REDIS_SPEND_UPDATE_STREAM_GROUP, "-", "+", count=10
-    )
+    pending_ids: Final = await _pending_stream_ids(client, _UPDATE_STREAM_KEY)
     assert len(pending_ids) == 1
 
     await buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
@@ -1001,7 +1025,7 @@ async def test_durable_stream_falls_back_to_lists_when_disabled(monkeypatch):
     assert buffer.durable_streams_active() is False
     await _store_one_key_spend(buffer)
 
-    assert await client.type(REDIS_UPDATE_BUFFER_KEY) == b"list"
+    assert await _key_type(client, REDIS_UPDATE_BUFFER_KEY) == b"list"
     drained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
     assert drained[0]["key_list_transactions"] == {"key-stream-1": 1.5}
 
@@ -1025,13 +1049,7 @@ async def test_writer_acknowledges_stream_entry_only_after_the_db_commit_succeed
     pending_during_commit: list[int] = []
 
     async def commit_spend_updates(**_kwargs: object) -> None:
-        pending_during_commit.append(
-            len(
-                await client.xpending_range(
-                    REDIS_UPDATE_BUFFER_KEY, REDIS_SPEND_UPDATE_STREAM_GROUP, "-", "+", count=10
-                )
-            )
-        )
+        pending_during_commit.append(len(await _pending_stream_ids(client, _UPDATE_STREAM_KEY)))
 
     writer._commit_spend_updates_to_db = AsyncMock(side_effect=commit_spend_updates)
 
@@ -1042,9 +1060,7 @@ async def test_writer_acknowledges_stream_entry_only_after_the_db_commit_succeed
     )
 
     assert pending_during_commit == [1]
-    assert (
-        await client.xpending_range(REDIS_UPDATE_BUFFER_KEY, REDIS_SPEND_UPDATE_STREAM_GROUP, "-", "+", count=10) == []
-    )
+    assert await _pending_stream_ids(client, _UPDATE_STREAM_KEY) == ()
     next_leader: Final = RedisUpdateBuffer(redis_cache=_DurableRedisCache(client))
     assert await next_leader.get_all_transactions_from_redis_buffer_pipeline() == (
         None,
@@ -1055,3 +1071,348 @@ async def test_writer_acknowledges_stream_entry_only_after_the_db_commit_succeed
         None,
         None,
     )
+
+
+class _RecordingStreamKeysRedisCache(_DurableRedisCache):
+    def __init__(self, client: FakeAsyncRedis) -> None:
+        super().__init__(client)
+        self.recorded_stream_calls: tuple[tuple[str, str], ...] = ()
+
+    def _record(self, operation: str, key: str) -> None:
+        self.recorded_stream_calls = (*self.recorded_stream_calls, (operation, key))
+
+    async def async_xadd_pipeline(
+        self,
+        xadd_list: Sequence[RedisStreamAddOperation],
+        max_len: int,
+    ) -> list[int]:  # mutable-ok: override must match RedisCache.async_xadd_pipeline
+        for op in xadd_list:
+            self._record("xadd", op["key"])
+        return await super().async_xadd_pipeline(xadd_list, max_len)
+
+    async def async_ensure_stream_consumer_group(self, key: str, group: str) -> bool:
+        self._record("ensure_group", key)
+        return await super().async_ensure_stream_consumer_group(key, group)
+
+    async def async_xreadgroup(
+        self,
+        key: str,
+        group: str,
+        consumer: str,
+        count: int,
+        start_id: str = ">",
+    ) -> tuple[RedisStreamEntry, ...]:
+        self._record("xreadgroup", key)
+        return await super().async_xreadgroup(key, group, consumer, count, start_id=start_id)
+
+    async def async_xack(self, key: str, group: str, entry_ids: Sequence[str]) -> int:
+        self._record("xack", key)
+        return await super().async_xack(key, group, entry_ids)
+
+    async def async_xautoclaim(
+        self,
+        key: str,
+        group: str,
+        consumer: str,
+        min_idle_ms: int,
+        count: int,
+    ) -> tuple[RedisStreamEntry, ...]:
+        self._record("xautoclaim", key)
+        return await super().async_xautoclaim(key, group, consumer, min_idle_ms, count)
+
+    async def async_xpending_ids(self, key: str, group: str, count: int) -> tuple[str, ...]:
+        self._record("xpending_ids", key)
+        return await super().async_xpending_ids(key, group, count)
+
+    async def async_xclaim(
+        self,
+        key: str,
+        group: str,
+        consumer: str,
+        min_idle_ms: int,
+        entry_ids: Sequence[str],
+    ) -> tuple[RedisStreamEntry, ...]:
+        self._record("xclaim", key)
+        return await super().async_xclaim(key, group, consumer, min_idle_ms, entry_ids)
+
+    async def async_replace_stream_entries(
+        self,
+        key: str,
+        group: str,
+        entry_ids: Sequence[str],
+        payload: str,
+        max_len: int,
+    ) -> None:
+        self._record("replace", key)
+        await super().async_replace_stream_entries(key, group, entry_ids, payload, max_len)
+
+
+@pytest.mark.asyncio
+async def test_stream_mode_drains_legacy_list_and_stream_keys_pipeline():
+    """A rolling deploy can have list-writing pods and stream-writing pods at once."""
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    buffer: Final = RedisUpdateBuffer(redis_cache=_DurableRedisCache(client))
+    await _store_one_key_spend(buffer)
+    legacy_db_payload: Final = json.dumps({"key_list_transactions": {"legacy-key": 2.5}})
+    legacy_daily_payload: Final = json.dumps({"legacy-day": {"spend": 0.75, "api_requests": 1}})
+    await client.rpush(REDIS_UPDATE_BUFFER_KEY, legacy_db_payload)
+    await client.rpush(REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY, legacy_daily_payload)
+
+    assert await _key_type(client, REDIS_UPDATE_BUFFER_KEY) == b"list"
+    assert await _key_type(client, _UPDATE_STREAM_KEY) == b"stream"
+
+    drained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+
+    assert drained[0] is not None
+    assert drained[0]["key_list_transactions"] == {"key-stream-1": 1.5, "legacy-key": 2.5}
+    assert drained[1] is not None
+    assert drained[1]["legacy-day"]["spend"] == 0.75
+    assert await client.llen(REDIS_UPDATE_BUFFER_KEY) == 0
+    assert await client.llen(REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY) == 0
+    pending_ids: Final = await _pending_stream_ids(client, _UPDATE_STREAM_KEY)
+    assert len(pending_ids) == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_mode_drains_legacy_list_and_stream_keys_single_key():
+    """Single-key drains also combine stream payloads with leftover legacy list entries."""
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    buffer: Final = RedisUpdateBuffer(redis_cache=_DurableRedisCache(client))
+    await _store_one_key_spend(buffer)
+    legacy_payload: Final = json.dumps({"key_list_transactions": {"legacy-key": 2.5}})
+    await client.rpush(REDIS_UPDATE_BUFFER_KEY, legacy_payload)
+
+    drained: Final = await buffer.get_all_update_transactions_from_redis_buffer()
+
+    assert drained is not None
+    assert drained["key_list_transactions"] == {"key-stream-1": 1.5, "legacy-key": 2.5}
+    assert await client.llen(REDIS_UPDATE_BUFFER_KEY) == 0
+    pending_ids: Final = await _pending_stream_ids(client, _UPDATE_STREAM_KEY)
+    assert len(pending_ids) == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_operations_use_the_distinct_stream_key():
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    cache: Final = _RecordingStreamKeysRedisCache(client)
+    buffer: Final = RedisUpdateBuffer(redis_cache=cache)
+
+    await _store_one_key_spend(buffer)
+    first_drain: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert first_drain[0] is not None
+    await buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
+    await _store_one_key_spend(buffer)
+    second_drain: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert second_drain[0] is not None
+    await buffer.restore_transactions_to_redis(db_spend_update_transactions=second_drain[0])
+
+    recorded_keys: Final = {key for _operation, key in cache.recorded_stream_calls}
+    recorded_operations: Final = {operation for operation, _key in cache.recorded_stream_calls}
+    assert recorded_keys == {f"{key}:stream" for key in _PIPELINE_SPEND_BUFFER_KEYS}
+    assert REDIS_UPDATE_BUFFER_KEY not in recorded_keys
+    assert {
+        "ensure_group",
+        "xadd",
+        "xreadgroup",
+        "xautoclaim",
+        "xack",
+        "replace",
+    }.issubset(recorded_operations)
+    assert await _key_type(client, REDIS_UPDATE_BUFFER_KEY) == b"none"
+    assert await _key_type(client, _UPDATE_STREAM_KEY) == b"stream"
+
+
+@pytest.mark.asyncio
+async def test_failed_xack_raises_and_committed_entries_are_not_reapplied():
+    """After a failed XACK the committed entry is filtered until a later XACK succeeds."""
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    cache: Final = _DurableRedisCache(client)
+    buffer: Final = RedisUpdateBuffer(redis_cache=cache)
+    await _store_one_key_spend(buffer)
+    drained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert drained[0] is not None
+
+    original_xack: Final = cache.async_xack
+    cache.async_xack = AsyncMock(side_effect=RedisError("xack down"))
+    with pytest.raises(RedisError):
+        await buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
+
+    not_reapplied: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert not_reapplied == (None, None, None, None, None, None, None)
+    pending_ids: Final = await _pending_stream_ids(client, _UPDATE_STREAM_KEY)
+    assert len(pending_ids) == 1
+
+    cache.async_xack = original_xack
+    retried: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert retried == (None, None, None, None, None, None, None)
+    assert await _pending_stream_ids(client, _UPDATE_STREAM_KEY) == ()
+
+    await _store_key_spend(buffer, "key-new", 0.25)
+    after_retry: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert after_retry[0] is not None
+    assert after_retry[0]["key_list_transactions"] == {"key-new": 0.25}
+    await buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
+    assert await buffer.get_all_transactions_from_redis_buffer_pipeline() == (
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_new_uncommitted_entries_drain_while_committed_entry_is_filtered():
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    cache: Final = _DurableRedisCache(client)
+    buffer: Final = RedisUpdateBuffer(redis_cache=cache)
+    await _store_one_key_spend(buffer)
+    drained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert drained[0] is not None
+
+    cache.async_xack = AsyncMock(side_effect=RedisError("xack down"))
+    with pytest.raises(RedisError):
+        await buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
+
+    await _store_key_spend(buffer, "key-new", 0.25)
+    while_committed_filtered: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert while_committed_filtered[0] is not None
+    assert while_committed_filtered[0]["key_list_transactions"] == {"key-new": 0.25}
+
+
+@pytest.mark.asyncio
+async def test_committed_marker_survives_process_crash_until_xack_succeeds(monkeypatch):
+    """A new consumer reclaiming an entry committed before an XACK failure must not reapply it."""
+    monkeypatch.setattr(
+        "litellm.proxy.db.db_transaction_queue.redis_update_buffer.REDIS_SPEND_UPDATE_STREAM_CLAIM_IDLE_MS",
+        0,
+    )
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    cache: Final = _DurableRedisCache(client)
+    buffer: Final = RedisUpdateBuffer(redis_cache=cache)
+    await _store_one_key_spend(buffer)
+    drained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert drained[0] is not None
+
+    original_xack: Final = cache.async_xack
+    cache.async_xack = AsyncMock(side_effect=RedisError("xack down"))
+    with pytest.raises(RedisError):
+        await buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
+    cache.async_xack = original_xack
+
+    crashed_leader: Final = RedisUpdateBuffer(redis_cache=_DurableRedisCache(client))
+    reclaimed: Final = await crashed_leader.get_all_transactions_from_redis_buffer_pipeline()
+    assert reclaimed == (None, None, None, None, None, None, None)
+    assert await _pending_stream_ids(client, _UPDATE_STREAM_KEY) == ()
+
+
+@pytest.mark.asyncio
+async def test_restore_stream_replace_failure_raises_and_keeps_pending_entries():
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    cache: Final = _DurableRedisCache(client)
+    buffer: Final = RedisUpdateBuffer(redis_cache=cache)
+    await _store_one_key_spend(buffer)
+    drained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert drained[0] is not None
+
+    original_replace: Final = cache.async_replace_stream_entries
+    cache.async_replace_stream_entries = AsyncMock(side_effect=RedisError("replace down"))
+    with pytest.raises(RedisError):
+        await buffer.restore_transactions_to_redis(db_spend_update_transactions=drained[0])
+
+    assert len(await _pending_stream_ids(client, _UPDATE_STREAM_KEY)) == 1
+
+    cache.async_replace_stream_entries = original_replace
+    await buffer.restore_transactions_to_redis(db_spend_update_transactions=drained[0])
+    assert await _pending_stream_ids(client, _UPDATE_STREAM_KEY) == ()
+    retried: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert retried[0] is not None
+    assert retried[0]["key_list_transactions"] == {"key-stream-1": 1.5}
+
+
+@pytest.mark.asyncio
+async def test_restore_stream_xadd_failure_raises_and_keeps_pending_entries():
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    cache: Final = _DurableRedisCache(client)
+    buffer: Final = RedisUpdateBuffer(redis_cache=cache)
+    await _store_one_key_spend(buffer)
+    drained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+    assert drained[0] is not None
+
+    cache.async_xadd_pipeline = AsyncMock(side_effect=RedisError("xadd down"))
+    with pytest.raises(RedisError):
+        await buffer.restore_transactions_to_redis(
+            db_spend_update_transactions=drained[0],
+            replace_pending=False,
+        )
+
+    assert len(await _pending_stream_ids(client, _UPDATE_STREAM_KEY)) == 1
+    await buffer.restore_transactions_to_redis(db_spend_update_transactions=drained[0])
+    assert await _pending_stream_ids(client, _UPDATE_STREAM_KEY) == ()
+
+
+@pytest.mark.asyncio
+async def test_restore_stream_attempts_all_keys_and_raises_first_error():
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    cache: Final = _DurableRedisCache(client)
+    buffer: Final = RedisUpdateBuffer(redis_cache=cache)
+    original_xadd: Final = cache.async_xadd_pipeline
+
+    async def fail_main_key(
+        xadd_list: Sequence[RedisStreamAddOperation],
+        max_len: int,
+    ) -> Sequence[int]:
+        if any(op["key"] == _UPDATE_STREAM_KEY for op in xadd_list):
+            raise RedisError("main restore failed")
+        return await original_xadd(xadd_list, max_len)
+
+    cache.async_xadd_pipeline = AsyncMock(side_effect=fail_main_key)
+    db_transactions: Final = cast(  # cast-ok: partial transaction payload for restore routing
+        DBSpendUpdateTransactions, {"key_list_transactions": {"key1": 1.0}}
+    )
+    daily_transactions: Final = cast(  # cast-ok: partial daily transaction payload for restore routing
+        Mapping[str, BaseDailySpendTransaction], {"user_key1": {"spend": 1.0}}
+    )
+    with pytest.raises(RedisError):
+        await buffer.restore_transactions_to_redis(
+            db_spend_update_transactions=db_transactions,
+            daily_spend_update_transactions=daily_transactions,
+        )
+
+    daily_stream_key: Final = f"{REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY}:stream"
+    assert await client.xlen(daily_stream_key) == 1
+
+
+@pytest.mark.asyncio
+async def test_restore_model_performance_rollup_transactions_uses_stream_key():
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    buffer: Final = RedisUpdateBuffer(redis_cache=_DurableRedisCache(client))
+    rollups: Final = {_ROLLUP_BUCKET_KEY: _rollup_transaction(request_count=3)}
+
+    await buffer.restore_transactions_to_redis(model_performance_rollup_transactions=rollups)
+
+    rollup_stream_key: Final = f"{REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY}:stream"
+    assert await client.xlen(rollup_stream_key) == 1
+    restored: Final = await buffer.get_all_model_performance_rollup_transactions_from_redis_buffer()
+    assert restored is not None
+    assert restored[_ROLLUP_BUCKET_KEY]["request_count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_restore_model_performance_rollup_transactions_uses_list_key_when_streams_disabled():
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    buffer: Final = RedisUpdateBuffer(redis_cache=_DurableRedisCache(client))
+    rollups: Final = {_ROLLUP_BUCKET_KEY: _rollup_transaction(request_count=3)}
+
+    with patch.dict("os.environ", {"LITELLM_SPEND_BUFFER_USE_REDIS_STREAMS": "false"}):
+        assert buffer.durable_streams_active() is False
+        await buffer.restore_transactions_to_redis(model_performance_rollup_transactions=rollups)
+
+    assert await _key_type(client, REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY) == b"list"
+    rollup_stream_key: Final = f"{REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY}:stream"
+    assert await _key_type(client, rollup_stream_key) == b"none"
+    restored: Final = await buffer.get_all_model_performance_rollup_transactions_from_redis_buffer()
+    assert restored is not None
+    assert restored[_ROLLUP_BUCKET_KEY]["request_count"] == 3

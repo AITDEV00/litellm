@@ -29,8 +29,8 @@ spec:
     spec:
       containers:
         - name: litellm
-          # Same image repository as prod, on the dev channel tag. Dev pulls it
-          # single-worker so a debugger has one stable PID to attach to.
+          # Same image repository and worker count as prod, on the dev channel
+          # tag, so dev validation exercises the real multi-worker path.
           command:
             - "litellm"
             - "--config"
@@ -39,7 +39,7 @@ spec:
             - "4000"
             - "--run_granian"
             - "--num_workers"
-            - "1"
+            - "4"
             - "--use_v2_migration_resolver"
           env:
             # Dev has its own master key and salt key Secrets (suffixed -dev by

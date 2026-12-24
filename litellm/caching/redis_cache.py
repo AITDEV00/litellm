@@ -115,6 +115,12 @@ class _AsyncRedisCommands(Protocol):
 
     def xack(self, name: str, groupname: str, *ids: str) -> Awaitable[int]: ...
 
+    def sadd(self, name: str, *values: str) -> Awaitable[int]: ...
+
+    def smembers(self, name: str) -> Awaitable[object]: ...
+
+    def srem(self, name: str, *values: str) -> Awaitable[int]: ...
+
     def xautoclaim(
         self,
         name: str,
@@ -2713,6 +2719,69 @@ class RedisCache(BaseCache):
             return int(acknowledged or 0)
         except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
             log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XACK failed", e)
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_mark_stream_entries_committed(
+        self,
+        key: str,
+        entry_ids: Sequence[str],
+        ttl_seconds: int,
+    ) -> None:
+        if len(entry_ids) == 0:
+            return
+        _redis_client: Final = self._async_commands()
+        committed_key: Final = self.check_and_fix_namespace(key=f"{key}:committed")
+        try:
+            await _redis_client.sadd(committed_key, *entry_ids)
+            await _redis_client.expire(committed_key, ttl_seconds)
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(
+                verbose_logger,
+                logging.ERROR,
+                "LiteLLM Redis Cache SADD committed stream entries failed",
+                e,
+            )
+            raise
+
+    @_redis_circuit_breaker_guard
+    async def async_get_stream_committed_entries(self, key: str) -> frozenset[str]:
+        _redis_client: Final = self._async_commands()
+        committed_key: Final = self.check_and_fix_namespace(key=f"{key}:committed")
+        try:
+            members: Final = await _redis_client.smembers(committed_key)
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(
+                verbose_logger,
+                logging.ERROR,
+                "LiteLLM Redis Cache SMEMBERS committed stream entries failed",
+                e,
+            )
+            raise
+        if not isinstance(members, (set, frozenset, list, tuple)):
+            return frozenset()
+        entries: Final = cast(Sequence[object], members)
+        return frozenset(member.decode("utf-8") if isinstance(member, bytes) else str(member) for member in entries)
+
+    @_redis_circuit_breaker_guard
+    async def async_clear_stream_committed_entries(
+        self,
+        key: str,
+        entry_ids: Sequence[str],
+    ) -> None:
+        if len(entry_ids) == 0:
+            return
+        _redis_client: Final = self._async_commands()
+        committed_key: Final = self.check_and_fix_namespace(key=f"{key}:committed")
+        try:
+            await _redis_client.srem(committed_key, *entry_ids)
+        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
+            log_redis_failure(
+                verbose_logger,
+                logging.ERROR,
+                "LiteLLM Redis Cache SREM committed stream entries failed",
+                e,
+            )
             raise
 
     @_redis_circuit_breaker_guard

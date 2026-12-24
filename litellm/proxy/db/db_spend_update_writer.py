@@ -299,6 +299,31 @@ _SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
 )
 
 
+class _TeamMemberSpendRequeueFailed(Exception):
+    def __init__(self, error: Exception, contended_spend: Mapping[str, float]) -> None:
+        super().__init__(str(error))
+        self.contended_spend: Final[Mapping[str, float]] = MappingProxyType(dict(contended_spend))
+        self.__cause__ = error
+
+
+def _remaining_with_contended_team_member(
+    remaining: DBSpendUpdateTransactions | None,
+    contended_spend: Mapping[str, float],
+) -> DBSpendUpdateTransactions | None:
+    if remaining is None:
+        return None
+    contended_payload: Final = MappingProxyType(dict(contended_spend))
+    return cast(
+        DBSpendUpdateTransactions,
+        MappingProxyType(
+            {
+                name: contended_payload if name == "team_member_list_transactions" else txns
+                for name, txns in remaining.items()
+            }
+        ),
+    )
+
+
 def _spend_tables_left_to_send(
     transactions: DBSpendUpdateTransactions,
     committed: Sequence[_SpendTableName],
@@ -422,7 +447,15 @@ async def _restore_tag_spend_the_commit_left_behind(
     if commit_task.cancelled():
         return
     if commit_task.exception() is None:
-        await _ack_spend_buffer_entries(redis_update_buffer, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
+        try:
+            await _ack_spend_buffer_entries(redis_update_buffer, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
+        except Exception as ack_error:
+            spend_log_error(
+                "Spend tracking - failed to acknowledge committed daily tag spend stream entries. "
+                "Pending entries remain unacknowledged for retry. Error: %s",
+                str(ack_error),
+                exc=ack_error,
+            )
         return
     await redis_update_buffer.restore_transactions_to_redis(
         daily_tag_spend_update_transactions=transactions,
@@ -1964,13 +1997,21 @@ class DBSpendUpdateWriter:
                             on_team_member_spend_contended=self._restore_team_member_spend_to_redis,
                         )
                     except Exception as e:
-                        remaining_transactions: Final = _spend_tables_left_to_send(
+                        remaining_base: Final = _spend_tables_left_to_send(
                             db_spend_update_transactions, committed_spend_tables, e
                         )
-                        uncommitted["db_spend_update_transactions"] = remaining_transactions
+                        remaining_transactions: Final = (
+                            _remaining_with_contended_team_member(remaining_base, e.contended_spend)
+                            if isinstance(e, _TeamMemberSpendRequeueFailed)
+                            else remaining_base
+                        )
                         if remaining_transactions is None:
+                            uncommitted.pop("db_spend_update_transactions", None)
                             await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_UPDATE_BUFFER_KEY)
+                        else:
+                            uncommitted["db_spend_update_transactions"] = remaining_transactions
                         raise
+                    uncommitted.pop("db_spend_update_transactions", None)
                     await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_UPDATE_BUFFER_KEY)
                 uncommitted.pop("db_spend_update_transactions", None)
 
@@ -1981,6 +2022,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_spend_update_transactions,
                     )
+                    uncommitted.pop("daily_spend_update_transactions", None)
                     await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("daily_spend_update_transactions", None)
 
@@ -1991,6 +2033,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_team_spend_update_transactions,
                     )
+                    uncommitted.pop("daily_team_spend_update_transactions", None)
                     await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("daily_team_spend_update_transactions", None)
 
@@ -2001,6 +2044,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_org_spend_update_transactions,
                     )
+                    uncommitted.pop("daily_org_spend_update_transactions", None)
                     await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("daily_org_spend_update_transactions", None)
 
@@ -2011,6 +2055,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_end_user_spend_update_transactions,
                     )
+                    uncommitted.pop("daily_end_user_spend_update_transactions", None)
                     await _ack_spend_buffer_entries(
                         self.redis_update_buffer, REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY
                     )
@@ -2023,6 +2068,7 @@ class DBSpendUpdateWriter:
                         proxy_logging_obj=proxy_logging_obj,
                         daily_spend_transactions=daily_agent_spend_update_transactions,
                     )
+                    uncommitted.pop("daily_agent_spend_update_transactions", None)
                     await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("daily_agent_spend_update_transactions", None)
                 if window_spend_update_transactions is not None:
@@ -2046,6 +2092,7 @@ class DBSpendUpdateWriter:
                                 exc=e,
                             )
                         raise
+                    uncommitted.pop("window_spend_update_transactions", None)
                     await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY)
                 uncommitted.pop("window_spend_update_transactions", None)
             except Exception as e:
@@ -2057,11 +2104,21 @@ class DBSpendUpdateWriter:
                 )
             finally:
                 to_restore = {name: txns for name, txns in uncommitted.items() if txns is not None}
-                if to_restore:
-                    await self.redis_update_buffer.restore_transactions_to_redis(**to_restore)
-                await self.pod_lock_manager.release_lock(
-                    cronjob_id=DB_SPEND_UPDATE_JOB_NAME,
-                )
+                try:
+                    if to_restore:
+                        try:
+                            await self.redis_update_buffer.restore_transactions_to_redis(**to_restore)
+                        except Exception as restore_error:
+                            spend_log_error(
+                                "Spend tracking - failed to restore uncommitted transactions to Redis. Error: %s",
+                                str(restore_error),
+                                exc=restore_error,
+                            )
+                            raise
+                finally:
+                    await self.pod_lock_manager.release_lock(
+                        cronjob_id=DB_SPEND_UPDATE_JOB_NAME,
+                    )
 
     async def _flush_daily_spend_queue(
         self,
@@ -2349,19 +2406,31 @@ class DBSpendUpdateWriter:
                     await self.redis_update_buffer.get_all_model_performance_rollup_transactions_from_redis_buffer()
                 )
                 if rollup_transactions:
-                    await DBSpendUpdateWriter.update_model_performance_rollup(
-                        n_retry_times=n_retry_times,
-                        prisma_client=prisma_client,
-                        proxy_logging_obj=proxy_logging_obj,
-                        rollup_transactions=rollup_transactions,
-                    )
+                    try:
+                        await DBSpendUpdateWriter.update_model_performance_rollup(
+                            n_retry_times=n_retry_times,
+                            prisma_client=prisma_client,
+                            proxy_logging_obj=proxy_logging_obj,
+                            rollup_transactions=rollup_transactions,
+                        )
+                    except Exception as rollup_error:
+                        spend_log_error(
+                            "Spend tracking - failed to commit model performance rollup updates from Redis to DB. "
+                            "Restoring %d drained rollup transactions to Redis for retry on next tick. Error: %s",
+                            len(rollup_transactions),
+                            str(rollup_error),
+                            exc=rollup_error,
+                        )
+                        await self.redis_update_buffer.restore_transactions_to_redis(
+                            model_performance_rollup_transactions=rollup_transactions,
+                        )
+                        raise
                     await _ack_spend_buffer_entries(
                         self.redis_update_buffer, REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY
                     )
             except Exception as e:
                 spend_log_error(
-                    "Spend tracking - failed to commit model performance rollup updates from Redis to DB. "
-                    "Data already popped from Redis may be lost. Error: %s",
+                    "Spend tracking - failed to commit model performance rollup updates from Redis to DB. Error: %s",
                     str(e),
                     exc=e,
                 )
@@ -2403,6 +2472,13 @@ class DBSpendUpdateWriter:
             await asyncio.shield(commit_task)
             await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
         except BaseException:  # noqa: BLE001  # a cancel must restore the drained rows before its rollback returns
+            if commit_task.done() and not commit_task.cancelled() and commit_task.exception() is None:
+                await _restore_tag_spend_the_commit_left_behind(
+                    commit_task,
+                    self.redis_update_buffer,
+                    daily_tag_spend_update_transactions,
+                )
+                raise
             if commit_started.is_set():
                 _track_interrupted_commit(
                     self.interrupted_tag_commits,
@@ -2622,9 +2698,6 @@ class DBSpendUpdateWriter:
                 for entry in team_member_batch.entries
                 if entry.transaction_key not in contended
             )
-            if on_table_committed is not None:
-                on_table_committed("team_member_list_transactions")
-
             if contended:
                 contended_spend: Final = MappingProxyType(
                     {
@@ -2639,7 +2712,13 @@ class DBSpendUpdateWriter:
                     len({entry.team_id for entry in team_member_batch.entries if entry.transaction_key in contended}),
                 )
                 requeue: Final = on_team_member_spend_contended or self._requeue_team_member_spend_in_memory
-                await requeue(contended_spend)
+                try:
+                    await requeue(contended_spend)
+                except Exception as requeue_error:
+                    raise _TeamMemberSpendRequeueFailed(requeue_error, contended_spend) from requeue_error
+
+            if on_table_committed is not None:
+                on_table_committed("team_member_list_transactions")
 
             # Invalidate cache for updated team memberships
             # This ensures budget checks read fresh spend data from the database
@@ -3220,9 +3299,12 @@ class DBSpendUpdateWriter:
                         await asyncio.sleep(0.05 * (attempt + 1))
                     else:
                         spend_log_error(
-                            "Model performance rollup upsert failed (non-blocking): %s",
+                            "Model performance rollup upsert failed after %d attempts: %s",
+                            n_retry_times + 1,
                             str(e),
+                            exc=e,
                         )
+                        raise
 
     async def _common_add_spend_log_transaction_to_daily_transaction(
         self,

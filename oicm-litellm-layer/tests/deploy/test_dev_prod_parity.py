@@ -342,9 +342,9 @@ def test_deployment_env_diff_is_only_the_expected_values(prod: dict[str, dict], 
 def test_deployment_image_and_probe_shape_match(prod: dict[str, dict], dev: dict[str, dict]):
     """Image, ports, probes, mounts, and resources must match, so dev runs prod's path.
 
-    Command and replicas are deliberately excluded: dev runs one worker and one
-    replica for debugging, which the overlay declares. The `config` volume's
-    source is also expected to differ, because dev mounts its own ConfigMap.
+    Command and replicas are deliberately excluded because the dev overlay
+    declares its own debug surface. The `config` volume's source is also
+    expected to differ, because dev mounts its own ConfigMap.
     """
     prod_container = _container(prod["Deployment/litellm-proxy"])
     dev_container = _container(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"])

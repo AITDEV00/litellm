@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from functools import reduce
 from itertools import chain
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -98,6 +99,9 @@ _DURABLE_STREAM_METHODS: Final = (
     "async_xack",
     "async_xautoclaim",
     "async_replace_stream_entries",
+    "async_mark_stream_entries_committed",
+    "async_get_stream_committed_entries",
+    "async_clear_stream_committed_entries",
 )
 
 _PIPELINE_SPEND_BUFFER_KEYS: Final = (
@@ -185,6 +189,37 @@ def _merged_entity_transactions(
 
 _TOOL_DISCOVERY_ITEMS: Final = TypeAdapter(list[ToolDiscoveryQueueItem])
 
+_STREAM_KEY_SUFFIX: Final = ":stream"
+_STREAM_COMMITTED_MARKER_TTL_SECONDS: Final = 3600
+
+
+def _stream_key(redis_key: str) -> str:
+    return f"{redis_key}{_STREAM_KEY_SUFFIX}"
+
+
+def _legacy_list_payloads(popped: object) -> tuple[str, ...]:
+    if popped is None:
+        return ()
+    if isinstance(popped, bytes):
+        return (popped.decode("utf-8"),)
+    if isinstance(popped, str):
+        return (popped,)
+    if isinstance(popped, (list, tuple)):
+        entries: Final = cast(Sequence[object], popped)  # cast-ok: RedisCache.async_lpop returns untyped payloads
+        return tuple(entry.decode("utf-8") if isinstance(entry, bytes) else str(entry) for entry in entries)
+    return (str(popped),)
+
+
+def _merged_payload_list(
+    stream_entries: Sequence[RedisStreamEntry],
+    legacy_entries: object,
+) -> tuple[str, ...] | None:
+    payloads: Final = (
+        *(entry.payload for entry in stream_entries),
+        *_legacy_list_payloads(legacy_entries),
+    )
+    return payloads if payloads else None
+
 
 class RedisUpdateBuffer:
     """
@@ -200,6 +235,7 @@ class RedisUpdateBuffer:
         self.redis_cache = redis_cache
         self._stream_consumer_name: Final = f"litellm-spend-buffer-{uuid.uuid4()}"
         self._pending_stream_entries: dict[str, tuple[RedisStreamEntry, ...]] = {}
+        self._committed_stream_entry_ids: Mapping[str, frozenset[str]] = MappingProxyType({})
 
     @staticmethod
     def _spend_streams_flag_enabled() -> bool:
@@ -232,6 +268,107 @@ class RedisUpdateBuffer:
                 updated.pop(redis_key, None)
         self._pending_stream_entries = updated
 
+    def _record_drained_stream_entries(
+        self,
+        redis_key: str,
+        entries: tuple[RedisStreamEntry, ...],
+    ) -> None:
+        drained_ids: Final = frozenset(entry.entry_id for entry in entries)
+        retained: Final = tuple(
+            entry for entry in self._pending_stream_entries.get(redis_key, ()) if entry.entry_id not in drained_ids
+        )
+        self._record_pending_stream_entries({redis_key: retained + entries})
+
+    def _record_committed_stream_entries(
+        self,
+        redis_key: str,
+        entry_ids: frozenset[str],
+    ) -> None:
+        if not entry_ids:
+            return
+        existing: Final = self._committed_stream_entry_ids.get(redis_key, frozenset())
+        updated: Final = MappingProxyType({**self._committed_stream_entry_ids, redis_key: existing | entry_ids})
+        self._committed_stream_entry_ids = updated
+
+    def _clear_committed_stream_entries(
+        self,
+        redis_key: str,
+        entry_ids: frozenset[str],
+    ) -> None:
+        existing: Final = self._committed_stream_entry_ids.get(redis_key)
+        if not existing:
+            return
+        remaining: Final = existing - entry_ids
+        if remaining:
+            self._committed_stream_entry_ids = MappingProxyType(
+                {**self._committed_stream_entry_ids, redis_key: remaining}
+            )
+        else:
+            self._committed_stream_entry_ids = MappingProxyType(
+                {key: value for key, value in self._committed_stream_entry_ids.items() if key != redis_key}
+            )
+
+    async def _drain_legacy_list_key(self, redis_key: str, limit: int) -> tuple[str, ...]:
+        if self.redis_cache is None:
+            return ()
+        popped: Final = await self.redis_cache.async_lpop(  # pyright: ignore[reportUnknownMemberType]  # RedisCache.async_lpop kwargs untyped
+            key=redis_key, count=limit
+        )
+        return _legacy_list_payloads(popped)
+
+    async def _ack_stream_entries(
+        self,
+        redis_key: str,
+        entries: Sequence[RedisStreamEntry],
+    ) -> None:
+        if self.redis_cache is None:
+            return
+        stream_key: Final = _stream_key(redis_key)
+        entry_ids: Final = tuple(entry.entry_id for entry in entries)
+        await self.redis_cache.async_mark_stream_entries_committed(
+            stream_key,
+            entry_ids,
+            _STREAM_COMMITTED_MARKER_TTL_SECONDS,
+        )
+        _ = await self.redis_cache.async_xack(
+            stream_key,
+            REDIS_SPEND_UPDATE_STREAM_GROUP,
+            entry_ids,
+        )
+        try:
+            await self.redis_cache.async_clear_stream_committed_entries(stream_key, entry_ids)
+        except Exception as e:  # noqa: BLE001  # stale markers expire harmlessly after a successful XACK
+            verbose_proxy_logger.warning(
+                "Spend tracking - could not clear committed marker after XACK (key=%s). Error: %s",
+                redis_key,
+                str(e),
+            )
+        acked_ids: Final = frozenset(entry_ids)
+        self._clear_committed_stream_entries(redis_key, acked_ids)
+        remaining_entries: Final = tuple(
+            entry for entry in self._pending_stream_entries.get(redis_key, ()) if entry.entry_id not in acked_ids
+        )
+        self._record_pending_stream_entries({redis_key: remaining_entries})
+
+    async def _retry_committed_stream_acks(self, redis_key: str) -> None:
+        committed_ids: Final = self._committed_stream_entry_ids.get(redis_key, frozenset())
+        if not committed_ids:
+            return
+        committed_pending: Final = tuple(
+            entry for entry in self._pending_stream_entries.get(redis_key, ()) if entry.entry_id in committed_ids
+        )
+        if not committed_pending:
+            return
+        try:
+            await self._ack_stream_entries(redis_key, committed_pending)
+        except Exception as e:  # noqa: BLE001  # retry opportunistically; keep filtering committed entries
+            verbose_proxy_logger.error(
+                "Spend tracking - retry of XACK for committed stream entries failed (key=%s). "
+                "Committed entries stay filtered until acknowledged. Error: %s",
+                redis_key,
+                str(e),
+            )
+
     async def _drain_stream_key(
         self,
         redis_key: str,
@@ -239,33 +376,52 @@ class RedisUpdateBuffer:
     ) -> tuple[RedisStreamEntry, ...]:
         if self.redis_cache is None:
             return ()
+        stream_key: Final = _stream_key(redis_key)
         group: Final = REDIS_SPEND_UPDATE_STREAM_GROUP
         consumer: Final = self._stream_consumer_name
-        await self.redis_cache.async_ensure_stream_consumer_group(redis_key, group)
+        await self.redis_cache.async_ensure_stream_consumer_group(stream_key, group)
+        remote_committed: Final = await self.redis_cache.async_get_stream_committed_entries(stream_key)
+        if remote_committed:
+            self._record_committed_stream_entries(redis_key, remote_committed)
+        await self._retry_committed_stream_acks(redis_key)
+        committed_ids: Final = self._committed_stream_entry_ids.get(redis_key, frozenset())
         max_count: Final = max(1, limit)
         ordered: Final[dict[str, RedisStreamEntry]] = {}
         own_pending: Final = await self.redis_cache.async_xreadgroup(
-            redis_key, group, consumer, max_count, start_id="0"
+            stream_key, group, consumer, max_count, start_id="0"
         )
         for entry in own_pending:
             ordered.setdefault(entry.entry_id, entry)
         remaining: Final = max_count - len(ordered)
         if remaining > 0:
-            claimed: Final = await self._reclaim_stream_entries(redis_key, group, consumer, remaining)
+            claimed: Final = await self._reclaim_stream_entries(stream_key, group, consumer, remaining)
             for entry in claimed:
                 ordered.setdefault(entry.entry_id, entry)
         remaining_after_claim: Final = max_count - len(ordered)
         if remaining_after_claim > 0:
             new_entries: Final = await self.redis_cache.async_xreadgroup(
-                redis_key, group, consumer, remaining_after_claim, start_id=">"
+                stream_key, group, consumer, remaining_after_claim, start_id=">"
             )
             for entry in new_entries:
                 ordered.setdefault(entry.entry_id, entry)
-        return tuple(ordered.values())
+        committed_in_batch: Final = tuple(entry for entry in ordered.values() if entry.entry_id in committed_ids)
+        if committed_in_batch:
+            try:
+                await self._ack_stream_entries(redis_key, committed_in_batch)
+            except Exception as e:  # noqa: BLE001  # keep filtering committed entries until XACK succeeds
+                verbose_proxy_logger.error(
+                    "Spend tracking - failed to acknowledge previously committed stream entries (key=%s). "
+                    "They stay filtered until acknowledged. Error: %s",
+                    redis_key,
+                    str(e),
+                )
+        entries: Final = tuple(entry for entry in ordered.values() if entry.entry_id not in committed_ids)
+        self._record_drained_stream_entries(redis_key, entries)
+        return entries
 
     async def _reclaim_stream_entries(
         self,
-        redis_key: str,
+        stream_key: str,
         group: str,
         consumer: str,
         count: int,
@@ -274,14 +430,14 @@ class RedisUpdateBuffer:
             return ()
         min_idle_ms: Final = REDIS_SPEND_UPDATE_STREAM_CLAIM_IDLE_MS
         try:
-            return await self.redis_cache.async_xautoclaim(redis_key, group, consumer, min_idle_ms, count)
+            return await self.redis_cache.async_xautoclaim(stream_key, group, consumer, min_idle_ms, count)
         except Exception as e:  # noqa: BLE001  # degrade and log instead of crashing the spend tick
             from redis.exceptions import ResponseError
 
             if not isinstance(e, ResponseError) or "unknown command" not in str(e).lower():
                 raise
-            pending_ids: Final = await self.redis_cache.async_xpending_ids(redis_key, group, count)
-            return await self.redis_cache.async_xclaim(redis_key, group, consumer, min_idle_ms, pending_ids)
+            pending_ids: Final = await self.redis_cache.async_xpending_ids(stream_key, group, count)
+            return await self.redis_cache.async_xclaim(stream_key, group, consumer, min_idle_ms, pending_ids)
 
     async def _restore_stream_transactions(
         self,
@@ -293,56 +449,74 @@ class RedisUpdateBuffer:
         if self.redis_cache is None:
             return
         group: Final = REDIS_SPEND_UPDATE_STREAM_GROUP
+        stream_key: Final = _stream_key(redis_key)
         pending: Final = self._pending_stream_entries.get(redis_key, ())
         try:
             if replace_pending and pending:
                 await self.redis_cache.async_replace_stream_entries(
-                    key=redis_key,
+                    key=stream_key,
                     group=group,
                     entry_ids=tuple(entry.entry_id for entry in pending),
                     payload=payload,
                     max_len=REDIS_SPEND_UPDATE_STREAM_MAXLEN,
                 )
                 self._record_pending_stream_entries({redis_key: ()})
+                self._clear_committed_stream_entries(
+                    redis_key,
+                    frozenset(entry.entry_id for entry in pending),
+                )
             else:
                 _ = await self.redis_cache.async_xadd_pipeline(
-                    xadd_list=[RedisStreamAddOperation(key=redis_key, fields={"payload": payload})],
+                    xadd_list=[RedisStreamAddOperation(key=stream_key, fields={"payload": payload})],
                     max_len=REDIS_SPEND_UPDATE_STREAM_MAXLEN,
                 )
             verbose_proxy_logger.info(
                 "Spend tracking - restored uncommitted transactions to Redis stream (key=%s).",
                 redis_key,
             )
-        except Exception as e:  # noqa: BLE001  # degrade and log instead of crashing the spend tick
+        except Exception as e:  # noqa: BLE001  # log and re-raise so callers know the restore failed
             verbose_proxy_logger.error(
                 "Spend tracking - failed to restore uncommitted transactions to Redis stream (key=%s). "
                 "Pending stream entries remain unacknowledged for retry. Error: %s",
                 redis_key,
                 str(e),
             )
+            raise
 
     @with_service_target(SPEND_QUEUE_TARGET)
     async def ack_spend_buffer_entries(self, *redis_keys: str) -> None:
         if self.redis_cache is None or not self.durable_streams_active():
             return
-        group: Final = REDIS_SPEND_UPDATE_STREAM_GROUP
-        keys_to_ack: Final = tuple(key for key in redis_keys if self._pending_stream_entries.get(key))
-        for redis_key in keys_to_ack:
-            entries = self._pending_stream_entries.get(redis_key, ())
-            try:
-                _ = await self.redis_cache.async_xack(
-                    redis_key,
-                    group,
-                    tuple(entry.entry_id for entry in entries),
-                )
-                self._record_pending_stream_entries({redis_key: ()})
-            except Exception as e:  # noqa: BLE001  # degrade and log instead of crashing the spend tick
+        pending_by_key: Final = {
+            key: self._pending_stream_entries.get(key, ())
+            for key in redis_keys
+            if self._pending_stream_entries.get(key)
+        }
+        if not pending_by_key:
+            return
+        for redis_key, entries in pending_by_key.items():
+            self._record_committed_stream_entries(
+                redis_key,
+                frozenset(entry.entry_id for entry in entries),
+            )
+        results: Final = await asyncio.gather(
+            *(self._ack_stream_entries(redis_key, entries) for redis_key, entries in pending_by_key.items()),
+            return_exceptions=True,
+        )
+        for (redis_key, _entries), result in zip(pending_by_key.items(), results):
+            if isinstance(result, BaseException):
                 verbose_proxy_logger.error(
                     "Spend tracking - failed to acknowledge committed stream entries (key=%s). "
-                    "They may be redelivered by reclaim. Error: %s",
+                    "They remain pending and committed, and are retried on the next drain. Error: %s",
                     redis_key,
-                    str(e),
+                    str(result),
                 )
+        first_error: Final = next(
+            (result for result in results if isinstance(result, BaseException)),
+            None,
+        )
+        if first_error is not None:
+            raise first_error
 
     @staticmethod
     def should_commit_spend_updates_to_redis() -> bool:
@@ -393,7 +567,12 @@ class RedisUpdateBuffer:
         try:
             if self.durable_streams_active():
                 lengths: Final = await self.redis_cache.async_xadd_pipeline(
-                    xadd_list=[RedisStreamAddOperation(key=redis_key, fields={"payload": list_of_transactions[0]})],
+                    xadd_list=[
+                        RedisStreamAddOperation(
+                            key=_stream_key(redis_key),
+                            fields={"payload": list_of_transactions[0]},
+                        )
+                    ],
                     max_len=REDIS_SPEND_UPDATE_STREAM_MAXLEN,
                 )
                 current_redis_buffer_size = lengths[0] if lengths else 0
@@ -569,10 +748,12 @@ class RedisUpdateBuffer:
                 result_lengths = await self.redis_cache.async_xadd_pipeline(
                     xadd_list=[
                         RedisStreamAddOperation(
-                            key=op["key"],
-                            fields={"payload": cast(  # cast-ok: rpush values are typed object but always a str JSON payload
-                                str, op["values"][0]
-                            )},
+                            key=_stream_key(op["key"]),
+                            fields={
+                                "payload": cast(  # cast-ok: rpush values are typed object but always a str JSON payload
+                                    str, op["values"][0]
+                                )
+                            },
                         )
                         for op in rpush_list
                     ],
@@ -729,6 +910,7 @@ class RedisUpdateBuffer:
         daily_end_user_spend_update_transactions: Mapping[str, BaseDailySpendTransaction] | None = None,
         daily_agent_spend_update_transactions: Mapping[str, BaseDailySpendTransaction] | None = None,
         daily_tag_spend_update_transactions: Mapping[str, BaseDailySpendTransaction] | None = None,
+        model_performance_rollup_transactions: Mapping[str, ModelPerformanceRollupTransaction] | None = None,
         window_spend_update_transactions: Sequence[WindowSpendTransaction] | None = None,
         replace_pending: bool = True,
     ) -> None:
@@ -752,6 +934,7 @@ class RedisUpdateBuffer:
             (daily_end_user_spend_update_transactions, REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY),
             (daily_agent_spend_update_transactions, REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY),
             (daily_tag_spend_update_transactions, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY),
+            (model_performance_rollup_transactions, REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY),
             (
                 None
                 if window_spend_update_transactions is None
@@ -769,12 +952,23 @@ class RedisUpdateBuffer:
             return
 
         if self.durable_streams_active():
-            for op in rpush_list:
-                await self._restore_stream_transactions(
-                    op["key"],
-                    cast(str, op["values"][0]),  # cast-ok: rpush values are typed object but always a str
-                    replace_pending=replace_pending,
-                )
+            results: Final = await asyncio.gather(
+                *(
+                    self._restore_stream_transactions(
+                        op["key"],
+                        cast(str, op["values"][0]),  # cast-ok: rpush values are typed object but always a str
+                        replace_pending=replace_pending,
+                    )
+                    for op in rpush_list
+                ),
+                return_exceptions=True,
+            )
+            first_error: Final = next(
+                (result for result in results if isinstance(result, BaseException)),
+                None,
+            )
+            if first_error is not None:
+                raise first_error
             return
 
         try:
@@ -783,12 +977,13 @@ class RedisUpdateBuffer:
                 "Spend tracking - restored %d uncommitted transaction set(s) to Redis for retry on next tick.",
                 len(rpush_list),
             )
-        except RedisError as e:
+        except Exception as e:  # noqa: BLE001  # log and re-raise so callers know the restore failed
             verbose_proxy_logger.error(
                 "Spend tracking - failed to restore uncommitted transactions to Redis. "
-                "These spend updates are lost. Error: %s",
+                "Restore failed and the error is propagated to the caller. Error: %s",
                 str(e),
             )
+            raise
 
     @with_service_target(SPEND_QUEUE_TARGET)
     async def store_tool_discoveries_in_redis(self, tool_discovery_queue: ToolDiscoveryQueue) -> None:
@@ -950,8 +1145,11 @@ class RedisUpdateBuffer:
             stream_entries: Final = await self._drain_stream_key(
                 REDIS_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT
             )
-            self._record_pending_stream_entries({REDIS_UPDATE_BUFFER_KEY: stream_entries})
-            list_of_transactions = tuple(entry.payload for entry in stream_entries) or None
+            legacy_payloads: Final = await self._drain_legacy_list_key(
+                REDIS_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT
+            )
+            merged: Final = (*(entry.payload for entry in stream_entries), *legacy_payloads)
+            list_of_transactions = merged or None
         else:
             list_of_transactions = await self.redis_cache.async_lpop(
                 key=REDIS_UPDATE_BUFFER_KEY,
@@ -1012,9 +1210,17 @@ class RedisUpdateBuffer:
                 key: await self._drain_stream_key(key, MAX_REDIS_BUFFER_DEQUEUE_COUNT)
                 for key in _PIPELINE_SPEND_BUFFER_KEYS
             }
-            self._record_pending_stream_entries(stream_results)
+            legacy_results: Final = await self.redis_cache.async_lpop_pipeline(
+                lpop_list=[
+                    RedisPipelineLpopOperation(key=key, count=MAX_REDIS_BUFFER_DEQUEUE_COUNT)
+                    for key in _PIPELINE_SPEND_BUFFER_KEYS
+                ]
+            )
             raw_results = [
-                [entry.payload for entry in stream_results[key]] or None for key in _PIPELINE_SPEND_BUFFER_KEYS
+                list(payloads)
+                if (payloads := _merged_payload_list(stream_results[key], legacy_entries)) is not None
+                else None
+                for key, legacy_entries in zip(_PIPELINE_SPEND_BUFFER_KEYS, legacy_results)
             ]
         else:
             lpop_list: Final[list[RedisPipelineLpopOperation]] = [
@@ -1116,8 +1322,9 @@ class RedisUpdateBuffer:
         list_of_transactions: list[str] | None
         if self.durable_streams_active():
             stream_entries: Final = await self._drain_stream_key(redis_key, MAX_REDIS_BUFFER_DEQUEUE_COUNT)
-            self._record_pending_stream_entries({redis_key: stream_entries})
-            list_of_transactions = [entry.payload for entry in stream_entries] or None
+            legacy_payloads: Final = await self._drain_legacy_list_key(redis_key, MAX_REDIS_BUFFER_DEQUEUE_COUNT)
+            merged: Final = (*(entry.payload for entry in stream_entries), *legacy_payloads)
+            list_of_transactions = list(merged) or None
         else:
             list_of_transactions = await self.redis_cache.async_lpop(
                 key=redis_key,
@@ -1275,8 +1482,11 @@ class RedisUpdateBuffer:
             stream_entries: Final = await self._drain_stream_key(
                 REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT
             )
-            self._record_pending_stream_entries({REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY: stream_entries})
-            list_of_transactions = tuple(entry.payload for entry in stream_entries) or None
+            legacy_payloads: Final = await self._drain_legacy_list_key(
+                REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT
+            )
+            merged: Final = (*(entry.payload for entry in stream_entries), *legacy_payloads)
+            list_of_transactions = merged or None
         else:
             list_of_transactions = await self.redis_cache.async_lpop(
                 key=REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,
