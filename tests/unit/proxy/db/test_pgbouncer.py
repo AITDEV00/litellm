@@ -19,11 +19,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Final, cast
 
 import pytest
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.db import pgbouncer as pgbouncer_module
 from litellm.proxy.db.pgbouncer import (
     PGBOUNCER_POOLED_ENV_VAR,
     PgBouncerError,
@@ -359,12 +361,21 @@ def _wait_until(condition: Callable[[], bool], timeout_seconds: float = 5.0) -> 
     return False
 
 
+def _alive_supervisor_threads() -> frozenset[threading.Thread]:
+    return frozenset(
+        thread
+        for thread in threading.enumerate()
+        if thread.name == "litellm-pgbouncer-supervisor" and thread.is_alive()
+    )
+
+
 def _unix_probe_raising_once(
     monkeypatch: pytest.MonkeyPatch, error: BaseException, before_raising: Callable[[], None] = lambda: None
 ) -> threading.Event:
-    """Make the next ``socket.socket(AF_UNIX)`` in this process raise ``error``; the event is set once it did."""
+    """Make the next PgBouncer unix-socket probe raise ``error``; the event is set once it did."""
     raised: Final = threading.Event()
     real_socket: Final = socket.socket
+    real_create_connection: Final = socket.create_connection
 
     def socket_raising_once(*args: int, **kwargs: int) -> socket.socket:
         if args[:1] == (socket.AF_UNIX,) and not raised.is_set():
@@ -373,7 +384,15 @@ def _unix_probe_raising_once(
             raise error
         return real_socket(*args, **kwargs)
 
-    monkeypatch.setattr(socket, "socket", socket_raising_once)
+    monkeypatch.setattr(
+        pgbouncer_module,
+        "socket",
+        SimpleNamespace(
+            socket=socket_raising_once,
+            create_connection=real_create_connection,
+            AF_UNIX=socket.AF_UNIX,
+        ),
+    )
     return raised
 
 
@@ -476,9 +495,10 @@ class TestPgBouncerProcess:
             second_pid: Final = pooler.pid
             assert second_pid not in (None, first_pid)
             assert _wait_until(lambda: _listening(port))
+            assert pooler.pid == second_pid
             os.kill(second_pid, signal.SIGKILL)
             assert _wait_until(lambda: pooler.pid not in (None, first_pid, second_pid) and _listening(port))
-        assert [record.message for record in caplog.records if "readiness check raised" in record.message] == []
+        assert not [record for record in caplog.records if "readiness check raised" in record.getMessage()]
         pooler.stop()
         assert _wait_until(lambda: not _listening(port))
 
@@ -501,14 +521,17 @@ class TestPgBouncerProcess:
             os.kill(first_pid, signal.SIGKILL)
             unverified_pid: Final = probed_pids.get(timeout=5)
             assert unverified_pid not in (None, first_pid)
-            assert _wait_until(
-                lambda: any(
-                    "could not be restarted (the pgbouncer readiness check raised MemoryError('probe'))"
-                    in record.message
-                    for record in caplog.records
-                )
-            )
             assert _wait_until(lambda: pooler.pid not in (None, first_pid, unverified_pid) and _listening(port))
+        error_messages: Final = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == verbose_proxy_logger.name and record.levelno == logging.ERROR
+        ]
+        assert any(
+            message.startswith("In-container pgbouncer could not be restarted")
+            and "the pgbouncer readiness check raised MemoryError" in message
+            for message in error_messages
+        ), error_messages
         with pytest.raises(ProcessLookupError):
             os.kill(unverified_pid, 0)
         pooler.stop()
@@ -532,13 +555,16 @@ class TestPgBouncerProcess:
         _unix_probe_raising_once(
             monkeypatch, SystemExit(), lambda: probes.put((pooler.pid, threading.current_thread()))
         )
+        supervisors_before_exit: Final = _alive_supervisor_threads()
         with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
             os.kill(first_pid, signal.SIGKILL)
             unverified_pid, restarting_thread = probes.get(timeout=5)
             assert unverified_pid not in (None, first_pid)
             restarting_thread.join(timeout=5)
             assert not restarting_thread.is_alive()
-        assert [record.message for record in caplog.records if "could not be restarted" in record.message] == []
+        assert pooler.pid == unverified_pid
+        assert _alive_supervisor_threads() <= supervisors_before_exit
+        assert not [record for record in caplog.records if "could not be restarted" in record.getMessage()]
         with pytest.raises(ProcessLookupError):
             os.kill(unverified_pid, 0)
         assert not _listening(port)

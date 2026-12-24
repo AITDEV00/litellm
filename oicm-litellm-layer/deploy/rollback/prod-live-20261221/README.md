@@ -82,7 +82,7 @@ presence does not mean any credential is restored.
 
 - CNPG-generated Secrets and the Postgres cluster (operator-owned)
 - Redis/RustFS/PVC contents, database contents and completed Jobs (data, not configuration)
-- The RustFS bootstrap Job (its `mc:latest` pin is a known gap; creating it is a
+- The RustFS bootstrap Job (digest-pinned, in its own overlay; creating it is a
   separate operator decision, never a restore side effect)
 - OICM provisioning Jobs and tenant Secrets (re-running them rotates credentials)
 - `litellm-db-credentials-dev` (must not exist; dev reads the CNPG dev secret)

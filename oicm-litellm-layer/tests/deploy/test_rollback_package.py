@@ -87,7 +87,7 @@ class TestCaptureList:
         assert ("configmap", "spend-logs-janitor-scripts-prod") in keys
 
     def test_bootstrap_job_is_not_captured(self) -> None:
-        """Its mc:latest pin is a known gap; a restore must not create it."""
+        """The bootstrap Job is outside the apply path and approval-gated; restore must not create it."""
         assert not any(plural == "job" for plural, _, _ in grm.CAPTURED)
 
     def test_pvc_data_is_not_captured(self) -> None:

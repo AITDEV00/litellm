@@ -112,6 +112,13 @@ spec:
             # moving prod transactions into the dev database.
             - name: REDIS_DB
               value: "1"
+            # Dev has its own Redis password Secret identity; the value is the
+            # same shared Redis credential but the object is not prod's.
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-redis-password-dev
+                  key: password
             # Client-distribution slice: dev has its own RustFS store
             # (rustfs-dev) with its own credentials, so override the
             # base's prod values.
@@ -268,7 +275,7 @@ spec:
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: litellm-redis-password
+                  name: litellm-redis-password-dev
                   key: password
             - name: REDIS_CONNECTION_POOL_TIMEOUT
               value: "10"
@@ -341,6 +348,9 @@ spec:
         - name: config
           configMap:
             name: litellm-config-dev
+        - name: hooks
+          configMap:
+            name: litellm-hooks-dev
         - name: collector-socket
           emptyDir:
             sizeLimit: 1Mi

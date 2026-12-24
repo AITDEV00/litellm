@@ -33,9 +33,9 @@ from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 import litellm.proxy.proxy_server as ps
+from litellm.proxy.management_helpers.audit_logs import track_audit_task
 from litellm.proxy.proxy_server import (
     ProxyStartupEvent,
-    initialize_shared_aiohttp_session,
     _resolve_pydantic_type,
     _resolve_typed_dict_type,
     cleanup_router_config_variables,
@@ -43,14 +43,13 @@ from litellm.proxy.proxy_server import (
     get_litellm_model_info,
     initialize,
     initialize_from_worker_config,
+    initialize_shared_aiohttp_session,
     load_from_azure_key_vault,
     proxy_shutdown_event,
     proxy_startup_event,
     run_ollama_serve,
     save_worker_config,
 )
-
-from litellm.proxy.management_helpers.audit_logs import track_audit_task
 
 from .conftest import normalize
 
@@ -1004,6 +1003,96 @@ async def test_sigterm_while_serving_starts_the_shutdown_budget_clock() -> None:
     assert serving_worker_shutting_down
     assert server_saw_shutdown.get_nowait() is True
     assert handler_after_teardown is server_handler
+
+
+@pytest.mark.asyncio
+async def test_lifespan_closes_failure_spend_loggers_before_the_final_spend_flush(monkeypatch):
+    """Failure spend counters enqueue budget-window increments when they drain,
+    so draining them has to happen before lifespan's final spend flush rather
+    than in proxy_shutdown_event after it."""
+    from datetime import datetime, timezone
+
+    import litellm
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    order: list[str] = []  # mutable-ok: records shutdown call order for the assertion
+    queued_increments: list[str] = []  # mutable-ok: models the budget-window queue
+    committed_increments: list[str] = []  # mutable-ok: models the final spend flush
+    logger_holder: list[ProxyDBLogger] = []  # mutable-ok: callback reads the logger after construction
+
+    async def counter(**counter_args: object) -> None:
+        _ = counter_args
+        while not logger_holder[0]._closed:  # pyright: ignore[reportPrivateUsage]  # wait until close drains this task
+            await asyncio.sleep(0.01)
+        order.append("failure-counter-enqueue")
+        queued_increments.append("budget-window-increment")
+
+    writer: Final = MagicMock()
+    writer.update_database = AsyncMock(return_value=True)
+    logger: Final = ProxyDBLogger(spend_counters=lambda: counter, spend_writer=lambda: writer)
+    logger_holder.append(logger)
+
+    async def flush_spend_handler(**kwargs: object) -> None:
+        _ = kwargs
+        order.append("spend-flush")
+        committed_increments.extend(queued_increments)
+        queued_increments.clear()
+
+    fake_prisma: Final = MagicMock()
+    fake_prisma.disconnect = AsyncMock(side_effect=lambda: order.append("prisma-disconnect"))
+    monkeypatch.setattr(ps, "prisma_client", None, raising=False)
+    monkeypatch.setattr(ps, "scheduler", AsyncIOScheduler())
+    monkeypatch.setattr(ps, "jwt_handler", MagicMock(close=AsyncMock()), raising=False)
+    monkeypatch.setattr(ps, "db_writer_client", None, raising=False)
+    monkeypatch.setattr(ps, "_drain_spend_event_producer_on_shutdown", AsyncMock(), raising=False)
+    monkeypatch.setattr(ps, "_flush_spend_logs_queue_on_shutdown", AsyncMock(), raising=False)
+    monkeypatch.setattr(ps, "_drain_audit_tasks_on_shutdown", AsyncMock(), raising=False)
+    monkeypatch.setattr(ps, "_flush_request_accumulators", AsyncMock(), raising=False)
+    monkeypatch.setattr(ps, "drain_post_call_redis_batches", AsyncMock(), raising=False)
+    monkeypatch.setattr(ps.telemetry_runtime, "stop", AsyncMock())
+    monkeypatch.setattr(ps.proxy_config, "stop_config_sync_subscriber", AsyncMock())
+    monkeypatch.setattr(ps.proxy_config, "stop_auth_cache_invalidation_subscriber", AsyncMock())
+    monkeypatch.setattr(ps.openai_agents_turn_biller, "drain", AsyncMock())
+    monkeypatch.setattr(
+        ps.proxy_logging_obj.db_spend_update_writer, "db_update_spend_transaction_handler", flush_spend_handler
+    )
+    monkeypatch.setattr(litellm, "cache", None, raising=False)
+
+    clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")} | {
+        "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY": "true"
+    }
+    scheduler: Final = AsyncIOScheduler()
+    try:
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.object(ps, "scheduler", scheduler),
+            patch.dict(ps.general_settings, {"disable_model_info_refresh": True}),
+        ):
+            async with proxy_startup_event(app=None):
+                monkeypatch.setattr(ps, "prisma_client", fake_prisma, raising=False)
+                monkeypatch.setattr(litellm, "callbacks", [logger])
+                monkeypatch.setattr(litellm, "success_callback", [])
+                monkeypatch.setattr(litellm, "failure_callback", [])
+                monkeypatch.setattr(litellm, "_async_success_callback", [])
+                monkeypatch.setattr(litellm, "_async_failure_callback", [])
+                await logger._schedule_failure_spend_counters(  # pyright: ignore[reportPrivateUsage]  # schedule the shutdown drain under test
+                    UserAPIKeyAuth(api_key="hashed-key"),
+                    "hashed-key",
+                    None,
+                    [(0.125, {})],
+                    datetime.now(timezone.utc),
+                )
+    finally:
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+
+    flush_indexes: Final = [index for index, call in enumerate(order) if call == "spend-flush"]
+    enqueue_index: Final = order.index("failure-counter-enqueue")
+    disconnect_index: Final = order.index("prisma-disconnect")
+    assert flush_indexes
+    assert enqueue_index < flush_indexes[-1] < disconnect_index
+    assert committed_increments == ["budget-window-increment"]
 
 
 def test_otel_global_provider_published_after_callback_init():

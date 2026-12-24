@@ -1,18 +1,15 @@
 import asyncio
-from unittest.mock import Mock
-from litellm.proxy.utils import get_redoc_url, get_docs_url
+import math
+from collections import deque
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 from fastapi import Request
 
 import litellm
-from unittest.mock import MagicMock, patch, AsyncMock
-
-
-import httpx
-import math
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_ROWS
-from litellm.proxy.utils import update_spend
+from litellm.proxy.utils import get_docs_url, get_redoc_url, update_spend
 
 # The flush chunks the queue by BATCH_SIZE and then splits each chunk by the row
 # budget, so statement counts below are derived from both rather than hardcoded.
@@ -33,7 +30,7 @@ class MockPrismaClient:
         self.db.litellm_spendlogs.create_many = AsyncMock()
 
         # Initialize transaction lists
-        self.spend_log_transactions = []
+        self.spend_log_transactions = deque()
         self.daily_user_spend_transactions = {}
         self.tool_usage_transactions = []
         self.model_usage_transactions = []
@@ -95,10 +92,10 @@ async def test_update_spend_logs_connection_errors(error_type):
     )
 
     # Add test spend logs
-    prisma_client.spend_log_transactions = [
+    prisma_client.spend_log_transactions = deque([
         {"id": "1", "spend": 10},
         {"id": "2", "spend": 20},
-    ]
+    ])
 
     # Mock the database to fail with connection error twice then succeed
     create_many_mock = AsyncMock()
@@ -137,10 +134,10 @@ async def test_update_spend_logs_max_retries_exceeded(error_type):
     proxy_logging_obj = create_mock_proxy_logging()
 
     # Add test spend logs
-    prisma_client.spend_log_transactions = [
+    prisma_client.spend_log_transactions = deque([
         {"id": "1", "spend": 10},
         {"id": "2", "spend": 20},
-    ]
+    ])
 
     # Mock the database to always fail
     create_many_mock = AsyncMock(side_effect=error_type)
@@ -169,10 +166,10 @@ async def test_update_spend_logs_non_connection_error():
     proxy_logging_obj = create_mock_proxy_logging()
 
     # Add test spend logs
-    prisma_client.spend_log_transactions = [
+    prisma_client.spend_log_transactions = deque([
         {"id": "1", "spend": 10},
         {"id": "2", "spend": 20},
-    ]
+    ])
 
     # Mock a different type of error (not connection-related)
     unexpected_error = ValueError("Unexpected database error")
@@ -200,7 +197,7 @@ async def test_update_spend_logs_exponential_backoff():
     proxy_logging_obj = create_mock_proxy_logging()
 
     # Add test spend logs
-    prisma_client.spend_log_transactions = [{"id": "1", "spend": 10}]
+    prisma_client.spend_log_transactions = deque([{"id": "1", "spend": 10}])
 
     # Track sleep times
     sleep_times = []
@@ -246,9 +243,9 @@ async def test_update_spend_logs_multiple_batches_success():
     proxy_logging_obj = create_mock_proxy_logging()
 
     # Create 1500 test spend logs (1.5x BATCH_SIZE)
-    prisma_client.spend_log_transactions = [
+    prisma_client.spend_log_transactions = deque([
         {"id": str(i), "spend": 10} for i in range(1500)
-    ]
+    ])
 
     create_many_mock = AsyncMock(return_value=None)
     prisma_client.db.litellm_spendlogs.create_many = create_many_mock
@@ -283,9 +280,9 @@ async def test_update_spend_logs_multiple_batches_with_failure():
     proxy_logging_obj = create_mock_proxy_logging()
 
     # Create 4000 test spend logs (4x BATCH_SIZE)
-    prisma_client.spend_log_transactions = [
+    prisma_client.spend_log_transactions = deque([
         {"id": str(i), "spend": 10} for i in range(4000)
-    ]
+    ])
 
     # Mock to fail on second batch first attempt, then succeed
     call_count = 0
@@ -332,11 +329,11 @@ async def test_update_spend_logs_drops_row_prisma_cannot_encode_and_keeps_the_re
     of being requeued at the head of the queue where it would block every tenant."""
     prisma_client = MockPrismaClient()
     proxy_logging_obj = create_mock_proxy_logging()
-    prisma_client.spend_log_transactions = [
+    prisma_client.spend_log_transactions = deque([
         {"request_id": "good-1", "request_tags": '["a"]'},
         {"request_id": "poison", "request_tags": "\ud800"},
         {"request_id": "good-2", "request_tags": '["b"]'},
-    ]
+    ])
     written = []
 
     async def create_many(data, skip_duplicates):
@@ -349,5 +346,5 @@ async def test_update_spend_logs_drops_row_prisma_cannot_encode_and_keeps_the_re
     await update_spend(prisma_client, None, proxy_logging_obj)
 
     assert sorted(written) == ["good-1", "good-2"]
-    assert prisma_client.spend_log_transactions == []
+    assert list(prisma_client.spend_log_transactions) == []
     proxy_logging_obj.failure_handler.assert_not_called()

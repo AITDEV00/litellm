@@ -253,7 +253,6 @@ def _state(tmp_path: Path, **overrides) -> Path:
     for _, doc in manifests:
         kind: Final = doc["kind"]
         name: Final = doc["metadata"]["name"]
-        ns: Final = doc["metadata"].get("namespace", "")
         objects.append(f"{kind}/{name}")
         if kind in ("Deployment", "StatefulSet"):
             plural: Final = "deployment" if kind == "Deployment" else "statefulset"
@@ -324,7 +323,7 @@ def _health_stub(tmp_path: Path) -> str:
     import threading
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802  # stdlib handler method name
+        def do_GET(self) -> None:
             authorized = self.path.startswith("/v1/models")
             if authorized and not self.headers.get("Authorization", "").startswith("Bearer sk-"):
                 self.send_response(401)
@@ -550,7 +549,7 @@ class TestImageProvenance:
 
     def test_expected_images_compare_by_container_name(self) -> None:
         lines: Final = (_PACKAGE / "expected-images.txt").read_text().splitlines()
-        broker: Final = [l for l in lines if "litellm-mcp-broker" in l]
+        broker: Final = [line for line in lines if "litellm-mcp-broker" in line]
         assert len(broker) == 2
         assert any("|broker|" in line for line in broker)
         assert any("|source-link|" in line for line in broker)

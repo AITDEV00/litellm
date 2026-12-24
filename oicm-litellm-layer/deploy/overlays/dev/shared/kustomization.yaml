@@ -1,0 +1,11 @@
+# Dev's isolated copies of the shared base resources. The content still comes
+# from deploy/base/shared (one source of truth), but the -dev suffix gives dev
+# its own identities so applying the dev overlay cannot overwrite prod's
+# ConfigMap/litellm-hooks or Secret/litellm-redis-password.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../../base/shared
+
+nameSuffix: -dev

@@ -16,15 +16,27 @@ Run with the controller's test extra:
 
 from __future__ import annotations
 
-import base64
+import importlib.util
 import re
+import sys
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlparse
 
 import pytest
 import yaml
-from tests.deploy.helpers import by_key, render_overlay
+from tests.deploy.helpers import (
+    by_key,
+    container_by_name,
+    env_entries,
+    env_sources,
+    first_container,
+    pod_spec,
+    render_overlay,
+    secret_value,
+    selector_labels,
+    selector_targets_label,
+)
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _OVERLAYS: Final = _LAYER_ROOT / "deploy" / "overlays"
@@ -34,13 +46,9 @@ _OVERLAYS: Final = _LAYER_ROOT / "deploy" / "overlays"
 # is the prod name plus "-dev".
 _DEV_SUFFIX: Final = "-dev"
 
-# Objects both environments share on purpose, so they must render byte-identical
-# and must NOT be suffixed. A dev-only edit to one of these would change prod.
-#
-# Only the genuinely shared secrets and config live here. The RustFS object
-# store is NOT shared: it is per-environment, so dev renders it suffixed and is
-# checked by the rustfs-specific tests below, not by these shared lists.
-_SHARED_UNSUFFIXED: Final = (
+# Prod's shared ConfigMap/Secret. Dev renders the same content under -dev names
+# (deploy/overlays/dev/shared), so applying dev can never overwrite these.
+_SHARED_PROD_OBJECTS: Final = (
     "ConfigMap/litellm-hooks",
     "Secret/litellm-redis-password",
 )
@@ -74,6 +82,8 @@ _EXPECTED_ENV_DIFFS: Final = frozenset(
         # against its own Entra app registration, so the audience differs. The
         # JWKS and issuer are the same tenant.
         "JWT_AUDIENCE",  # dev: staging app id, prod: prod app id
+        # Shared Redis credential content, isolated object name per environment.
+        "REDIS_PASSWORD",  # dev: litellm-redis-password-dev Secret
     }
 )
 
@@ -126,7 +136,6 @@ _STORE_OBJECT_SETS: Final = {
     "NetworkPolicy/rustfs": "rustfs-dev",
     "Secret/litellm-rustfs-credentials": "rustfs-dev",
     "ConfigMap/litellm-rustfs-bootstrap": "rustfs-dev",
-    "Job/litellm-rustfs-bootstrap": "rustfs-dev",
 }
 
 # Bucket names per environment. Dev uses its own so a dev sync cannot write a
@@ -170,39 +179,22 @@ _EXPECTED_TOP_LEVEL_CONFIG_DIFFS: Final = frozenset(
 )
 
 
-def _render(overlay: str) -> dict[str, dict]:
-    """Render one overlay the way the Makefile applies it."""
-    return by_key(render_overlay(overlay))
-
-
 @pytest.fixture(scope="module")
 def prod() -> dict[str, dict]:
-    return _render("prod")
+    return by_key(render_overlay("prod"))
 
 
 @pytest.fixture(scope="module")
 def dev() -> dict[str, dict]:
-    return _render("dev")
+    return by_key(render_overlay("dev"))
 
 
-def _container(doc: dict) -> dict:
-    return doc["spec"]["template"]["spec"]["containers"][0]
-
-
-def _env_sources(doc: dict) -> dict[str, object]:
-    """Map each env var to where its value comes from, so a source swap is caught."""
-    out: dict[str, object] = {}
-    for entry in _container(doc).get("env", []):
-        value_from = entry.get("valueFrom") or {}
-        if "secretKeyRef" in value_from:
-            ref = value_from["secretKeyRef"]
-            out[entry["name"]] = ("secret", ref["name"], ref["key"])
-        elif "configMapKeyRef" in value_from:
-            ref = value_from["configMapKeyRef"]
-            out[entry["name"]] = ("configmap", ref["name"], ref["key"])
-        else:
-            out[entry["name"]] = ("value", entry.get("value"))
-    return out
+@pytest.fixture(scope="module")
+def bootstrap_overlays() -> dict[str, dict[str, dict]]:
+    return {
+        "prod": by_key(render_overlay("prod/rustfs-bootstrap")),
+        "dev": by_key(render_overlay("dev/rustfs-bootstrap")),
+    }
 
 
 def test_every_prod_object_has_a_dev_counterpart(prod: dict[str, dict], dev: dict[str, dict]):
@@ -215,7 +207,7 @@ def test_every_prod_object_has_a_dev_counterpart(prod: dict[str, dict], dev: dic
     suffix would make it `litellm-rustfs-source-broker-dev`.
     """
     expected = {
-        key if key in _SHARED_UNSUFFIXED else f"{key.split('/')[0]}/{key.split('/')[1]}{_DEV_SUFFIX}"
+        f"{key.split('/')[0]}/{key.split('/')[1]}{_DEV_SUFFIX}"
         for key in prod
         if key not in _PROD_ONLY_OBJECTS
     }
@@ -243,16 +235,30 @@ def test_prod_only_objects_are_absent_from_dev(prod: dict[str, dict], dev: dict[
         assert suffixed not in dev, f"{suffixed} must not exist; dev reads CNPG's own Secret"
 
 
-def test_shared_objects_are_identical(prod: dict[str, dict], dev: dict[str, dict]):
-    """The shared ConfigMap and Redis Secret must render identically.
+def test_dev_never_renders_prod_shared_identities(dev: dict[str, dict]):
+    """Dev must not contain prod's shared ConfigMap/Secret identities.
 
-    These are the objects dev mounts from prod on purpose. If one diverges, a
-    dev-only edit has silently changed what prod serves.
+    Applying a dev overlay that carried these names would overwrite the objects
+    prod serves. Dev renders its own -dev copies instead.
     """
-    for key in _SHARED_UNSUFFIXED:
+    for key in _SHARED_PROD_OBJECTS:
+        assert key not in dev, f"dev render still contains prod-shared identity {key}"
+
+
+def test_dev_shared_copies_preserve_prod_shared_content(prod: dict[str, dict], dev: dict[str, dict]):
+    """Dev's suffixed copies must carry the same shared content as prod.
+
+    The object identity is isolated, but the hooks code and Redis password value
+    must stay one shared source so dev cannot silently diverge from prod bytes.
+    """
+    for key in _SHARED_PROD_OBJECTS:
         assert key in prod, f"{key} must be declared in prod"
-        assert key in dev, f"{key} must be shared into dev unsuffixed"
-        assert prod[key] == dev[key], f"{key} differs between prod and dev"
+        kind, name = key.split("/", 1)
+        dev_key = f"{kind}/{name}{_DEV_SUFFIX}"
+        assert dev_key in dev, f"{dev_key} must be declared in dev"
+        prod_payload = {field: value for field, value in prod[key].items() if field != "metadata"}
+        dev_payload = {field: value for field, value in dev[dev_key].items() if field != "metadata"}
+        assert prod_payload == dev_payload, f"{dev_key} content differs from {key}"
 
 
 def test_rustfs_store_is_per_environment(prod: dict[str, dict], dev: dict[str, dict]):
@@ -278,8 +284,8 @@ def test_rustfs_store_is_per_environment(prod: dict[str, dict], dev: dict[str, d
             assert own.get("app") == label, (
                 f"{dev_key} must carry app={label!r} so it cannot select prod's pods, got {own.get('app')!r}"
             )
-    dev_creds = _secret_value(dev["Secret/litellm-rustfs-credentials-dev"], "access-key")
-    prod_creds = _secret_value(prod["Secret/litellm-rustfs-credentials"], "access-key")
+    dev_creds = secret_value(dev["Secret/litellm-rustfs-credentials-dev"], "access-key")
+    prod_creds = secret_value(prod["Secret/litellm-rustfs-credentials"], "access-key")
     assert dev_creds and prod_creds and dev_creds != prod_creds, "dev and prod must hold different RustFS credentials"
     dev_script = dev["ConfigMap/litellm-rustfs-bootstrap-dev"]["data"]["bootstrap.sh"]
     prod_script = prod["ConfigMap/litellm-rustfs-bootstrap"]["data"]["bootstrap.sh"]
@@ -304,10 +310,99 @@ def test_rustfs_store_is_per_environment(prod: dict[str, dict], dev: dict[str, d
     assert allowed == {"litellm-proxy-dev", "rustfs-dev"}, f"dev store policy must allow only dev pods, got {allowed}"
 
 
+def test_bootstrap_job_is_absent_from_default_overlay_renders(prod: dict[str, dict], dev: dict[str, dict]):
+    """Normal overlay applies must not create the bucket-mutating bootstrap Job."""
+    assert "Job/litellm-rustfs-bootstrap" not in prod
+    assert "Job/litellm-rustfs-bootstrap-dev" not in dev
+
+
+def test_bootstrap_overlays_render_isolated_digest_pinned_jobs(
+    bootstrap_overlays: dict[str, dict[str, dict]],
+):
+    """The separate bootstrap overlays render each environment's own Job.
+
+    The Job is outside the gateway overlay so it needs an explicit apply; its mc
+    image is digest-pinned, and the dev Job points at dev's config, store,
+    credentials, and label.
+    """
+    prod_job = bootstrap_overlays["prod"]["Job/litellm-rustfs-bootstrap"]
+    dev_job = bootstrap_overlays["dev"]["Job/litellm-rustfs-bootstrap-dev"]
+    assert "Job/litellm-rustfs-bootstrap-dev" not in bootstrap_overlays["prod"]
+    assert "Job/litellm-rustfs-bootstrap" not in bootstrap_overlays["dev"]
+
+    prod_container = first_container(prod_job)
+    dev_container = first_container(dev_job)
+    assert prod_container["image"] == dev_container["image"]
+    assert "@sha256:" in prod_container["image"] and ":latest" not in prod_container["image"], (
+        f"bootstrap mc image must be digest-pinned, got {prod_container['image']!r}"
+    )
+
+    assert prod_job["metadata"]["labels"]["app"] == "rustfs"
+    assert dev_job["metadata"]["labels"]["app"] == "rustfs-dev"
+    assert prod_job["spec"]["template"]["metadata"]["labels"]["app"] == "rustfs"
+    assert dev_job["spec"]["template"]["metadata"]["labels"]["app"] == "rustfs-dev"
+
+    prod_env = env_entries(prod_container)
+    dev_env = env_entries(dev_container)
+    assert prod_env["RUSTFS_ENDPOINT_URL"]["value"] == "http://rustfs.adeo-litellm.svc.cluster.local:9000"
+    assert dev_env["RUSTFS_ENDPOINT_URL"]["value"] == "http://rustfs-dev.adeo-litellm.svc.cluster.local:9000"
+    assert prod_env["RUSTFS_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "litellm-rustfs-credentials"
+    assert dev_env["RUSTFS_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "litellm-rustfs-credentials-dev"
+    assert prod_env["RUSTFS_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "litellm-rustfs-credentials"
+    assert dev_env["RUSTFS_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "litellm-rustfs-credentials-dev"
+
+    prod_volumes = {volume["name"]: volume for volume in pod_spec(prod_job)["volumes"]}
+    dev_volumes = {volume["name"]: volume for volume in pod_spec(dev_job)["volumes"]}
+    assert prod_volumes["script"]["configMap"]["name"] == "litellm-rustfs-bootstrap"
+    assert dev_volumes["script"]["configMap"]["name"] == "litellm-rustfs-bootstrap-dev"
+    assert set(bootstrap_overlays["prod"]) == {"Job/litellm-rustfs-bootstrap"}
+    assert set(bootstrap_overlays["dev"]) == {"Job/litellm-rustfs-bootstrap-dev"}
+
+
+@pytest.mark.parametrize(
+    ("env", "job_key"),
+    (("prod", "Job/litellm-rustfs-bootstrap"), ("dev", "Job/litellm-rustfs-bootstrap-dev")),
+)
+def test_bootstrap_job_references_resolve_in_main_overlay(
+    env: str,
+    job_key: str,
+    bootstrap_overlays: dict[str, dict[str, dict]],
+    prod: dict[str, dict],
+    dev: dict[str, dict],
+) -> None:
+    """Required apply order: main overlay first, then the bootstrap Job overlay."""
+    main_documents = prod if env == "prod" else dev
+    job = bootstrap_overlays[env][job_key]
+    pod = pod_spec(job)
+    configmap_refs = {
+        str(volume["configMap"]["name"])
+        for volume in pod.get("volumes", [])
+        if isinstance(volume.get("configMap"), dict)
+    }
+    secret_refs = {
+        str(entry["valueFrom"]["secretKeyRef"]["name"])
+        for container in pod.get("containers", [])
+        for entry in container.get("env", [])
+        if isinstance((entry.get("valueFrom") or {}).get("secretKeyRef"), dict)
+    }
+    main_configmaps = {key.split("/", 1)[1] for key in main_documents if key.startswith("ConfigMap/")}
+    main_secrets = {key.split("/", 1)[1] for key in main_documents if key.startswith("Secret/")}
+    assert configmap_refs, "bootstrap Job must reference its script ConfigMap"
+    assert secret_refs, "bootstrap Job must reference its credential Secret"
+    assert configmap_refs <= main_configmaps, (
+        f"{env} bootstrap Job ConfigMap references missing from the main overlay: "
+        f"{sorted(configmap_refs - main_configmaps)}"
+    )
+    assert secret_refs <= main_secrets, (
+        f"{env} bootstrap Job Secret references missing from the main overlay: "
+        f"{sorted(secret_refs - main_secrets)}"
+    )
+
+
 def test_deployment_env_keys_match(prod: dict[str, dict], dev: dict[str, dict]):
     """The two Deployments must set the same env vars, bar the declared swaps."""
-    prod_env = set(_env_sources(prod["Deployment/litellm-proxy"]))
-    dev_env = set(_env_sources(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"]))
+    prod_env = set(env_sources(first_container(prod["Deployment/litellm-proxy"])))
+    dev_env = set(env_sources(first_container(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"])))
     assert prod_env - dev_env == _PROD_ONLY_ENV_VARS, (
         f"env vars only in prod: {sorted((prod_env - dev_env) - _PROD_ONLY_ENV_VARS)}"
     )
@@ -318,8 +413,8 @@ def test_deployment_env_keys_match(prod: dict[str, dict], dev: dict[str, dict]):
 
 def test_deployment_env_diff_is_only_the_expected_values(prod: dict[str, dict], dev: dict[str, dict]):
     """Every env difference must be one the dev overlay declares."""
-    prod_env = _env_sources(prod["Deployment/litellm-proxy"])
-    dev_env = _env_sources(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"])
+    prod_env = env_sources(first_container(prod["Deployment/litellm-proxy"]))
+    dev_env = env_sources(first_container(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"]))
     differing = {name for name in prod_env if name in dev_env and prod_env[name] != dev_env[name]}
     unexpected = differing - _EXPECTED_ENV_DIFFS
     assert not unexpected, f"env vars differ without being declared in the dev overlay: {sorted(unexpected)}"
@@ -334,8 +429,8 @@ def test_deployment_image_and_probe_shape_match(prod: dict[str, dict], dev: dict
     declares its own debug surface. The `config` volume's source is also
     expected to differ, because dev mounts its own ConfigMap.
     """
-    prod_container = _container(prod["Deployment/litellm-proxy"])
-    dev_container = _container(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"])
+    prod_container = first_container(prod["Deployment/litellm-proxy"])
+    dev_container = first_container(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"])
     for field in ("ports", "readinessProbe", "livenessProbe", "resources", "lifecycle"):
         assert prod_container.get(field) == dev_container.get(field), (
             f"container field {field!r} differs between prod and dev"
@@ -376,14 +471,17 @@ def test_deployment_image_and_probe_shape_match(prod: dict[str, dict], dev: dict
     }
     assert set(prod_volumes) == set(dev_volumes), "the two Deployments must declare the same volume names"
 
-    # The shared volumes must be byte-identical; only `config` points elsewhere.
-    for name in set(prod_volumes) - {"config"}:
+    # The shared volumes must be byte-identical; only the ConfigMap-backed
+    # `config` and `hooks` volumes point at dev's isolated copies.
+    for name in set(prod_volumes) - {"config", "hooks"}:
         assert prod_volumes[name] == dev_volumes[name], f"volume {name!r} differs between prod and dev"
-    prod_source = prod_volumes["config"]["configMap"]["name"]
-    dev_source = dev_volumes["config"]["configMap"]["name"]
-    assert dev_source == f"{prod_source}{_DEV_SUFFIX}", (
-        f"the config volume must point at the dev copy: expected {prod_source}{_DEV_SUFFIX}, got {dev_source}"
-    )
+    for volume_name in ("config", "hooks"):
+        prod_source = prod_volumes[volume_name]["configMap"]["name"]
+        dev_source = dev_volumes[volume_name]["configMap"]["name"]
+        assert dev_source == f"{prod_source}{_DEV_SUFFIX}", (
+            f"the {volume_name} volume must point at the dev copy: expected "
+            f"{prod_source}{_DEV_SUFFIX}, got {dev_source}"
+        )
 
 
 def _parsed_config(configmap: dict) -> dict:
@@ -434,25 +532,67 @@ _PROD_POD_LABEL: Final = "litellm-proxy"
 _DEV_POD_LABEL: Final = "litellm-proxy-dev"
 
 
-def _selector_labels(document: dict) -> tuple[str, ...]:
-    """Every pod-label value this object selects on, from any selector site.
+def test_selector_helper_honors_match_expressions():
+    """The shared selector helper must see matchExpressions, not only matchLabels."""
+    matching = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "match-expressions", "namespace": "adeo-litellm"},
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [
+                    {"key": "app", "operator": "In", "values": [_PROD_POD_LABEL]},
+                ]
+            }
+        },
+    }
+    other = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "other", "namespace": "adeo-litellm"},
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [
+                    {"key": "app", "operator": "In", "values": [_DEV_POD_LABEL]},
+                ]
+            }
+        },
+    }
+    assert _PROD_POD_LABEL in selector_labels(matching)
+    assert selector_targets_label(matching, "app", _PROD_POD_LABEL)
+    assert _PROD_POD_LABEL not in selector_labels(other)
+    assert not selector_targets_label(other, "app", _PROD_POD_LABEL)
 
-    Covers both selector shapes (Service's flat `selector`, the others'
-    `matchLabels`) and the Deployment's topology spread constraint, which is a
-    third place the pod label appears and which a Service selector bug hides in.
-    """
-    spec = document.get("spec") or {}
-    found: list[str] = []
-    selector = spec.get("selector")
-    if isinstance(selector, dict):
-        if isinstance(selector.get("matchLabels"), dict):
-            found.extend(str(v) for v in selector["matchLabels"].values())
-        found.extend(str(v) for v in selector.values() if isinstance(v, str))
-    template_spec = (spec.get("template") or {}).get("spec") or {}
-    for constraint in template_spec.get("topologySpreadConstraints") or []:
-        match_labels = (constraint.get("labelSelector") or {}).get("matchLabels") or {}
-        found.extend(str(v) for v in match_labels.values())
-    return tuple(found)
+
+def _selector_with_expression(key: str, operator: str, values: list[str] | None = None) -> dict:
+    expression: dict[str, object] = {"key": key, "operator": operator}
+    if values is not None:
+        expression["values"] = values
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "selector-expression", "namespace": "adeo-litellm"},
+        "spec": {"podSelector": {"matchExpressions": [expression]}},
+    }
+
+
+def test_selector_helper_fails_closed_for_negative_and_existence_operators():
+    not_in_other = _selector_with_expression("app", "NotIn", [_DEV_POD_LABEL])
+    assert selector_targets_label(not_in_other, "app", _PROD_POD_LABEL), (
+        "app NotIn [dev] selects prod pods, so the oracle must report the prod label as targeted"
+    )
+    not_in_prod = _selector_with_expression("app", "NotIn", [_PROD_POD_LABEL])
+    assert not selector_targets_label(not_in_prod, "app", _PROD_POD_LABEL)
+
+    does_not_exist = _selector_with_expression("app", "DoesNotExist")
+    assert not selector_targets_label(does_not_exist, "app", _PROD_POD_LABEL)
+
+    exists = _selector_with_expression("app", "Exists")
+    assert selector_targets_label(exists, "app", _PROD_POD_LABEL)
+
+    unsupported = _selector_with_expression("app", "FutureOperator", [_PROD_POD_LABEL])
+    with pytest.raises(ValueError, match="unsupported label selector operator"):
+        selector_targets_label(unsupported, "app", _PROD_POD_LABEL)
 
 
 def test_dev_selectors_never_target_prod_pods(dev: dict[str, dict]):
@@ -464,7 +604,9 @@ def test_dev_selectors_never_target_prod_pods(dev: dict[str, dict]):
     wrote PRODUCTION. A selector value is a pod label, so a dev object naming the
     prod label is always a routing bug, never a coincidence.
     """
-    offenders = {key: _selector_labels(doc) for key, doc in dev.items() if _PROD_POD_LABEL in _selector_labels(doc)}
+    offenders = {
+        key: selector_labels(doc) for key, doc in dev.items() if selector_targets_label(doc, "app", _PROD_POD_LABEL)
+    }
     assert not offenders, (
         f"dev objects select the prod pod label {_PROD_POD_LABEL!r}, so they route to production: {offenders}"
     )
@@ -488,11 +630,12 @@ def test_dev_label_is_declared_in_one_place(dev: dict[str, dict], prod: dict[str
     what stops a future edit from setting one site by hand and letting the others
     drift back to the base value.
 
-    Scoped to the suffixed gateway objects: the shared `litellm-hooks` ConfigMap
-    and `litellm-redis-password` Secret are pulled in one level up and are
-    deliberately unsuffixed and unlabeled, so they are not part of this contract.
+    Scoped to the suffixed gateway objects: the shared content copies
+    (`litellm-hooks-dev`, `litellm-redis-password-dev`) are pulled in one level
+    up and are unlabeled, so they are not part of this contract.
     """
     store_names = {f"{k}/{n}{_DEV_SUFFIX}" for k, n in (s.split("/", 1) for s in _STORE_OBJECT_SETS)}
+    shared_names = {f"{key.split('/', 1)[0]}/{key.split('/', 1)[1]}{_DEV_SUFFIX}" for key in _SHARED_PROD_OBJECTS}
     broker_names = {
         "Deployment/litellm-mcp-broker-dev",
         "Service/litellm-mcp-broker-dev",
@@ -501,7 +644,9 @@ def test_dev_label_is_declared_in_one_place(dev: dict[str, dict], prod: dict[str
         "Ingress/litellm-mcp-tunnel-dev",
     }
     gateway = {
-        key: doc for key, doc in dev.items() if key.endswith(_DEV_SUFFIX) and key not in store_names | broker_names
+        key: doc
+        for key, doc in dev.items()
+        if key.endswith(_DEV_SUFFIX) and key not in store_names | shared_names | broker_names
     }
     assert gateway, "expected the suffixed gateway objects in the dev render"
     for key, doc in gateway.items():
@@ -509,28 +654,22 @@ def test_dev_label_is_declared_in_one_place(dev: dict[str, dict], prod: dict[str
         assert own.get("app") == _DEV_POD_LABEL, (
             f"{key} must carry app={_DEV_POD_LABEL!r} on its own labels, got {own.get('app')!r}"
         )
-        assert _PROD_POD_LABEL not in _selector_labels(doc), f"{key} still selects the prod pod label"
+        assert not selector_targets_label(doc, "app", _PROD_POD_LABEL), f"{key} still selects the prod pod label"
     for key in ("Service/litellm-proxy", "PodDisruptionBudget/litellm-proxy-pdb"):
-        assert _PROD_POD_LABEL in _selector_labels(prod[key]), f"prod {key} must still select app={_PROD_POD_LABEL!r}"
-
-
-def _secret_value(secret: dict, key: str) -> str:
-    """Read one key from a rendered Secret, from either `data` or `stringData`."""
-    if key in (secret.get("stringData") or {}):
-        return str(secret["stringData"][key])
-    raw = (secret.get("data") or {}).get(key)
-    return base64.b64decode(raw).decode() if raw else ""
+        assert selector_targets_label(prod[key], "app", _PROD_POD_LABEL), (
+            f"prod {key} must still select app={_PROD_POD_LABEL!r}"
+        )
 
 
 def _env_secret_source(deployment: dict, env_name: str) -> tuple[str, str]:
     """Where one env var comes from, as (secretName, key). Fails if it is inline."""
-    for entry in _container(deployment).get("env", []):
-        if entry["name"] != env_name:
-            continue
-        ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
-        assert ref, f"{env_name} must come from a Secret, never an inline value"
-        return ref["name"], ref["key"]
-    raise AssertionError(f"no {env_name} env var on the Deployment")
+    sources = env_sources(first_container(deployment))
+    assert env_name in sources, f"no {env_name} env var on the Deployment"
+    source = sources[env_name]
+    assert isinstance(source, tuple) and source and source[0] == "secret", (
+        f"{env_name} must come from a Secret, never an inline value: {source!r}"
+    )
+    return str(source[1]), str(source[2])
 
 
 def test_dev_database_env_never_reads_a_prod_shaped_secret(dev: dict[str, dict]):
@@ -579,7 +718,7 @@ def test_dev_and_prod_database_urls_target_different_hosts(prod: dict[str, dict]
     lands in prod spend logs and model tables, and the dev janitor has nothing
     real to archive.
     """
-    prod_url = _secret_value(prod["Secret/litellm-db-credentials"], "DATABASE_URL")
+    prod_url = secret_value(prod["Secret/litellm-db-credentials"], "DATABASE_URL")
     prod_host = urlparse(prod_url).hostname
     assert prod_host, f"could not parse a host out of the prod DATABASE_URL: {prod_url!r}"
 
@@ -597,37 +736,17 @@ def test_dev_and_prod_database_urls_target_different_hosts(prod: dict[str, dict]
     assert _DEV_DB_HOST not in prod_url, f"prod DATABASE_URL points at the dev host {_DEV_DB_HOST!r}: {prod_url!r}"
 
 
-def _container_named(doc: dict, name: str) -> dict:
-    return next(container for container in doc["spec"]["template"]["spec"]["containers"] if container["name"] == name)
-
-
-def _env_sources_for(doc: dict, container_name: str) -> dict[str, object]:
-    """Map one container's env vars to where their values come from."""
-    out: dict[str, object] = {}
-    for entry in _container_named(doc, container_name).get("env", []):
-        value_from = entry.get("valueFrom") or {}
-        if "secretKeyRef" in value_from:
-            ref = value_from["secretKeyRef"]
-            out[entry["name"]] = ("secret", ref["name"], ref["key"])
-        elif "configMapKeyRef" in value_from:
-            ref = value_from["configMapKeyRef"]
-            out[entry["name"]] = ("configmap", ref["name"], ref["key"])
-        else:
-            out[entry["name"]] = ("value", entry.get("value"))
-    return out
-
-
 def test_collector_sidecar_is_dev_only(prod: dict[str, dict], dev: dict[str, dict]) -> None:
     """The collector sidecar is scoped to dev; prod must not gain a collector container."""
     prod_names = {
-        container["name"] for container in prod["Deployment/litellm-proxy"]["spec"]["template"]["spec"]["containers"]
+        container["name"] for container in pod_spec(prod["Deployment/litellm-proxy"])["containers"]
     }
     dev_deployment = dev["Deployment/litellm-proxy-dev"]
-    dev_names = {container["name"] for container in dev_deployment["spec"]["template"]["spec"]["containers"]}
+    dev_names = {container["name"] for container in pod_spec(dev_deployment)["containers"]}
     assert "collector" not in prod_names
     assert "collector" in dev_names
-    dev_collector = _container_named(dev_deployment, "collector")
-    dev_gateway = _container_named(dev_deployment, "litellm")
+    dev_collector = container_by_name(dev_deployment, "collector")
+    dev_gateway = container_by_name(dev_deployment, "litellm")
     assert dev_collector["image"] == dev_gateway["image"]
 
 
@@ -659,11 +778,88 @@ _COLLECTOR_DATA_PLANE_ENV: Final = frozenset(
 _COLLECTOR_ONLY_ENV: Final = frozenset({"CONFIG_FILE_PATH", "LITELLM_JOB_ROLE"})
 
 
+_DEV_EXACT_SECRET_REFS: Final = {
+    "litellm": {
+        "LITELLM_MASTER_KEY": ("litellm-master-key-dev", "master-key"),
+        "UI_PASSWORD": ("litellm-master-key-dev", "master-key"),
+        "LITELLM_SALT_KEY": ("litellm-salt-key-dev", "salt-key"),
+        "DATABASE_HOST": ("adeo-litellm-postgres-dev-app", "host"),
+        "DATABASE_USERNAME": ("adeo-litellm-postgres-dev-app", "username"),
+        "DATABASE_PASSWORD": ("adeo-litellm-postgres-dev-app", "password"),
+        "DATABASE_NAME": ("adeo-litellm-postgres-dev-app", "dbname"),
+        "REDIS_PASSWORD": ("litellm-redis-password-dev", "password"),
+        "DRAIN_ENDPOINT_TOKEN": ("litellm-drain-token-dev", "drain-token"),
+        "RUSTFS_ACCESS_KEY": ("litellm-rustfs-credentials-dev", "access-key"),
+        "RUSTFS_SECRET_KEY": ("litellm-rustfs-credentials-dev", "secret-key"),
+        "MCP_SOURCE_BROKER_PEPPER": ("litellm-mcp-source-broker-dev", "pepper"),
+        "MCP_SOURCE_BROKER_SERVICE_TOKEN": ("litellm-mcp-source-broker-dev", "service-token"),
+        "MICROSOFT_CLIENT_ID": ("litellm-microsoft-sso-dev", "MICROSOFT_CLIENT_ID", True),
+        "MICROSOFT_CLIENT_SECRET": ("litellm-microsoft-sso-dev", "MICROSOFT_CLIENT_SECRET", True),
+        "MICROSOFT_TENANT": ("litellm-microsoft-sso-dev", "MICROSOFT_TENANT", True),
+        "HAMSA_API_KEY": ("litellm-provider-hamsa-dev", "api-key"),
+    },
+    "collector": {
+        "LITELLM_MASTER_KEY": ("litellm-master-key-dev", "master-key"),
+        "LITELLM_SALT_KEY": ("litellm-salt-key-dev", "salt-key"),
+        "DATABASE_HOST": ("adeo-litellm-postgres-dev-app", "host"),
+        "DATABASE_USERNAME": ("adeo-litellm-postgres-dev-app", "username"),
+        "DATABASE_PASSWORD": ("adeo-litellm-postgres-dev-app", "password"),
+        "DATABASE_NAME": ("adeo-litellm-postgres-dev-app", "dbname"),
+        "REDIS_PASSWORD": ("litellm-redis-password-dev", "password"),
+    },
+}
+
+
+def _operator_owned_names() -> frozenset[str]:
+    inventory = Path(__file__).resolve().parents[2] / "scripts" / "release_apply_inventory.py"
+    spec = importlib.util.spec_from_file_location("release_apply_inventory_parity", inventory)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["release_apply_inventory_parity"] = module
+    spec.loader.exec_module(module)
+    return frozenset(
+        obj.name for obj in module.inventory() if obj.lifecycle in (module.OPERATOR, module.EXCLUDED)
+    )
+
+
+def test_dev_secret_refs_are_pinned_to_exact_names_and_keys(dev: dict[str, dict]) -> None:
+    deployment = dev["Deployment/litellm-proxy-dev"]
+    for container_name, expected in _DEV_EXACT_SECRET_REFS.items():
+        sources = env_sources(container_by_name(deployment, container_name))
+        for env_name, secret_ref in expected.items():
+            name, key, *optional = secret_ref
+            assert sources[env_name] == ("secret", name, key, bool(optional and optional[0])), (
+                f"{container_name}.{env_name} must read Secret/{name} key {key!r}"
+            )
+
+
+_SHARED_DEV_REFS: Final = frozenset({"ConfigMap/litellm-logo"})
+
+
+def test_dev_secret_and_configmap_refs_resolve_or_are_declared_operator_owned(dev: dict[str, dict]) -> None:
+    deployment = dev["Deployment/litellm-proxy-dev"]
+    operator_owned = _operator_owned_names()
+    refs: set[tuple[str, str]] = set()
+    for container in pod_spec(deployment)["containers"]:
+        for source in env_sources(container).values():
+            if isinstance(source, tuple) and source and source[0] in ("secret", "configmap"):
+                refs.add((str(source[0]), str(source[1])))
+    for volume in pod_spec(deployment).get("volumes", []):
+        if isinstance(volume.get("configMap"), dict):
+            refs.add(("configmap", str(volume["configMap"]["name"])))
+    for kind, name in sorted(refs):
+        key = f"{'Secret' if kind == 'secret' else 'ConfigMap'}/{name}"
+        assert key in dev or name in operator_owned or key in _SHARED_DEV_REFS, (
+            f"dev Deployment references {key}, which is neither in the dev render, declared operator-owned, "
+            "nor an explicitly allowed shared object"
+        )
+
+
 def test_dev_collector_env_matches_gateway_env(dev: dict[str, dict]) -> None:
     """The dev collector must never see a different DB, Redis, or secret source than the dev gateway."""
     deployment = dev["Deployment/litellm-proxy-dev"]
-    gateway = _env_sources_for(deployment, "litellm")
-    collector = _env_sources_for(deployment, "collector")
+    gateway = env_sources(container_by_name(deployment, "litellm"))
+    collector = env_sources(container_by_name(deployment, "collector"))
     assert set(collector) - set(gateway) == _COLLECTOR_ONLY_ENV
     assert _COLLECTOR_DATA_PLANE_ENV <= set(collector), "collector is missing required data-plane env"
     assert _COLLECTOR_DATA_PLANE_ENV <= set(gateway), "gateway is missing shared data-plane env"

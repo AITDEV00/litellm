@@ -266,18 +266,18 @@ data:
 ---
 apiVersion: batch/v1
 kind: Job
-metadata: {name: litellm-rustfs-bootstrap, namespace: adeo-litellm, labels: {app: litellm-rustfs-bootstrap}}
+metadata: {name: litellm-rustfs-bootstrap, namespace: adeo-litellm, labels: {app: rustfs}}
 spec:
   backoffLimit: 6
   ttlSecondsAfterFinished: 3600
   template:
-    metadata: {labels: {app: litellm-rustfs-bootstrap}}
+    metadata: {labels: {app: rustfs}}
     spec:
       restartPolicy: Never
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532}
       containers:
         - name: mc
-          image: registry.adeoaiengine.ecouncil.ae/minio/mc:latest
+          image: registry.adeoaiengine.ecouncil.ae/minio/mc@sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd
           command: [/bin/sh, /scripts/bootstrap.sh]
           env:
             - {name: RUSTFS_ENDPOINT_URL, value: "http://rustfs.adeo-litellm.svc.cluster.local:9000"}
@@ -298,10 +298,14 @@ spec:
   ingress:
     - from:
         - podSelector: {matchLabels: {app: litellm-proxy}}
-        - podSelector: {matchLabels: {app: litellm-proxy-dev}}
-        - podSelector: {matchLabels: {app: litellm-rustfs-bootstrap}}
+        - podSelector: {matchLabels: {app: rustfs}}
       ports: [{protocol: TCP, port: 9000}]
 ```
+
+The Job is rendered by `deploy/overlays/<env>/rustfs-bootstrap`, not by the
+main gateway overlay; dev's copy is suffixed `-dev` and relabeled to `rustfs-dev`.
+The NetworkPolicy shown is the prod base shape; the dev overlay rewrites its
+store label and admits only the dev gateway.
 
 Four things about that spec, each verified:
 
@@ -327,27 +331,27 @@ reproducible:
 
 - The **bootstrap Job** is required, not optional: RustFS has no
   `MINIO_DEFAULT_BUCKETS` equivalent, so this is the only way the buckets get
-  created. It runs the `mc` client (already in Harbor at
-  `registry.adeoaiengine.ecouncil.ae/minio/mc:latest`,
-  `sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd`),
+  created. It runs the digest-pinned `mc` client from Harbor (the digest is the
+  `mc` row in `deploy/README.md` "Image pins", tested against the Job manifest),
   which works unchanged against RustFS. Readiness is gated on `mc alias set`
   (which fails loudly, exit 1, when the endpoint is not up) rather than
   `mc ready`, which was observed to exit 0 even against a dead endpoint and
   is therefore not a usable gate. `runAsUser: 65532` is pinned because the
   `mc` image runs as root by default and would otherwise trip `runAsNonRoot`;
-  `mc` runs correctly as any non-root uid.
-- The **NetworkPolicy** (the first in this namespace) allows ingress to
-  `app: rustfs` port 9000 only from the prod and dev gateway pod labels
-  (both verified live) plus the bootstrap Job's label. This manifest is
-  shared by dev and prod by design: the object store is a common dependency,
-  and the policy covering both labels is what makes the Phase 6 prod apply a
-  no-surprise diff.
+  `mc` runs correctly as any non-root uid. Apply the main overlay first so the
+  Job's ConfigMap and Secret references exist, then apply the bootstrap overlay
+  through `scripts/guarded_apply.py <env> --target bootstrap`; prod fails closed
+  without approval.
+- The **NetworkPolicy** allows ingress to the environment's store port 9000
+  only from that environment's gateway pods and store pods (the store pod and
+  its bootstrap Job share the store's `app` label). Dev and prod each render
+  their own store-labeled policy.
 
 ### Idempotency and re-apply
 
-`kubectl apply -k deploy/overlays/dev` is safe to run any number of times.
-`kubectl diff -k deploy/overlays/dev` exits 0 against the applied state, so a
-re-apply changes nothing semantically.
+`python3 scripts/guarded_apply.py dev --target gateway` renders and applies
+`deploy/overlays/dev`; it is safe to run any number of times. The bootstrap Job
+is applied separately with `--target bootstrap`.
 
 - The Secret and the StatefulSet report `configured` on every apply (the
   API server normalizes a couple of fields), but the diff is empty, so it is
@@ -355,11 +359,11 @@ re-apply changes nothing semantically.
 - The Job is the one object with a caveat: a Job's `spec.template` is
   **immutable**. If the bootstrap script in the ConfigMap changes, the apply
   fails with `field is immutable`. The documented recovery is delete-then-apply
-  in the same round:
-  `kubectl -n adeo-litellm delete job litellm-rustfs-bootstrap` then re-apply.
-  `ttlSecondsAfterFinished: 3600` reaps the completed Job after an hour, so
-  once the script is stable a routine re-apply needs no delete. That TTL
-  matches the repo's other Jobs (`deploy/oicm/provision-alain.yaml`).
+  in the same round: delete the suffixed Job (`litellm-rustfs-bootstrap-dev` on
+  dev) then re-apply its overlay. `ttlSecondsAfterFinished: 3600` reaps the
+  completed Job after an hour, so once the script is stable a routine re-apply
+  needs no delete. That TTL matches the repo's other Jobs
+  (`deploy/oicm/provision-alain.yaml`).
 - Bucket creation itself is idempotent independently of the Job lifecycle:
   `mc mb --ignore-existing` succeeds on an existing bucket, and RustFS's own
   duplicate-bucket response is success, not error.

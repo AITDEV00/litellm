@@ -42,8 +42,3 @@ replacements:
           kind: NetworkPolicy
         fieldPaths:
           - spec.podSelector.matchLabels.app
-      - select:
-          kind: Job
-        fieldPaths:
-          - metadata.labels.app
-          - spec.template.metadata.labels.app

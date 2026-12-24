@@ -17623,6 +17623,315 @@ async def test_loopback_openapi_spec_registration_defers_until_the_listener_answ
 
 
 @pytest.mark.asyncio
+async def test_loopback_openapi_refusal_recovers_on_next_catalog_refresh_without_row_change(monkeypatch):
+    from types import SimpleNamespace
+
+    from litellm.proxy._experimental.mcp_server import openapi_to_mcp_generator, tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    row = _catalog_row().model_copy(update={"spec_path": "http://127.0.0.1:4000/openapi.json"})
+    read_rows = AsyncMock(return_value=[row])
+    read_revision = AsyncMock(return_value=SimpleNamespace(reload_revision=7))
+    _catalog_database(monkeypatch, read_rows, read_revision)
+    answers: list[object] = [
+        httpx.ConnectError("Connect call failed ('127.0.0.1', 4000)"),
+        {
+            "openapi": "3.0.0",
+            "info": {"title": "local", "version": "1"},
+            "paths": {"/ping": {"get": {"operationId": "ping"}}},
+        },
+    ]
+    load_spec_calls = 0
+
+    async def load_spec(*_args: object, **_kwargs: object) -> object:
+        nonlocal load_spec_calls
+        load_spec_calls += 1
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(openapi_to_mcp_generator, "load_openapi_spec_async", load_spec)
+    manager = MCPServerManager()
+
+    first_snapshot = await manager.catalog.list()
+    assert set(first_snapshot) == {"catalog-server"}
+    assert registry.list_tools() == []
+    deferred = manager.deferred_openapi_registration("catalog-server")
+    assert deferred is not None
+    assert deferred.status == "deferred"
+    assert load_spec_calls == 1
+
+    second_snapshot = await manager.catalog.list()
+
+    assert set(second_snapshot) == {"catalog-server"}
+    assert manager.deferred_openapi_registration("catalog-server") is None
+    registered = registry.list_tools()
+    assert len(registered) == 1
+    assert registered[0].name.endswith("ping")
+    assert load_spec_calls == 2
+    assert read_rows.await_count == 2
+
+
+def _loopback_openapi_config():
+    return {
+        "local": {
+            "server_id": "local",
+            "url": "http://127.0.0.1:4000",
+            "transport": MCPTransport.http,
+            "spec_path": "http://127.0.0.1:4000/openapi.json",
+        }
+    }
+
+
+def _openapi_spec_payload():
+    return {
+        "openapi": "3.0.0",
+        "info": {"title": "local", "version": "1"},
+        "paths": {"/ping": {"get": {"operationId": "ping"}}},
+    }
+
+
+def _patch_config_only_catalog(monkeypatch):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+
+async def _load_config_only_openapi_manager(manager):
+    from unittest.mock import patch
+
+    with (
+        patch.object(manager, "hydrate_config_servers_dcr_clients", new=AsyncMock()),
+        patch.object(manager, "prime_oauth_metadata_discovery_for_servers"),
+    ):
+        await manager.load_servers_from_config(_loopback_openapi_config())
+
+
+def test_openapi_registration_retry_delay_is_capped_without_shift_overflow():
+    from litellm.proxy._experimental.mcp_server.mcp_server_manager import (
+        _OPENAPI_REGISTRATION_RETRY_MAX_SECONDS,
+        _openapi_registration_retry_delay,
+    )
+
+    assert _openapi_registration_retry_delay(0) == 0.0
+    assert _openapi_registration_retry_delay(1) == 0.0
+    assert _openapi_registration_retry_delay(2) == 1.0
+    assert _openapi_registration_retry_delay(3) == 2.0
+    assert _openapi_registration_retry_delay(4) == 4.0
+    assert _openapi_registration_retry_delay(8) == _OPENAPI_REGISTRATION_RETRY_MAX_SECONDS
+    for consecutive_failures in (50, 1025, 100_000):
+        assert _openapi_registration_retry_delay(consecutive_failures) == _OPENAPI_REGISTRATION_RETRY_MAX_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_deferred_openapi_registration_backs_off_and_becomes_terminal(
+    monkeypatch, config_only_mcp_manager_factory
+):
+    from litellm.proxy._experimental.mcp_server import openapi_to_mcp_generator, tool_registry
+    from litellm.proxy._experimental.mcp_server.mcp_server_manager import _OPENAPI_REGISTRATION_MAX_ATTEMPTS
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    _patch_config_only_catalog(monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(
+        "litellm.proxy._experimental.mcp_server.mcp_server_manager._openapi_registration_now",
+        lambda: now[0],
+    )
+    load_spec_calls = 0
+
+    async def load_spec(*_args: object, **_kwargs: object) -> object:
+        nonlocal load_spec_calls
+        load_spec_calls += 1
+        raise httpx.ConnectError("Connect call failed ('127.0.0.1', 4000)")
+
+    monkeypatch.setattr(openapi_to_mcp_generator, "load_openapi_spec_async", load_spec)
+    manager = config_only_mcp_manager_factory()
+    await _load_config_only_openapi_manager(manager)
+
+    initial = manager.deferred_openapi_registration("local")
+    assert load_spec_calls == 1
+    assert initial is not None
+    assert initial.consecutive_failures == 1
+    assert initial.status == "deferred"
+    assert initial.next_retry_at == 1000.0
+    assert manager.has_due_deferred_openapi_registrations() is True
+
+    assert await manager.retry_deferred_openapi_tools(initialize_mapping=False) is False
+    after_second_failure = manager.deferred_openapi_registration("local")
+    assert load_spec_calls == 2
+    assert after_second_failure is not None
+    assert after_second_failure.consecutive_failures == 2
+    assert after_second_failure.status == "deferred"
+    assert after_second_failure.next_retry_at == 1001.0
+    assert manager.has_due_deferred_openapi_registrations() is False
+
+    await manager.catalog.list()
+    assert load_spec_calls == 2
+
+    now[0] = 1001.0
+    await manager.catalog.list()
+    after_third_failure = manager.deferred_openapi_registration("local")
+    assert load_spec_calls == 3
+    assert after_third_failure is not None
+    assert after_third_failure.consecutive_failures == 3
+    assert after_third_failure.next_retry_at == 1003.0
+
+    now[0] = 1003.0
+    await manager.catalog.list()
+    after_fourth_failure = manager.deferred_openapi_registration("local")
+    assert load_spec_calls == 4
+    assert after_fourth_failure is not None
+    assert after_fourth_failure.consecutive_failures == 4
+    assert after_fourth_failure.next_retry_at == 1007.0
+
+    now[0] = 1007.0
+    await manager.catalog.list()
+    terminal = manager.deferred_openapi_registration("local")
+    assert load_spec_calls == _OPENAPI_REGISTRATION_MAX_ATTEMPTS
+    assert terminal is not None
+    assert terminal.consecutive_failures == _OPENAPI_REGISTRATION_MAX_ATTEMPTS
+    assert terminal.status == "failed"
+    assert terminal.next_retry_at == float("inf")
+    assert manager.has_due_deferred_openapi_registrations() is False
+
+    now[0] = 10_000.0
+    await manager.catalog.list()
+    assert load_spec_calls == _OPENAPI_REGISTRATION_MAX_ATTEMPTS
+    assert await manager.retry_deferred_openapi_tools(initialize_mapping=False) is True
+    assert load_spec_calls == _OPENAPI_REGISTRATION_MAX_ATTEMPTS
+    assert registry.list_tools() == []
+
+
+@pytest.mark.asyncio
+async def test_config_only_openapi_deferral_retries_on_catalog_access_and_clears_state(
+    monkeypatch, config_only_mcp_manager_factory
+):
+    from litellm.proxy._experimental.mcp_server import openapi_to_mcp_generator, tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    _patch_config_only_catalog(monkeypatch)
+    now = [500.0]
+    monkeypatch.setattr(
+        "litellm.proxy._experimental.mcp_server.mcp_server_manager._openapi_registration_now",
+        lambda: now[0],
+    )
+    answers: list[object] = [
+        httpx.ConnectError("Connect call failed ('127.0.0.1', 4000)"),
+        _openapi_spec_payload(),
+    ]
+    load_spec_calls = 0
+
+    async def load_spec(*_args: object, **_kwargs: object) -> object:
+        nonlocal load_spec_calls
+        load_spec_calls += 1
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(openapi_to_mcp_generator, "load_openapi_spec_async", load_spec)
+    manager = config_only_mcp_manager_factory()
+    await _load_config_only_openapi_manager(manager)
+
+    assert load_spec_calls == 1
+    assert manager.deferred_openapi_registration("local") is not None
+
+    snapshot = await manager.catalog.list()
+
+    assert set(snapshot) == {"local"}
+    assert load_spec_calls == 2
+    assert manager.deferred_openapi_registration("local") is None
+    registered = registry.list_tools()
+    assert len(registered) == 1
+    assert registered[0].name.endswith("ping")
+
+
+@pytest.mark.asyncio
+async def test_remove_server_clears_deferred_openapi_registration(monkeypatch):
+    from litellm.proxy._experimental.mcp_server import openapi_to_mcp_generator, tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    monkeypatch.setattr(
+        "litellm.proxy._experimental.mcp_server.mcp_server_manager._openapi_registration_now",
+        lambda: 100.0,
+    )
+
+    async def load_spec(*_args: object, **_kwargs: object) -> object:
+        raise httpx.ConnectError("Connect call failed ('127.0.0.1', 4000)")
+
+    monkeypatch.setattr(openapi_to_mcp_generator, "load_openapi_spec_async", load_spec)
+    manager = MCPServerManager()
+    server = MCPServer(
+        server_id="local",
+        name="local",
+        server_name="local",
+        transport=MCPTransport.http,
+        url="http://127.0.0.1:4000",
+        spec_path="http://127.0.0.1:4000/openapi.json",
+    )
+    manager.registry["local"] = server
+    assert await manager.maybe_register_openapi_tools(server, initialize_mapping=False) is False
+    assert manager.deferred_openapi_registration("local") is not None
+
+    manager.remove_server(_catalog_row().model_copy(update={"server_id": "local", "server_name": "local"}))
+
+    assert "local" not in manager.registry
+    assert manager.deferred_openapi_registration("local") is None
+
+
+@pytest.mark.asyncio
+async def test_rejected_update_clears_deferred_openapi_registration(monkeypatch):
+    from litellm.proxy._experimental.mcp_server import openapi_to_mcp_generator, tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    monkeypatch.setattr(
+        "litellm.proxy._experimental.mcp_server.mcp_server_manager._openapi_registration_now",
+        lambda: 100.0,
+    )
+
+    async def load_spec(*_args: object, **_kwargs: object) -> object:
+        raise httpx.ConnectError("Connect call failed ('127.0.0.1', 4000)")
+
+    monkeypatch.setattr(openapi_to_mcp_generator, "load_openapi_spec_async", load_spec)
+    manager = MCPServerManager()
+    server = MCPServer(
+        server_id="local",
+        name="local",
+        server_name="local",
+        transport=MCPTransport.http,
+        url="http://127.0.0.1:4000",
+        spec_path="http://127.0.0.1:4000/openapi.json",
+    )
+    manager.registry["local"] = server
+    assert await manager.maybe_register_openapi_tools(server, initialize_mapping=False) is False
+    assert manager.deferred_openapi_registration("local") is not None
+
+    rejected_row = LiteLLM_MCPServerTable(
+        server_id="local",
+        alias="local",
+        description="test",
+        url="http://127.0.0.1:4000",
+        transport=MCPTransport.http,
+        command="",
+        args=[],
+        env={},
+        approval_status=MCPApprovalStatus.rejected,
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+    )
+    await manager.update_server(rejected_row)
+
+    assert "local" not in manager.registry
+    assert manager.deferred_openapi_registration("local") is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failed", [False, True])
 async def test_catalog_coalesces_waiters_only_behind_a_read_started_after_their_arrival(monkeypatch, failed):
     started = asyncio.Event()

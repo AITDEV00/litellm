@@ -336,10 +336,24 @@ _OAUTH_DISCOVERY_RETRY_DELAYS_SECONDS: Final = (0.05, 0.15)
 _OAUTH_DISCOVERY_RETRY_BASE_SECONDS: Final = 30.0
 _OAUTH_DISCOVERY_RETRY_MAX_SECONDS: Final = 900.0
 _OAUTH_TEMPORARY_DISCOVERY_TTL_SECONDS: Final = 300.0
+_OPENAPI_REGISTRATION_RETRY_MAX_SECONDS: Final = 60.0
+_OPENAPI_REGISTRATION_MAX_ATTEMPTS: Final = 5
+_OPENAPI_REGISTRATION_MAX_BACKOFF_EXPONENT: Final = int(_OPENAPI_REGISTRATION_RETRY_MAX_SECONDS).bit_length()
 
 
 def _oauth_discovery_now() -> float:
     return time.monotonic()
+
+
+def _openapi_registration_now() -> float:
+    return time.monotonic()
+
+
+def _openapi_registration_retry_delay(consecutive_failures: int) -> float:
+    if consecutive_failures <= 1:
+        return 0.0
+    exponent: Final = min(consecutive_failures - 2, _OPENAPI_REGISTRATION_MAX_BACKOFF_EXPONENT)
+    return min(float(1 << exponent), _OPENAPI_REGISTRATION_RETRY_MAX_SECONDS)
 
 
 def _oauth_discovery_retry_delay(consecutive_failures: int) -> float:
@@ -408,6 +422,24 @@ class _OAuthDiscoverySlot:
     task: asyncio.Task[_OAuthDiscoveryOutcome] | None = None
     consecutive_failures: int = 0
     retry_not_before: float = 0.0
+
+
+_OpenAPIRegistrationStatus: TypeAlias = Literal["deferred", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class _DeferredOpenAPIRegistration:
+    """Explicit retry state for a server whose OpenAPI spec was not ready on the last attempt.
+
+    ``deferred`` entries are retried by access-driven refreshes once ``next_retry_at`` passes.
+    ``failed`` entries reached ``_OPENAPI_REGISTRATION_MAX_ATTEMPTS`` and are terminal: access-driven
+    retries skip them until the server definition changes and registration is attempted again.
+    """
+
+    server_id: str
+    consecutive_failures: int = 1
+    next_retry_at: float = 0.0
+    status: _OpenAPIRegistrationStatus = "deferred"
 
 
 class MCPServerConfig(TypedDict, total=False):
@@ -2151,6 +2183,7 @@ class MCPServerManager:
         self._oauth_discovery_on_startup = _mcp_oauth_discovery_on_startup_enabled()
         self._oauth_discovery_generation_counter = 0
         self._oauth_discovery_slots: tuple[_OAuthDiscoverySlot, ...] = ()
+        self._deferred_openapi_registrations: tuple[_DeferredOpenAPIRegistration, ...] = ()
 
     def oauth_discovery_slot(self, server_id: str) -> _OAuthDiscoverySlot | None:
         return next((slot for slot in self._oauth_discovery_slots if slot.server_id == server_id), None)
@@ -2932,15 +2965,15 @@ class MCPServerManager:
                 _requires_oauth_discovery(server_url, use_issuer_anchor, new_server),
             )
 
-            # Check if this is an OpenAPI-based server
             spec_path = server_config.get("spec_path", None)
             if spec_path:
                 verbose_logger.info("Loading OpenAPI spec from %s for server %s", spec_path, server_name)
-                await self._register_openapi_tools(
-                    spec_path=spec_path,
-                    server=new_server,
-                    base_url=server_config.get("url", ""),
-                )
+                self.clear_deferred_openapi_registration(new_server.server_id)
+                if not await self.maybe_register_openapi_tools(new_server, initialize_mapping=False):
+                    verbose_logger.info(
+                        "OpenAPI tool registration deferred for config server %s; will retry on catalog access",
+                        new_server.server_id,
+                    )
 
         verbose_logger.debug(
             "Loaded MCP Servers: %s", json.dumps(_redacted_registry_dump(self.config_mcp_servers), indent=4)
@@ -3200,6 +3233,7 @@ class MCPServerManager:
             verbose_logger.debug("Removed MCP Server: %s", mcp_server.server_id or mcp_server.server_name)
             self._cleanup_server_tool_routing_artifacts(evicted)
             self.invalidate_oauth_discovery_state(evicted.server_id)
+            self.clear_deferred_openapi_registration(evicted.server_id)
         else:
             verbose_logger.warning("Server ID %s not found in registry", mcp_server.server_id)
 
@@ -3567,9 +3601,100 @@ class MCPServerManager:
             )
         return new_server
 
+    def deferred_openapi_registration(self, server_id: str) -> _DeferredOpenAPIRegistration | None:
+        """Current explicit retry state for ``server_id``, including terminal failed entries."""
+        return next(
+            (entry for entry in self._deferred_openapi_registrations if entry.server_id == server_id),
+            None,
+        )
+
+    def has_due_deferred_openapi_registrations(self) -> bool:
+        now: Final = _openapi_registration_now()
+        return any(
+            entry.status == "deferred" and entry.next_retry_at <= now for entry in self._deferred_openapi_registrations
+        )
+
+    def _store_deferred_openapi_registration(self, entry: _DeferredOpenAPIRegistration) -> None:
+        self._deferred_openapi_registrations = (
+            *(existing for existing in self._deferred_openapi_registrations if existing.server_id != entry.server_id),
+            entry,
+        )
+
+    def _mark_openapi_registration_deferred(self, server_id: str) -> None:
+        existing: Final = self.deferred_openapi_registration(server_id)
+        consecutive_failures: Final = 1 if existing is None else existing.consecutive_failures + 1
+        if consecutive_failures >= _OPENAPI_REGISTRATION_MAX_ATTEMPTS:
+            self._store_deferred_openapi_registration(
+                _DeferredOpenAPIRegistration(
+                    server_id=server_id,
+                    consecutive_failures=consecutive_failures,
+                    next_retry_at=float("inf"),
+                    status="failed",
+                )
+            )
+            verbose_logger.warning(
+                "OpenAPI tool registration failed permanently for server %s after %d attempts; "
+                "stopping access-driven retries until the server definition changes",
+                server_id,
+                consecutive_failures,
+            )
+            return
+        next_retry_at: Final = _openapi_registration_now() + _openapi_registration_retry_delay(consecutive_failures)
+        self._store_deferred_openapi_registration(
+            _DeferredOpenAPIRegistration(
+                server_id=server_id,
+                consecutive_failures=consecutive_failures,
+                next_retry_at=next_retry_at,
+                status="deferred",
+            )
+        )
+        verbose_logger.debug(
+            "OpenAPI tool registration deferred for server %s (attempt %d); retry available at %.3f",
+            server_id,
+            consecutive_failures,
+            next_retry_at,
+        )
+
+    def clear_deferred_openapi_registration(self, server_id: str) -> None:
+        self._deferred_openapi_registrations = tuple(
+            entry for entry in self._deferred_openapi_registrations if entry.server_id != server_id
+        )
+
+    async def retry_deferred_openapi_tools(
+        self, *, initialize_mapping: bool = False, skip_server_ids: frozenset[str] = frozenset()
+    ) -> bool:
+        """Retry due, non-terminal OpenAPI registrations deferred by a transient startup race.
+
+        Returns True when no retryable (``deferred``) registration remains after the pass. Entries
+        still waiting on backoff keep returning False; terminal ``failed`` entries do not.
+        """
+        now: Final = _openapi_registration_now()
+        due: Final = tuple(
+            entry
+            for entry in self._deferred_openapi_registrations
+            if entry.status == "deferred" and entry.server_id not in skip_server_ids and entry.next_retry_at <= now
+        )
+        for entry in due:
+            server: Final = self.registry.get(entry.server_id) or self.config_mcp_servers.get(entry.server_id)
+            if server is None or not server.spec_path:
+                self.clear_deferred_openapi_registration(entry.server_id)
+                continue
+            try:
+                registered: Final = await self.maybe_register_openapi_tools(
+                    server, initialize_mapping=initialize_mapping
+                )
+            except Exception as exc:  # noqa: BLE001  # keep the retry tracked for a later refresh
+                verbose_logger.warning("OpenAPI tool registration retry failed for server %s: %s", entry.server_id, exc)
+                self._mark_openapi_registration_deferred(entry.server_id)
+                continue
+            if registered:
+                self._drop_listed_tools(entry.server_id)
+        return not any(entry.status == "deferred" for entry in self._deferred_openapi_registrations)
+
     async def maybe_register_openapi_tools(self, server: MCPServer, *, initialize_mapping: bool = True) -> bool:
         """Register OpenAPI tools if the server has a spec_path configured."""
         if not server.spec_path:
+            self.clear_deferred_openapi_registration(server.server_id)
             return True
         verbose_logger.info("Loading OpenAPI spec from %s for server %s", server.spec_path, server.name)
         registered: Final = await self._register_openapi_tools(
@@ -3577,6 +3702,10 @@ class MCPServerManager:
             server=server,
             base_url=server.url or "",
         )
+        if registered:
+            self.clear_deferred_openapi_registration(server.server_id)
+        else:
+            self._mark_openapi_registration_deferred(server.server_id)
         if initialize_mapping:
             self.initialize_tool_name_to_mcp_server_name_mapping()
         return registered
@@ -3603,7 +3732,12 @@ class MCPServerManager:
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
                 self.registry[mcp_server.server_id] = new_server
-                await self.maybe_register_openapi_tools(new_server)
+                self.clear_deferred_openapi_registration(new_server.server_id)
+                if not await self.maybe_register_openapi_tools(new_server):
+                    verbose_logger.info(
+                        "OpenAPI tool registration deferred for server %s; will retry on catalog access",
+                        new_server.server_id,
+                    )
                 if new_server.spec_path:
                     self._drop_listed_tools(mcp_server.server_id)
                 self.prime_oauth_metadata_discovery(new_server)
@@ -3624,6 +3758,7 @@ class MCPServerManager:
             if evicted is not None:
                 self._cleanup_server_tool_routing_artifacts(evicted)
                 self.invalidate_oauth_discovery_state(evicted.server_id)
+                self.clear_deferred_openapi_registration(evicted.server_id)
             return
         try:
             if mcp_server.server_id in self.registry:
@@ -3644,7 +3779,12 @@ class MCPServerManager:
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
                 self.registry[mcp_server.server_id] = new_server
-                await self.maybe_register_openapi_tools(new_server)
+                self.clear_deferred_openapi_registration(new_server.server_id)
+                if not await self.maybe_register_openapi_tools(new_server):
+                    verbose_logger.info(
+                        "OpenAPI tool registration deferred for server %s; will retry on catalog access",
+                        new_server.server_id,
+                    )
                 if new_server.spec_path:
                     self._drop_listed_tools(mcp_server.server_id)
                 self.prime_oauth_metadata_discovery(new_server)

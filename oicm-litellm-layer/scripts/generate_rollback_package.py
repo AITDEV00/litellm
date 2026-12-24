@@ -172,7 +172,7 @@ def kubectl_runner(kubeconfig: Path) -> Runner:
     """A read-only kubectl runner bound to one kubeconfig."""
 
     def run(args: tuple[str, ...]) -> str:
-        result: Final = subprocess.run(  # noqa: S603  # fixed argv built from typed values
+        result: Final = subprocess.run(
             ("kubectl", "--kubeconfig", str(kubeconfig), *args), capture_output=True, text=True
         )
         if result.returncode != 0:
@@ -583,7 +583,7 @@ presence does not mean any credential is restored.
 
 - CNPG-generated Secrets and the Postgres cluster (operator-owned)
 - Redis/RustFS/PVC contents, database contents and completed Jobs (data, not configuration)
-- The RustFS bootstrap Job (its `mc:latest` pin is a known gap; creating it is a
+- The RustFS bootstrap Job (digest-pinned, in its own overlay; creating it is a
   separate operator decision, never a restore side effect)
 - OICM provisioning Jobs and tenant Secrets (re-running them rotates credentials)
 - `litellm-db-credentials-dev` (must not exist; dev reads the CNPG dev secret)
@@ -895,7 +895,7 @@ def main() -> int:
         print(f"FATAL: {output} already exists; refusing to overwrite history", file=sys.stderr)
         return 1
 
-    source_commit: Final = subprocess.run(  # noqa: S603  # git against this checkout
+    source_commit: Final = subprocess.run(
         ("git", "-C", str(_LAYER_ROOT), "rev-parse", "HEAD"), capture_output=True, text=True, check=True
     ).stdout.strip()
     return capture(

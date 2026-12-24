@@ -1,8 +1,8 @@
 import math
-from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Final
 
 import pytest
 
@@ -28,9 +28,12 @@ ENTITY_TYPE, ENTITY_ID, WINDOW_DURATION, WINDOW_START, INSERT_SPEND, INCREMENT, 
 class _FakeBatcher:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.fail_on_upsert: Exception | None = None
 
     def execute_raw(self, query: str, *args: Any) -> None:
         self.calls.append((query, args))
+        if self.fail_on_upsert is not None:
+            raise self.fail_on_upsert
 
 
 class _FakeDB:
@@ -42,6 +45,7 @@ class _FakeDB:
         self.execute_raw_calls: list[tuple[str, tuple[Any, ...]]] = []
         self.batcher = _FakeBatcher()
         self.committed = False
+        self.ledger: set[tuple[str, str]] = set()
 
     async def query_raw(self, query: str, *args: Any) -> list[dict[str, str]]:
         record_db_io()
@@ -51,11 +55,25 @@ class _FakeDB:
     async def execute_raw(self, query: str, *args: Any) -> int:
         record_db_io()
         self.execute_raw_calls.append((query, args))
+        if "LiteLLM_SpendUpdateLedger" in query:
+            batch_id, category = args
+            key: Final = (str(batch_id), str(category))
+            if key in self.ledger:
+                return 0
+            self.ledger.add(key)
+            return 1
         return 1
 
     @asynccontextmanager
     async def _tx(self):
-        yield self
+        ledger_snapshot: Final = frozenset(self.ledger)
+        committed_snapshot: Final = self.committed
+        try:
+            yield self
+        except BaseException:
+            self.ledger = set(ledger_snapshot)
+            self.committed = committed_snapshot
+            raise
 
     def tx(self, timeout: Any = None):
         return self._tx()
@@ -73,6 +91,10 @@ class _FakeDB:
 class _FakePrismaClient:
     def __init__(self, db: _FakeDB) -> None:
         self.db = db
+
+
+class _LedgerFakeDB(_FakeDB):
+    pass
 
 
 class _RecordingAggregate:
@@ -611,3 +633,59 @@ async def test_rolling_a_window_row_renders_a_postgres_update_span(
         new_window_start=WINDOW_B,
     )
     assert await postgres_span_names() == ("postgres.update LiteLLM_BudgetWindowSpend",)
+
+
+@pytest.mark.asyncio
+async def test_window_spend_commit_claims_batch_and_skips_replay():
+    db = _LedgerFakeDB(existing_rows=[_existing("key", "k1", "30d")])
+    transaction = build_window_spend_transaction("key", "k1", "30d", WINDOW_A, 1.0)
+    batch_id: Final = "batch-window"
+
+    await commit_window_spend_updates(
+        prisma_client=_FakePrismaClient(db),
+        transactions=(transaction,),
+        ledger_batch_id=batch_id,
+    )
+
+    assert db.ledger == {(batch_id, "db_spend:LiteLLM_BudgetWindowSpend")}
+    assert len(db.batcher.calls) == 1
+
+    db.batcher.calls.clear()
+    await commit_window_spend_updates(
+        prisma_client=_FakePrismaClient(db),
+        transactions=(transaction,),
+        ledger_batch_id=batch_id,
+    )
+
+    assert db.batcher.calls == []
+    assert db.ledger == {(batch_id, "db_spend:LiteLLM_BudgetWindowSpend")}
+
+
+@pytest.mark.asyncio
+async def test_window_spend_failed_upsert_rolls_back_the_claim_and_retries_the_increment():
+    db = _LedgerFakeDB(existing_rows=[_existing("key", "k1", "30d")])
+    transaction = build_window_spend_transaction("key", "k1", "30d", WINDOW_A, 1.0)
+    batch_id: Final = "batch-window-retry"
+    db.batcher.fail_on_upsert = RuntimeError("upsert failed")
+
+    with pytest.raises(RuntimeError, match="upsert failed"):
+        await commit_window_spend_updates(
+            prisma_client=_FakePrismaClient(db),
+            transactions=(transaction,),
+            ledger_batch_id=batch_id,
+        )
+
+    assert db.ledger == set()
+    assert len(db.batcher.calls) == 1
+
+    db.batcher.fail_on_upsert = None
+    await commit_window_spend_updates(
+        prisma_client=_FakePrismaClient(db),
+        transactions=(transaction,),
+        ledger_batch_id=batch_id,
+    )
+
+    assert db.ledger == {(batch_id, "db_spend:LiteLLM_BudgetWindowSpend")}
+    assert len(db.batcher.calls) == 2
+    assert db.batcher.calls[-1][1][INCREMENT] == pytest.approx(1.0)
+    assert db.committed is True

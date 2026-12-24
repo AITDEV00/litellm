@@ -1,7 +1,8 @@
 """Config and Postgres manifest sanity for the deploy layer.
 
 Covers the gateway config parity between base and rendered overlays, the CNPG
-resource fit and reload-safe parameter rules, and README image-pin consistency.
+resource fit plus exact static-baseline and reload-safe parameter contracts, and
+README image-pin consistency.
 """
 
 from __future__ import annotations
@@ -33,61 +34,81 @@ _JWT_KEYS: Final = frozenset(
 )
 _DEV_CALLBACK: Final = "litellm_hooks.keda_metrics.keda_metrics"
 
-_POSTMASTER_CONTEXT_PARAMS: Final = frozenset(
-    {
-        "archive_mode",
-        "dynamic_shared_memory_type",
-        "logging_collector",
-        "max_connections",
-        "max_parallel_workers",
-        "max_replication_slots",
-        "max_worker_processes",
-        "shared_buffers",
-        "shared_memory_type",
-        "shared_preload_libraries",
-        "wal_level",
-        "wal_log_hints",
-    }
-)
-_KNOWN_STATIC_POSTMASTER_PARAMS: Final = {
-    "prod": frozenset(
-        {
-            "archive_mode",
-            "dynamic_shared_memory_type",
-            "logging_collector",
-            "max_connections",
-            "max_replication_slots",
-            "max_worker_processes",
-            "shared_buffers",
-            "shared_memory_type",
-            "shared_preload_libraries",
-            "wal_level",
-            "wal_log_hints",
-        }
-    ),
-    "dev": frozenset(
-        {
-            "logging_collector",
-            "max_connections",
-            "shared_buffers",
-            "wal_level",
-        }
-    ),
+# Static baseline parameters carried by each cluster. These are startup/postmaster
+# or logging baseline fields, not reload-time tuning: changing any value waits for
+# the planned restart and backup window. Tests pin the exact set and values so an
+# accidental edit cannot hide behind a one-key allowlist.
+_STATIC_BASELINE_PARAMS: Final = {
+    "prod": {
+        "archive_mode": "on",
+        "archive_timeout": "5min",
+        "dynamic_shared_memory_type": "posix",
+        "full_page_writes": "on",
+        "jit": "off",
+        "log_destination": "csvlog",
+        "log_directory": "/controller/log",
+        "log_filename": "postgres",
+        "log_rotation_age": "0",
+        "log_rotation_size": "0",
+        "log_truncate_on_rotation": "false",
+        "logging_collector": "on",
+        "max_connections": "200",
+        "max_replication_slots": "32",
+        "max_worker_processes": "32",
+        "pg_stat_statements.max": "10000",
+        "pg_stat_statements.track": "all",
+        "shared_buffers": "256MB",
+        "shared_memory_type": "mmap",
+        "shared_preload_libraries": "",
+        "ssl_max_protocol_version": "TLSv1.3",
+        "ssl_min_protocol_version": "TLSv1.3",
+        "wal_keep_size": "512MB",
+        "wal_level": "logical",
+        "wal_log_hints": "on",
+        "wal_receiver_timeout": "5s",
+        "wal_sender_timeout": "5s",
+    },
+    "dev": {
+        "jit": "off",
+        "log_destination": "csvlog",
+        "log_directory": "/controller/log",
+        "log_filename": "postgres",
+        "log_rotation_age": "0",
+        "log_rotation_size": "0",
+        "logging_collector": "on",
+        "max_connections": "100",
+        "shared_buffers": "128MB",
+        "wal_level": "logical",
+    },
 }
-_RELOAD_SAFE_TUNING_PARAMS: Final = frozenset(
-    {
-        "autovacuum_work_mem",
-        "checkpoint_timeout",
-        "effective_cache_size",
-        "idle_in_transaction_session_timeout",
-        "log_lock_waits",
-        "log_min_duration_statement",
-        "maintenance_work_mem",
-        "max_parallel_workers_per_gather",
-        "max_wal_size",
-        "work_mem",
-    }
-)
+
+# Reload-safe tuning parameters and their exact per-environment values.
+_RELOAD_SAFE_TUNING_PARAMS: Final = {
+    "prod": {
+        "autovacuum_work_mem": "256MB",
+        "checkpoint_timeout": "10min",
+        "effective_cache_size": "6GB",
+        "idle_in_transaction_session_timeout": "60s",
+        "log_lock_waits": "on",
+        "log_min_duration_statement": "1000ms",
+        "maintenance_work_mem": "512MB",
+        "max_parallel_workers_per_gather": "2",
+        "max_wal_size": "4GB",
+        "work_mem": "32MB",
+    },
+    "dev": {
+        "autovacuum_work_mem": "64MB",
+        "checkpoint_timeout": "10min",
+        "effective_cache_size": "1GB",
+        "idle_in_transaction_session_timeout": "60s",
+        "log_lock_waits": "on",
+        "log_min_duration_statement": "1000ms",
+        "maintenance_work_mem": "128MB",
+        "max_parallel_workers_per_gather": "0",
+        "max_wal_size": "1GB",
+        "work_mem": "16MB",
+    },
+}
 _SIZE_RE: Final = re.compile(r"^(\d+(?:\.\d+)?)([kKMGT]?i?B?)$")
 _IMAGE_RE: Final = re.compile(r"^\s+image:\s*(\S+)\s*$", re.MULTILINE)
 
@@ -128,16 +149,19 @@ def _assert_common_resource_fit(env: str) -> None:
 
 
 @pytest.mark.parametrize("env", ("prod", "dev"))
-def test_cluster_tuning_is_reload_safe(env: str) -> None:
+def test_cluster_parameters_are_exact_static_baseline_plus_reload_safe(env: str) -> None:
     params = _parameters(env)
-    assert "max_parallel_workers" not in params
-    assert _RELOAD_SAFE_TUNING_PARAMS <= set(params)
-    assert _RELOAD_SAFE_TUNING_PARAMS.isdisjoint(_POSTMASTER_CONTEXT_PARAMS)
-
-    unexpected_postmaster = set(params) & _POSTMASTER_CONTEXT_PARAMS - _KNOWN_STATIC_POSTMASTER_PARAMS[env]
-    assert not unexpected_postmaster, (
-        f"{env} adds postmaster-context parameters to the reload-safe set: {sorted(unexpected_postmaster)}. "
-        "Defer them to the restart/backup window."
+    static = _STATIC_BASELINE_PARAMS[env]
+    reload_safe = _RELOAD_SAFE_TUNING_PARAMS[env]
+    assert set(static).isdisjoint(reload_safe), "static baseline and reload-safe tuning must not overlap"
+    assert "max_parallel_workers" not in params, (
+        "max_parallel_workers is postmaster-context; it waits for the restart/backup window. "
+        "Use max_parallel_workers_per_gather for reload-safe tuning."
+    )
+    assert params == {**static, **reload_safe}, (
+        f"{env} cluster parameters drifted from the exact static-baseline plus reload-safe contract. "
+        "A static/postenmaster edit needs a planned backup and restart; declare any contract change "
+        "explicitly in the test and README."
     )
 
 
@@ -257,6 +281,7 @@ def _manifest_image(path: Path) -> str:
         ("broker", _DEPLOY / "overlays" / "prod" / "mcp-source-broker" / "broker.yaml"),
         ("sidecar", _DEPLOY / "overlays" / "prod" / "mcp-source-broker" / "source-link-patch.yaml"),
         ("controller", _DEPLOY / "prod" / "discovery-controller.yaml"),
+        ("mc", _DEPLOY / "base" / "rustfs-bootstrap" / "job.yaml"),
     ),
 )
 def test_readme_image_pins_match_manifests(component: str, manifest: Path) -> None:

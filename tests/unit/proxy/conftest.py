@@ -455,5 +455,7 @@ def _forget_email_in_use_checks() -> Iterator[None]:
     from litellm.proxy.auth import auth_checks
 
     auth_checks.email_in_use_checked_at.clear()
+    auth_checks.last_db_access_time.clear()
     yield
     auth_checks.email_in_use_checked_at.clear()
+    auth_checks.last_db_access_time.clear()

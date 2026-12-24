@@ -663,9 +663,11 @@ from litellm.proxy.hooks.prompt_injection_detection import (  # noqa: F401, RUF1
     _OPTIONAL_PromptInjectionDetection,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.hooks.proxy_track_cost_callback import (  # noqa: F401, RUF100  # legacy module exports
+    DEFAULT_FAILURE_SPEND_COUNTER_DRAIN_TIMEOUT_SECONDS,
     HealthProbeFailureBiller,
     ProxyDBLogger,
     _ProxyDBLogger,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    close_proxy_db_loggers,
     run_spend_event,
 )
 from litellm.proxy.image_endpoints.endpoints import router as image_router
@@ -1270,16 +1272,28 @@ async def _flush_spend_logs_queue_on_shutdown() -> None:
         verbose_proxy_logger.exception("Error flushing spend logs queue on shutdown: %s", e)
 
 
+def _failure_spend_logger_close_timeout(clock: Callable[[], float] = time.monotonic) -> float:
+    remaining: Final = max(
+        0.0, GracefulShutdownManager.remaining(clock=clock) - GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
+    )
+    return min(DEFAULT_FAILURE_SPEND_COUNTER_DRAIN_TIMEOUT_SECONDS, remaining)
+
+
 async def _flush_spend_around_agents_rows_drain_on_shutdown(
     flush_spend: Callable[[], Awaitable[None]] = flush_spend_counters_on_shutdown,
     *,
     clock: Callable[[], float] = time.monotonic,
     drain_deferred_rows: Callable[[float], Awaitable[None]] = openai_agents_turn_biller.drain,
+    close_failure_loggers: Callable[[float], Awaitable[None]] = close_proxy_db_loggers,
 ) -> None:
     await flush_spend()
     remaining: Final = GracefulShutdownManager.remaining(clock=clock)
     await drain_deferred_rows(max(0.0, remaining - GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS))
     await drain_deferred_rows(GracefulShutdownManager.remaining(5.0, clock=clock))
+    try:
+        await close_failure_loggers(_failure_spend_logger_close_timeout(clock))
+    except Exception as e:  # noqa: BLE001  # shutdown must continue even if logger drain fails
+        verbose_proxy_logger.exception("Error closing ProxyDBLogger callbacks on shutdown: %s", e)
     await flush_spend()
 
 
@@ -1300,6 +1314,10 @@ async def _flush_request_accumulators(prisma: PrismaClient) -> None:
 async def proxy_shutdown_event(worker_heartbeat: ProxyWorkerHeartbeat | None = None) -> None:
     global prisma_client, master_key, user_custom_auth, user_custom_key_generate, user_custom_key_update
     verbose_proxy_logger.info("Shutting down LiteLLM Proxy Server")
+    try:
+        await close_proxy_db_loggers(_failure_spend_logger_close_timeout())
+    except Exception as e:  # noqa: BLE001  # shutdown must continue even if logger drain fails
+        verbose_proxy_logger.exception("Error closing ProxyDBLogger callbacks on shutdown: %s", e)
     if worker_heartbeat is not None and prisma_client:
         await worker_heartbeat.deregister()
     if prisma_client:

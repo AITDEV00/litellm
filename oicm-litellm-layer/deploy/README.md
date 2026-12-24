@@ -14,11 +14,12 @@ is wrong; find out which before changing anything.
 deploy/
 ├── base/          shared by both environments
 │   ├── gateway/   proxy Deployment, config, secrets, kustomization
-│   ├── rustfs/    rustfs StatefulSet, Service, bootstrap Job, NetworkPolicy
-│   └── shared/    hooks ConfigMap
+│   ├── rustfs/    rustfs StatefulSet, Service, ConfigMap, NetworkPolicy
+│   ├── rustfs-bootstrap/  bucket bootstrap Job, separate kustomization
+│   └── shared/    hooks ConfigMap and Redis password Secret content
 ├── overlays/
-│   ├── prod/      prod patches (gateway + mcp-source-broker)
-│   └── dev/       dev patches, nameSuffix: -dev
+│   ├── prod/      prod patches + separate rustfs-bootstrap overlay
+│   └── dev/       dev patches, nameSuffix: -dev, isolated shared copies
 ├── prod/          objects applied OUTSIDE the overlay (discovery controller, postgres cluster)
 ├── dev/           objects applied OUTSIDE the overlay (dev equivalents)
 ├── oicm/          OICM tenant provisioning (not part of the gateway rollout)
@@ -27,16 +28,65 @@ deploy/
 
 ## How to apply
 
-The overlay is the single entry point for the gateway stack:
+The overlay is the single entry point for the gateway stack. Neither overlay
+renders the rustfs bootstrap Job. All applies go through the guarded wrapper,
+which renders the overlay, rejects excluded objects, and only then calls kubectl:
 
 ```bash
-kubectl apply -k deploy/overlays/prod      # 21 objects, see below
-kubectl apply -k deploy/overlays/dev
+python3 scripts/guarded_apply.py dev --target gateway
+LITELLM_PROD_APPLY_APPROVAL=approved \
+  LITELLM_PROD_APPROVAL_REFERENCE=<approval-or-change-ref> \
+  python3 scripts/guarded_apply.py prod --target gateway
 ```
+
+The wrapper is the documented single prod apply path. The Makefile prod apply
+targets (`prod-gateway`, `prod-gateway-scoped`, `prod-controller`, `deploy`,
+`litellm-src-deploy-prod`) all run `prod-apply-guard` and invoke the wrapper
+before touching the cluster.
 
 `kubectl apply -f <path>` takes exactly one path (a directory or a file), and
 `--exclude` does not exist. `kubectl apply -f <dir>` silently skips non-YAML
 files. Use `-k` on the overlay.
+
+### Prod apply approval gate
+
+Prod-bound manifests are prepared and pinned, not applied: the dev cluster runs
+the stability branch while prod keeps its previous image until an explicit prod
+rollout is approved. `scripts/release_apply_inventory.py` marks every
+prod-owned or shared applier row with `approval: explicit prod rollout approval`
+using its explicit `environment` field, and `scripts/guarded_apply.py` enforces
+that guard before any kubectl call, for both `--target gateway` and
+`--target bootstrap`:
+
+```bash
+python3 scripts/release_apply_inventory.py --check-apply-guard prod   # exits 1 without approval
+LITELLM_PROD_APPLY_APPROVAL=approved \
+  LITELLM_PROD_APPROVAL_REFERENCE=<approval-or-change-ref> \
+  python3 scripts/guarded_apply.py prod --target gateway   # exits 0
+```
+
+The dev guard allows dev applies without the prod approval variables
+(`--check-apply-guard dev` exits 0).
+
+### RustFS bootstrap apply order
+
+The bootstrap Job lives in `deploy/overlays/<env>/rustfs-bootstrap` and is never
+rendered by the main overlays. Required order:
+
+1. Apply the main overlay for the environment (`--target gateway`), which
+   creates the `litellm-rustfs-bootstrap` ConfigMap and
+   `litellm-rustfs-credentials` Secret the Job references.
+2. Apply the bootstrap overlay through the same wrapper with
+   `--target bootstrap`:
+   `python3 scripts/guarded_apply.py dev --target bootstrap`, or for prod only
+   after approval:
+   `LITELLM_PROD_APPLY_APPROVAL=approved LITELLM_PROD_APPROVAL_REFERENCE=<ref> python3 scripts/guarded_apply.py prod --target bootstrap`.
+   The wrapper fails closed if the Job's references are absent from the main
+   overlay render, and prod fails closed without approval.
+
+Both environments set `SESSION_IDENTITY_LEGACY_DUAL_READ=true` for the rollout
+window so pods keep reading the legacy session-identity path until every
+gateway pod runs the chunked store.
 
 The base Deployment sets probe `timeoutSeconds: 5` and `failureThreshold: 5`
 on both readiness and liveness, plus `terminationGracePeriodSeconds: 120`.
@@ -45,10 +95,16 @@ the Python event loop stalled >1s under streaming load (2026-12-23), causing
 503 outages; the 120s grace lets granian drain in-flight streams before
 SIGKILL.
 
-The base Deployment also runs a `preStop` python3 hook that sleeps 5s and then
-fans out concurrent GETs to `http://127.0.0.1:4000/health/drain` with the
-`X-Drain-Token` header from `DRAIN_ENDPOINT_TOKEN`, and sets
-`GRACEFUL_SHUTDOWN_TIMEOUT=80`. The token comes from `Secret/litellm-drain-token`
+The base Deployment also runs a `preStop` python3 hook with no fixed sleep. It
+writes `drain-requested` in the mounted `emptyDir` state directory, fans out
+`max(1, workers * 4)` concurrent GETs to `http://127.0.0.1:4000/health/drain`
+with the `X-Drain-Token` header from `DRAIN_ENDPOINT_TOKEN`, and waits until
+every worker's `worker-<pid>.done` status file exists or its budget expires. The
+script derives its budget from `GRACEFUL_SHUTDOWN_TIMEOUT=80` and
+`LITELLM_TERMINATION_GRACE_PERIOD_SECONDS=120`:
+`min(graceful + 5, grace - max(1, min(grace * 0.2, 15)))`, which is 85s here and
+leaves headroom below SIGKILL. A worker that never signals times out at the
+budget rather than hanging. The token comes from `Secret/litellm-drain-token`
 (dev gets a different token in `Secret/litellm-drain-token-dev` from the dev
 overlay patch). `general_settings.enable_drain_endpoint: true` enables the
 endpoint in every environment.
@@ -66,8 +122,8 @@ cluster.
 ```
 ConfigMap/litellm-config              ConfigMap/litellm-hooks
 ConfigMap/litellm-rustfs-bootstrap    Deployment/litellm-mcp-broker
-Deployment/litellm-proxy              Job/litellm-rustfs-bootstrap
-NetworkPolicy/litellm-mcp-broker      NetworkPolicy/litellm-rustfs-source-broker
+Deployment/litellm-proxy              NetworkPolicy/litellm-mcp-broker
+NetworkPolicy/litellm-proxy-metrics   NetworkPolicy/litellm-rustfs-source-broker
 NetworkPolicy/rustfs                  PodDisruptionBudget/litellm-proxy-pdb
 Secret/litellm-db-credentials         Secret/litellm-drain-token
 Secret/litellm-master-key             Secret/litellm-mcp-source-broker
@@ -76,6 +132,13 @@ Secret/litellm-salt-key               Service/litellm-mcp-broker
 Service/litellm-proxy                 Service/rustfs
 StatefulSet/rustfs
 ```
+
+The rustfs bootstrap Job is deliberately absent from this overlay. It lives in
+`deploy/overlays/prod/rustfs-bootstrap` and is applied only after the main
+overlay and separate approval, through
+`scripts/guarded_apply.py prod --target bootstrap`; a normal overlay apply
+cannot create it. The Job's `mc` image is digest-pinned in
+`deploy/base/rustfs-bootstrap/job.yaml`.
 
 ### What the overlay does NOT manage
 
@@ -106,6 +169,7 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 | sidecar | `mcp-source-link-worker:jya0-v1.108.33-prod` | `sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c` |
 | controller | `oicm-discovery-controller:0.1.0-20261221-2cfe99e` | `sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c` |
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
+| mc | `minio/mc` | `sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd` |
 
 The base gateway deployment names `litellm-src:litellm_stability-perf-research-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild
@@ -251,8 +315,12 @@ across the overlay before assuming your edit is live.
 `Secret/litellm-db-credentials` and `Secret/litellm-drain-token` are committed
 in plaintext under
 `deploy/base/gateway/secrets/`, and `Secret/litellm-redis-password` under
-`deploy/base/shared/`. `Secret/litellm-drain-token-dev` mirrors the prod shape
-from `deploy/overlays/dev/gateway/drain-token.yaml`. `Secret/litellm-mcp-source-broker`
+`deploy/base/shared/`. Dev renders isolated copies of the shared hooks ConfigMap
+and Redis Secret as `ConfigMap/litellm-hooks-dev` and
+`Secret/litellm-redis-password-dev` through `deploy/overlays/dev/shared`, so a
+dev apply cannot overwrite prod's objects. `Secret/litellm-drain-token-dev`
+mirrors the prod shape from `deploy/overlays/dev/gateway/drain-token.yaml`.
+`Secret/litellm-mcp-source-broker`
 carries generated
 values the same way. `Secret/litellm-rustfs-credentials` is declared inside
 `deploy/base/rustfs/rustfs.yaml` and in `deploy/prod/litellm-redis.yaml`. All of
@@ -338,9 +406,13 @@ The older packages are immutable history, not current shell commands:
 ## Dev overlay notes
 
 Dev uses `nameSuffix: -dev`, nests the gateway in its own kustomization, and
-floats images by tag. Its `config.yaml` repeats settings the base also declares
-because a strategic merge replaces the whole `config.yaml` string; that repetition
-is deliberate. `tests/deploy/test_prod_config_patch.py`,
+floats images by tag. Its shared ConfigMap and Redis Secret are isolated copies
+(`litellm-hooks-dev`, `litellm-redis-password-dev`) rendered from
+`deploy/overlays/dev/shared`, so the dev overlay contains no prod-shared
+identities. The dev bootstrap Job is outside the overlay in
+`deploy/overlays/dev/rustfs-bootstrap`. Its `config.yaml` repeats settings the
+base also declares because a strategic merge replaces the whole `config.yaml`
+string; that repetition is deliberate. `tests/deploy/test_prod_config_patch.py`,
 `tests/deploy/test_dev_prod_parity.py`, and
 `tests/deploy/test_deploy_config_sanity.py` fail when base, dev, or prod config
 drifts without a declared delta.
@@ -360,27 +432,50 @@ Dev's PodDisruptionBudget uses `maxUnavailable: 1` instead of the base
 `minAvailable: 1`. Prod keeps `minAvailable: 1`.
 
 The CNPG cluster manifests in `deploy/prod/litellm-postgres-cluster.yaml` and
-`deploy/dev/litellm-postgres-dev-cluster.yaml` carry only reload-safe tuning:
-`work_mem`, `effective_cache_size`, `maintenance_work_mem`,
-`autovacuum_work_mem`, `max_parallel_workers_per_gather`,
-`idle_in_transaction_session_timeout`, lock and slow-statement logging, and
-WAL/checkpoint sizing. `max_parallel_workers` is postmaster-context and stays
-absent from both manifests; `max_parallel_workers_per_gather` is the reloadable
-one. Dev values are sized for its 1 CPU / 2Gi limit (90Gi data, 5Gi WAL); prod is
-8Gi / 1 CPU. These manifests are outside the overlay. Prod uses
-`primaryUpdateMethod: restart`, is single-instance, and has no CNPG backup
-recorded, so CPU-limit, memory, connection, postmaster, or other static changes
-wait for a planned restart and backup window. After any reload-only change,
-verify the cluster reports no pending restart (`pending_restart=false`) before
-calling it done.
+`deploy/dev/litellm-postgres-dev-cluster.yaml` carry two distinct parameter
+layers, pinned by exact set and exact value in
+`tests/deploy/test_deploy_config_sanity.py`:
+
+- Static baseline fields (startup, postmaster, logging, connection, TLS, and WAL
+  archive settings). Prod carries `archive_mode`, `archive_timeout`,
+  `dynamic_shared_memory_type`, `full_page_writes`, `jit`, `log_destination`,
+  `log_directory`, `log_filename`, `log_rotation_age`, `log_rotation_size`,
+  `log_truncate_on_rotation`, `logging_collector`, `max_connections`,
+  `max_replication_slots`, `max_worker_processes`, `pg_stat_statements.max`,
+  `pg_stat_statements.track`, `shared_buffers`, `shared_memory_type`,
+  `shared_preload_libraries`, `ssl_max_protocol_version`,
+  `ssl_min_protocol_version`, `wal_keep_size`, `wal_level`, `wal_log_hints`,
+  `wal_receiver_timeout`, and `wal_sender_timeout`. Dev carries the subset `jit`,
+  `log_destination`, `log_directory`, `log_filename`, `log_rotation_age`,
+  `log_rotation_size`, `logging_collector`, `max_connections`,
+  `shared_buffers`, and `wal_level`.
+- Reload-safe tuning: `work_mem`, `effective_cache_size`,
+  `maintenance_work_mem`, `autovacuum_work_mem`,
+  `max_parallel_workers_per_gather`, `idle_in_transaction_session_timeout`,
+  `log_lock_waits`, `log_min_duration_statement`, `max_wal_size`, and
+  `checkpoint_timeout`.
+
+`max_parallel_workers` is postmaster-context and stays absent from both
+manifests; `max_parallel_workers_per_gather` is the reloadable one. Dev values
+are sized for its 1 CPU / 2Gi limit (90Gi data, 5Gi WAL); prod is 8Gi / 1 CPU.
+These manifests are outside the overlay. Prod uses `primaryUpdateMethod: restart`,
+is single-instance, and has no CNPG backup recorded, so any static-baseline
+change (CPU limit, memory, connection, postmaster, logging, or WAL archive
+setting) waits for a planned restart and backup window. After any reload-only
+change, verify the cluster reports no pending restart
+(`pending_restart=false`) before calling it done.
 
 ## Known gaps
 
 - The discovery controller and the ingress are outside the overlay, so a
   `kubectl apply -k` deploy is incomplete (see above).
-- `mc:latest` is unpinned in the rustfs bootstrap Job. The Job is not part of
-  any apply list (`scripts/release_apply_inventory.py` declares it excluded
-  pending approval); a bootstrap re-run pulls whatever `latest` is that day.
+- The rustfs bootstrap Job is outside the overlays by design and excluded from
+  every default apply; it is applied separately from
+  `deploy/overlays/<env>/rustfs-bootstrap` through
+  `scripts/guarded_apply.py <env> --target bootstrap` after the main overlay and, for
+  prod, explicit approval. Its `mc` image is digest-pinned; the pin row in
+  "Image pins" is compared with `deploy/base/rustfs-bootstrap/job.yaml` by
+  `tests/deploy/test_deploy_config_sanity.py`.
 - The base gateway image tag is mutable; only the prod overlay pins a digest.
 - Several Secrets are committed in plaintext (see "Secrets in git").
 - `tests/deploy/test_source_link_ingress.py` now pins the PROD tunnel ingress

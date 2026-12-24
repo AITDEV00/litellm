@@ -215,7 +215,7 @@ endef
 	controller-apply controller-apply-dev controller-apply-prod \
 	controller-release controller-release-dev controller-release-prod \
 	controller-deploy-dev controller-deploy-prod controller-build-dev controller-push-dev \
-	prod-config prod-controller prod-gateway prod-extras deploy \
+	prod-apply-guard prod-config prod-controller prod-gateway prod-gateway-scoped prod-extras deploy \
 	dev-config dev-controller dev-gateway deploy-dev \
 	litellm-src-build litellm-src-channel-tags \
 	litellm-src-push-dev litellm-src-push-prod litellm-src-build-push-dev litellm-src-build-push-prod \
@@ -502,7 +502,8 @@ controller-apply-dev:
 	$(call apply_controller,$(CONTROLLER_MANIFEST_DEV),$(CONTROLLER_DEPLOYMENT_DEV))
 
 ## Apply the prod controller manifest at whatever tag it currently pins.
-controller-apply-prod:
+controller-apply-prod: prod-apply-guard
+	KUBECONFIG=$${KUBECONFIG:-$(ALAIN_KUBECONFIG)} $(LAYER_PYTHON) scripts/guarded_apply.py prod --check-only
 	$(call apply_controller,$(CONTROLLER_MANIFEST_PROD),$(CONTROLLER_DEPLOYMENT_PROD))
 
 ## Build, push, and pin BOTH manifests; no cluster access.
@@ -534,8 +535,15 @@ controller-push-dev: controller-push
 # only the controller, prod-gateway only the gateway.
 # ---------------------------------------------------------------------------
 
+## Fail closed before any prod apply when required approval env vars are absent.
+prod-apply-guard:
+	KUBECONFIG=$${KUBECONFIG:-$(ALAIN_KUBECONFIG)} $(LAYER_PYTHON) scripts/guarded_apply.py prod --check-only
+
 ## ConfigMaps both environments mount (the OICM sources list). Idempotent.
-prod-config dev-config:
+dev-config:
+	$(KUBECTL) apply -f deploy/oicm/sources.yaml
+
+prod-config: prod-apply-guard
 	$(KUBECTL) apply -f deploy/oicm/sources.yaml
 
 ## Roll the dev controller (manifest as pinned). Then apply the dev exclusion list.
@@ -544,7 +552,8 @@ dev-controller: dev-config
 	$(KUBECTL) apply -f $(EXCLUSIONS_DEV)
 
 ## Roll the prod controller (manifest as pinned), then the prod exclusion list.
-prod-controller: prod-config
+prod-controller: prod-config prod-apply-guard
+	KUBECONFIG=$${KUBECONFIG:-$(ALAIN_KUBECONFIG)} $(LAYER_PYTHON) scripts/guarded_apply.py prod --check-only
 	$(call apply_controller,$(CONTROLLER_MANIFEST_PROD),$(CONTROLLER_DEPLOYMENT_PROD))
 	$(KUBECTL) apply -f $(EXCLUSIONS_PROD)
 
@@ -566,22 +575,16 @@ dev-gateway-scoped:
 	$(LAYER_PYTHON) scripts/strip_excluded_objects.py "$$dir/rendered.yaml" "$$dir/scoped.yaml"; \
 	$(KUBECTL) apply -f "$$dir/scoped.yaml"
 
-## Apply the prod gateway overlay plus its ServiceMonitor. Does NOT restart the
-## gateway; use litellm-src-deploy-prod when the image should move too.
-prod-gateway:
-	$(KUBECTL) apply -k $(OVERLAY_PROD)
-	$(KUBECTL) apply -f $(SERVICEMONITOR_PROD)
+## Apply the prod gateway overlay plus its ServiceMonitor through the guarded
+## wrapper. Does NOT restart the gateway; use litellm-src-deploy-prod when the
+## image should move too.
+prod-gateway: prod-apply-guard
+	KUBECONFIG=$${KUBECONFIG:-$(ALAIN_KUBECONFIG)} $(LAYER_PYTHON) scripts/guarded_apply.py prod --target gateway
 
-## Same contract as dev-gateway-scoped for prod: the prod overlay renders the
-## rustfs bootstrap Job, and the apply inventory excludes it. Applies the
-## rendered overlay minus excluded objects, then the ServiceMonitor.
-prod-gateway-scoped:
-	dir=$$(mktemp -d); \
-	trap 'rm -rf "$$dir"' EXIT; \
-	$(KUBECTL) kustomize $(OVERLAY_PROD) > "$$dir/rendered.yaml"; \
-	$(LAYER_PYTHON) scripts/strip_excluded_objects.py "$$dir/rendered.yaml" "$$dir/scoped.yaml"; \
-	$(KUBECTL) apply -f "$$dir/scoped.yaml"
-	$(KUBECTL) apply -f $(SERVICEMONITOR_PROD)
+## Compatibility alias: both prod gateway targets use the same guarded render,
+## exclusion check, overlay apply, and ServiceMonitor apply.
+prod-gateway-scoped: prod-apply-guard
+	KUBECONFIG=$${KUBECONFIG:-$(ALAIN_KUBECONFIG)} $(LAYER_PYTHON) scripts/guarded_apply.py prod --target gateway
 
 # ---------------------------------------------------------------------------
 # Dev-only model router (NVIDIA Switchyard) behind the `adeo/auto` model.
@@ -728,7 +731,7 @@ switchyard-prod-config:
 
 ## Create or update the prod classifier credential Secret. The key is read from
 ## stdin so it never lands in shell history, a manifest, or this Makefile.
-switchyard-prod-secret:
+switchyard-prod-secret: prod-apply-guard
 	@read -r -p "scoped Cloudflare/clef-flash virtual key: " key; \
 	[ -n "$$key" ] || { echo "empty key; nothing written" >&2; exit 1; }; \
 	$(KUBECTL) -n $(NAMESPACE) create secret generic $(SWITCHYARD_PROD_KEY_SECRET) \
@@ -740,7 +743,7 @@ switchyard-prod-secret:
 ## A ConfigMap-only change updates the stored object but not a mounted file the
 ## running pod already opened, so the restart is part of the operation rather than
 ## a separate step someone has to remember.
-switchyard-prod-deploy: switchyard-prod-config
+switchyard-prod-deploy: switchyard-prod-config prod-apply-guard
 	$(KUBECTL) apply $(foreach m,$(SWITCHYARD_PROD_MANIFESTS),-f $(m))
 	$(KUBECTL) -n $(NAMESPACE) rollout restart deployment/$(SWITCHYARD_PROD_DEPLOYMENT)
 	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_PROD_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
@@ -748,7 +751,7 @@ switchyard-prod-deploy: switchyard-prod-config
 ## Roll back the prod router to a previously validated image tag without editing
 ## the manifest: SWITCHYARD_PROD_ROLLBACK_TAG=<tag>. The manifest keeps its pin,
 ## so this is a live rollback, not a source change.
-switchyard-prod-rollback:
+switchyard-prod-rollback: prod-apply-guard
 	@[ -n "$(SWITCHYARD_PROD_ROLLBACK_TAG)" ] || { echo "set SWITCHYARD_PROD_ROLLBACK_TAG=<validated tag>" >&2; exit 1; }
 	$(KUBECTL) -n $(NAMESPACE) set image deployment/$(SWITCHYARD_PROD_DEPLOYMENT) \
 		switchyard=$(SWITCHYARD_PROD_IMAGE):$(SWITCHYARD_PROD_ROLLBACK_TAG)
@@ -756,7 +759,7 @@ switchyard-prod-rollback:
 
 ## Remove the prod router objects. The registered model row is separate so the
 ## two can be reversed independently; see switchyard-prod-model-unregister.
-switchyard-prod-uninstall:
+switchyard-prod-uninstall: prod-apply-guard
 	-$(KUBECTL) delete -f $(SWITCHYARD_PROD_MANIFESTS) --ignore-not-found
 
 ## Print what the prod router is actually serving right now.
@@ -768,16 +771,16 @@ switchyard-prod-status:
 ## Idempotent: the gateway matches on model_name, so a second call updates the
 ## existing deployment instead of adding a duplicate route.
 ## Set SWITCHYARD_PROD_MODEL_REPLACE=1 to rewrite a row whose params differ.
-switchyard-prod-model-register:
+switchyard-prod-model-register: prod-apply-guard
 	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --prod --base https://litellm.ecouncil.ae \
 		$(if $(SWITCHYARD_PROD_MODEL_REPLACE),--replace,)
 
 ## Remove the Switchyard model registration, leaving the router running.
-switchyard-prod-model-unregister:
+switchyard-prod-model-unregister: prod-apply-guard
 	$(LAYER_PYTHON) scripts/register_switchyard_dev_model.py --prod --base https://litellm.ecouncil.ae --delete
 
 ## Everything prod: config, controller, gateway overlay, ServiceMonitor.
-deploy: prod-controller prod-gateway
+deploy: prod-apply-guard prod-controller prod-gateway
 
 ## Everything dev: config, controller, gateway overlay, exclusion list.
 deploy-dev: dev-controller dev-gateway
@@ -916,7 +919,7 @@ litellm-src-release-prod-image: litellm-src-build-push-prod litellm-src-pin-prod
 
 ## Apply the prod gateway overlay plus ServiceMonitor, then restart the prod
 ## Deployment so it pulls the pinned image.
-litellm-src-deploy-prod: prod-gateway-scoped
+litellm-src-deploy-prod: prod-apply-guard prod-gateway-scoped
 	@echo "Restarting $(GATEWAY_DEPLOYMENT_PROD) to pull the pinned image"
 	$(call rollout,$(GATEWAY_DEPLOYMENT_PROD))
 	@echo "Deployed $(LITELLM_SRC_HARBOR_IMG):$(LITELLM_SRC_PROD_CHANNEL_TAG) to prod."
@@ -947,7 +950,7 @@ docs:
 	.venv-docs/bin/mkdocs build
 
 ## Create the litellm-logo ConfigMap from the optimized logo and favicon files
-litellm-logo:
+litellm-logo: prod-apply-guard
 	@echo "Creating litellm-logo ConfigMap"
 	KUBECONFIG=$${KUBECONFIG:-$(ALAIN_KUBECONFIG)} \
 		kubectl create configmap litellm-logo -n adeo-litellm \

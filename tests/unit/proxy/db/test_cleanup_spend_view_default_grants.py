@@ -17,9 +17,10 @@ These prove, against actual role privileges rather than ACL-text matching:
   non-view collision, and a missing membership each abort before any change;
 * an explicit third-party reader grant on a view survives the cleanup.
 
-The suite is skipped unless a disposable Postgres is reachable at
-``SPEND_VIEW_TEST_PG_URL`` (application role), ``SPEND_VIEW_TEST_PG_SUPERUSER_URL``
-(superuser), and ``SPEND_VIEW_TEST_PG_JANITOR_URL`` (the oicm-style grantee).
+In CI, ``.github/workflows/test-spend-view-postgres.yml`` starts a disposable
+Postgres service, provisions the roles, exports all three URLs, and sets
+``SPEND_VIEW_TEST_REQUIRE_PG=1`` so a missing fixture fails instead of skipping.
+Locally the suite is skipped unless all three URLs are set.
 """
 
 import os
@@ -39,6 +40,13 @@ REPO_ROOT: Path = Path(__file__).resolve().parents[4]
 _APP_URL: str | None = os.environ.get("SPEND_VIEW_TEST_PG_URL")
 _SUPER_URL: str | None = os.environ.get("SPEND_VIEW_TEST_PG_SUPERUSER_URL")
 _JANITOR_URL: str | None = os.environ.get("SPEND_VIEW_TEST_PG_JANITOR_URL")
+if os.environ.get("SPEND_VIEW_TEST_REQUIRE_PG") == "1" and (
+    _APP_URL is None or _SUPER_URL is None or _JANITOR_URL is None
+):
+    raise RuntimeError(
+        "SPEND_VIEW_TEST_REQUIRE_PG=1 requires SPEND_VIEW_TEST_PG_URL, "
+        "SPEND_VIEW_TEST_PG_SUPERUSER_URL and SPEND_VIEW_TEST_PG_JANITOR_URL"
+    )
 
 pytestmark = pytest.mark.skipif(
     _APP_URL is None or _SUPER_URL is None or _JANITOR_URL is None,

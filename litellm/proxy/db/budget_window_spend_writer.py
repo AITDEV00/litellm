@@ -29,6 +29,10 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_naive_utc,
     window_spend_group_key,
 )
+from litellm.proxy.db.spend_update_ledger import (
+    budget_window_spend_ledger_key,
+    claim_spend_update,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -123,6 +127,8 @@ class _UpsertBatchManager(Protocol):
 
 
 class _UpsertTransaction(Protocol):
+    async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
+
     def batch_(self) -> _UpsertBatchManager: ...
 
 
@@ -318,6 +324,7 @@ async def commit_window_spend_updates(
     prisma_client: "PrismaClient",
     transactions: Sequence[WindowSpendTransaction],
     spend_logs_aggregate: WindowSpendLogsAggregate = spend_logs_seed_totals,
+    ledger_batch_id: str | None = None,
 ) -> None:
     """Apply aggregated window increments to LiteLLM_BudgetWindowSpend.
 
@@ -358,13 +365,16 @@ async def commit_window_spend_updates(
     async with (
         db_span("commit_window_spend_updates", "LiteLLM_BudgetWindowSpend"),
         _upsert_transaction(prisma_client) as db_transaction,
-        db_transaction.batch_() as batcher,
     ):
-        for transaction, seed_base in zip(ordered, seed_bases):
-            batcher.execute_raw(
-                _UPSERT_WINDOW_SPEND_SQL,
-                *_upsert_params(transaction=transaction, seed_base=seed_base, now=now),
-            )
+        ledger_key: Final = budget_window_spend_ledger_key(ledger_batch_id)
+        if ledger_key is not None and not await claim_spend_update(db_transaction, ledger_key):
+            return
+        async with db_transaction.batch_() as batcher:
+            for transaction, seed_base in zip(ordered, seed_bases):
+                batcher.execute_raw(
+                    _UPSERT_WINDOW_SPEND_SQL,
+                    *_upsert_params(transaction=transaction, seed_base=seed_base, now=now),
+                )
 
 
 async def roll_window_spend_row(

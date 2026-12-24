@@ -1,0 +1,110 @@
+name: spend-view-postgres
+
+on:
+  pull_request:
+    branches:
+      - main
+      - "litellm_**"
+    paths:
+      - litellm-proxy-extras/litellm_proxy_extras/migrations/**
+      - litellm-proxy-extras/litellm_proxy_extras/migrations/20261224131000_add_spend_update_ledger_committed_at_index/migration.sql
+      - litellm/proxy/db/spend_view_definitions.py
+      - litellm/proxy/db/create_views.py
+      - litellm/proxy/db/spend_update_ledger.py
+      - db_scripts/create_views.py
+      - scripts/render_spend_view_migration.py
+      - scripts/repair_legacy_spend_views.py
+      - scripts/cleanup_spend_view_default_grants.py
+      - scripts/check_rendered_spend_view_sql.py
+      - tests/unit/proxy/db/test_view_definitions.py
+      - tests/unit/proxy/db/test_spend_view_ownership_repair.py
+      - tests/unit/proxy/db/test_cleanup_spend_view_default_grants.py
+      - .github/workflows/test-spend-view-postgres.yml
+      - pyproject.toml
+      - uv.lock
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  spend-view-postgres:
+    name: spend-view-postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16@sha256:e17e86066e5ef83e0952a9347f5c792b7ece00972e2aa787a6986f471b3dd3d5
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      UV_PYTHON: "3.12"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      SPEND_VIEW_TEST_PG_URL: postgresql://litellm:litellm@127.0.0.1:5432/litellm
+      SPEND_VIEW_TEST_PG_SUPERUSER_URL: postgresql://postgres:postgres@127.0.0.1:5432/litellm
+      SPEND_VIEW_TEST_PG_JANITOR_URL: postgresql://oicm:oicm@127.0.0.1:5432/litellm
+      SPEND_VIEW_TEST_REQUIRE_PG: "1"
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        timeout-minutes: 3
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ env.UV_PYTHON }}
+
+      - name: Set up uv
+        timeout-minutes: 3
+        uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+
+      - name: Cache the Rust build
+        timeout-minutes: 5
+        uses: ./.github/actions/cache-cargo-build
+
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: .github/scripts/uv_sync_with_retries.sh --frozen --group proxy-dev
+
+      - name: Provision spend-view test roles and database
+        timeout-minutes: 3
+        run: |
+          uv run --no-sync python - <<'PY'
+          import psycopg
+
+          with psycopg.connect("postgresql://postgres:postgres@127.0.0.1:5432/postgres", autocommit=True) as conn:
+              conn.execute("CREATE ROLE litellm LOGIN PASSWORD 'litellm'")
+              conn.execute("CREATE ROLE oicm LOGIN PASSWORD 'oicm'")
+              conn.execute("GRANT litellm TO oicm")
+              conn.execute("CREATE DATABASE litellm OWNER litellm")
+          with psycopg.connect("postgresql://postgres:postgres@127.0.0.1:5432/litellm", autocommit=True) as conn:
+              conn.execute("GRANT ALL ON SCHEMA public TO litellm")
+              conn.execute("GRANT USAGE ON SCHEMA public TO oicm")
+          PY
+
+      - name: Run spend-view Postgres tests
+        timeout-minutes: 10
+        run: |
+          uv run --no-sync pytest -q \
+            tests/unit/proxy/db/test_view_definitions.py \
+            tests/unit/proxy/db/test_spend_view_ownership_repair.py \
+            tests/unit/proxy/db/test_cleanup_spend_view_default_grants.py

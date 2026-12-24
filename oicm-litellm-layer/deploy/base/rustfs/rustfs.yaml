@@ -149,16 +149,10 @@ spec:
       port: 9001
       targetPort: console
 ---
-# Bucket bootstrap. RustFS has no MINIO_DEFAULT_BUCKETS equivalent, so this Job
-# is the only way the buckets get created, and it is idempotent:
-# `mc mb --ignore-existing` succeeds on an existing bucket and RustFS's own
-# duplicate-bucket response is success too, so re-applying the manifest is safe.
-#
-# Caveat: a Job's `spec.template` is immutable, so if the script below changes
-# an apply fails with "field is immutable". Delete the Job first (the suffixed
-# name, e.g. `kubectl -n adeo-litellm delete job litellm-rustfs-bootstrap-dev`)
-# and re-apply; `ttlSecondsAfterFinished` then reaps the completed Job so that
-# delete is not needed on a routine re-apply where the script is unchanged.
+# Bucket bootstrap script. The Job that runs it lives in its own kustomization
+# (deploy/overlays/<env>/rustfs-bootstrap), never in this overlay, so a routine
+# gateway apply cannot create it. RustFS has no MINIO_DEFAULT_BUCKETS
+# equivalent, so this ConfigMap is the only way the buckets get created.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -187,67 +181,6 @@ data:
       mc mb --ignore-existing "rustfs/$bucket"
     done
     mc ls rustfs
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: litellm-rustfs-bootstrap
-  namespace: adeo-litellm
-  labels:
-    app: rustfs
-spec:
-  backoffLimit: 6
-  ttlSecondsAfterFinished: 3600
-  template:
-    metadata:
-      # The store's own label, so the NetworkPolicy's single `app: rustfs` rule
-      # admits both the store and this Job. The dev overlay's `replacements`
-      # rewrites it to `rustfs-dev`, so dev's Job carries the dev store label.
-      labels:
-        app: rustfs
-    spec:
-      restartPolicy: Never
-      securityContext:
-        runAsNonRoot: true
-        # The `mc` image runs as root by default, which trips `runAsNonRoot`.
-        # Pin an explicit unprivileged uid instead of dropping the control;
-        # `mc` runs correctly as any non-root uid.
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-      containers:
-        - name: mc
-          image: registry.adeoaiengine.ecouncil.ae/minio/mc:latest
-          command:
-            - /bin/sh
-            - /scripts/bootstrap.sh
-          env:
-            # Base value is prod's service name; the dev overlay's values patch
-            # rewrites this to the dev service so the Job talks to its own store.
-            - name: RUSTFS_ENDPOINT_URL
-              value: "http://rustfs.adeo-litellm.svc.cluster.local:9000"
-            - name: RUSTFS_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: litellm-rustfs-credentials
-                  key: access-key
-            - name: RUSTFS_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: litellm-rustfs-credentials
-                  key: secret-key
-            # `mc` writes its alias config here; without a writable dir it
-            # cannot persist the alias the loop depends on.
-            - name: MC_CONFIG_DIR
-              value: /tmp/.mc
-          volumeMounts:
-            - name: script
-              mountPath: /scripts
-              readOnly: true
-      volumes:
-        - name: script
-          configMap:
-            name: litellm-rustfs-bootstrap
 ---
 # The ingress policy lives in the base, but the overlay does NOT use a `labels`
 # transformer on it: that would rewrite the ingress `from` podSelector to the

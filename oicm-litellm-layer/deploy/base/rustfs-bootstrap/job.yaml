@@ -1,0 +1,79 @@
+# Bucket bootstrap. RustFS has no MINIO_DEFAULT_BUCKETS equivalent, so this Job
+# is the only way the buckets get created, and it is idempotent:
+# `mc mb --ignore-existing` succeeds on an existing bucket and RustFS's own
+# duplicate-bucket response is success too, so re-applying the manifest is safe.
+#
+# It is intentionally NOT part of the gateway overlay. The Job mutates buckets
+# and needs a separately approved operator action, so it lives in its own
+# kustomization (`deploy/overlays/<env>/rustfs-bootstrap`) and a normal overlay
+# apply cannot create it.
+#
+# Caveat: a Job's `spec.template` is immutable, so if the script changes an
+# apply fails with "field is immutable". Delete the Job first (the suffixed name,
+# e.g. `kubectl -n adeo-litellm delete job litellm-rustfs-bootstrap-dev`) and
+# re-apply; `ttlSecondsAfterFinished` then reaps the completed Job so that
+# delete is not needed on a routine re-apply where the script is unchanged.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: litellm-rustfs-bootstrap
+  namespace: adeo-litellm
+  labels:
+    app: rustfs
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      # The store's own label, so the NetworkPolicy's single `app: rustfs` rule
+      # admits both the store and this Job. The dev bootstrap overlay patches it
+      # to `rustfs-dev`, so dev's Job carries the dev store label.
+      labels:
+        app: rustfs
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        # The `mc` image runs as root by default, which trips `runAsNonRoot`.
+        # Pin an explicit unprivileged uid instead of dropping the control;
+        # `mc` runs correctly as any non-root uid.
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: mc
+          # Digest-only pin; the README "Image pins" mc row is the single
+          # documented source, compared with this line by deploy tests. No
+          # mutable tag.
+          image: registry.adeoaiengine.ecouncil.ae/minio/mc@sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - /scripts/bootstrap.sh
+          env:
+            # Base value is prod's service name; the dev bootstrap overlay
+            # rewrites this to the dev service so the Job talks to its own store.
+            - name: RUSTFS_ENDPOINT_URL
+              value: "http://rustfs.adeo-litellm.svc.cluster.local:9000"
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-rustfs-credentials
+                  key: access-key
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-rustfs-credentials
+                  key: secret-key
+            # `mc` writes its alias config here; without a writable dir it
+            # cannot persist the alias the loop depends on.
+            - name: MC_CONFIG_DIR
+              value: /tmp/.mc
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: litellm-rustfs-bootstrap

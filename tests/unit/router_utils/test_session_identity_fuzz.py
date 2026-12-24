@@ -5,15 +5,18 @@ tool calls, and random append-only histories, asserting the chain's core
 invariants hold for arbitrary inputs.
 """
 
-import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from litellm.router_utils.session_identity.lineage import build_chain as _build_chain
 from litellm.router_utils.session_identity.views import project_request
 
 
 def build_chain(data, model_group, cache_salt, chunk_size):
-    return _build_chain(request=project_request(data), model_group=model_group, cache_salt=cache_salt, chunk_size=chunk_size)
+    return _build_chain(
+        request=project_request(data), model_group=model_group, cache_salt=cache_salt, chunk_size=chunk_size
+    )
+
 
 MODEL = "m"
 
@@ -24,9 +27,7 @@ _text = st.text(
     max_size=400,
 )
 
-_message = st.fixed_dictionaries(
-    {"role": st.sampled_from(["system", "user", "assistant", "tool"]), "content": _text}
-)
+_message = st.fixed_dictionaries({"role": st.sampled_from(["system", "user", "assistant", "tool"]), "content": _text})
 
 _messages = st.lists(_message, min_size=1, max_size=30)
 
@@ -72,16 +73,37 @@ def test_distinct_conversations_diverge(messages, other, chunk_size):
 @settings(max_examples=60, deadline=None)
 def test_role_changes_identity(content, chunk_size):
     """Same content bytes under different roles produce different chains."""
-    a = build_chain(data={"messages": [{"role": "user", "content": content}]}, model_group=MODEL, cache_salt="", chunk_size=chunk_size)
-    b = build_chain(data={"messages": [{"role": "system", "content": content}]}, model_group=MODEL, cache_salt="", chunk_size=chunk_size)
+    a = build_chain(
+        data={"messages": [{"role": "user", "content": content}]},
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=chunk_size,
+    )
+    b = build_chain(
+        data={"messages": [{"role": "system", "content": content}]},
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=chunk_size,
+    )
     assert a != b
 
 
-@given(messages=_messages, tool_calls=st.lists(
-    st.fixed_dictionaries({"id": st.text(min_size=1, max_size=20), "type": st.just("function"),
-                           "function": st.fixed_dictionaries({"name": st.text(min_size=1, max_size=20), "arguments": st.text(max_size=50)})}),
-    min_size=1, max_size=3,
-))
+@given(
+    messages=_messages,
+    tool_calls=st.lists(
+        st.fixed_dictionaries(
+            {
+                "id": st.text(min_size=1, max_size=20),
+                "type": st.just("function"),
+                "function": st.fixed_dictionaries(
+                    {"name": st.text(min_size=1, max_size=20), "arguments": st.text(max_size=50)}
+                ),
+            }
+        ),
+        min_size=1,
+        max_size=3,
+    ),
+)
 @settings(max_examples=50, deadline=None)
 def test_tool_calls_affect_identity(messages, tool_calls):
     """Adding tool_calls changes the chain (semantic fields are framed)."""

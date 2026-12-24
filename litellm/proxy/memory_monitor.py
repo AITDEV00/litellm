@@ -24,6 +24,7 @@ import os
 import sys
 import threading
 import tracemalloc
+from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from typing import Final
 
@@ -105,6 +106,26 @@ def _allocated_block_count() -> int:
     return sys.getallocatedblocks()
 
 
+def _tracemalloc_is_tracing() -> bool:
+    return tracemalloc.is_tracing()
+
+
+def _tracemalloc_start(depth: int) -> None:
+    tracemalloc.start(depth)
+
+
+def _tracemalloc_take_snapshot() -> tracemalloc.Snapshot:
+    return tracemalloc.take_snapshot()
+
+
+def _tracemalloc_get_traced_memory() -> tuple[int, int]:
+    return tracemalloc.get_traced_memory()
+
+
+def _tracemalloc_stop() -> None:
+    tracemalloc.stop()
+
+
 def _gc_summary() -> str:
     """Cheap GC counters: collections per generation, allocation debt, and
     allocated blocks. Deliberately avoids ``gc.get_objects()``, which walks
@@ -112,9 +133,9 @@ def _gc_summary() -> str:
     try:
         collections: Final = ",".join(str(gen.get("collections", 0)) for gen in gc.get_stats())
         counts: Final = ",".join(str(count) for count in gc.get_count())
-    except (AttributeError, RuntimeError, TypeError, ValueError):
+        blocks: Final = str(_allocated_block_count())
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return "gc_collections=unknown gc_count=unknown alloc_blocks=unknown"
-    blocks: Final = _allocated_block_count()
     return f"gc_collections={collections} gc_count={counts} alloc_blocks={blocks}"
 
 
@@ -124,14 +145,14 @@ def _log_sample(extra: str = "", *, rss_mb: float | None = None) -> None:
     peak_rss: Final = _peak_rss_mb()
     metrics: Final = _prometheus_metric_count()
     monitor_logger.info(
-        "%s rss_mb=%s peak_rss_mb=%s prom_metrics=%s threads=%d %s %s",
+        "%s rss_mb=%s peak_rss_mb=%s prom_metrics=%s threads=%d %s%s",
         _MONITOR_LOG_PREFIX,
         f"{rss:.1f}" if rss is not None else "unknown",
         f"{peak_rss:.1f}" if peak_rss is not None else "unknown",
-        metrics,
+        "unknown" if metrics is None else metrics,
         threading.active_count(),
         _gc_summary(),
-        extra,
+        f" {extra}" if extra else "",
     )
 
 
@@ -161,11 +182,13 @@ class MemoryMonitor:
         self,
         sample_interval_seconds: int = _DEFAULT_SAMPLE_INTERVAL_SECONDS,
         attribution_window_seconds: float = _ATTRIBUTION_WINDOW_SECONDS,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         """Retains only the previous sample: each cycle replaces, never
         appends, so the monitor itself cannot leak."""
         self.sample_interval_seconds: Final = sample_interval_seconds
         self.attribution_window_seconds: Final = attribution_window_seconds
+        self._sleep: Final = sleep
         self._last_rss_mb: float | None = None
         self._attribution_task: asyncio.Task[None] | None = None
 
@@ -228,10 +251,10 @@ class MemoryMonitor:
         # Only the starter may stop it. Another component may already have
         # tracing on for its own reasons, and stopping that would blind it
         # for the rest of the process.
-        started_tracing: Final = not tracemalloc.is_tracing()
+        started_tracing: Final = not _tracemalloc_is_tracing()
         try:
             if started_tracing:
-                tracemalloc.start(_TRACEMALLOC_DEPTH)
+                _tracemalloc_start(_TRACEMALLOC_DEPTH)
 
             monitor_logger.info(
                 "%s tracemalloc attribution window starting (%.0fs, depth=%d)",
@@ -239,9 +262,9 @@ class MemoryMonitor:
                 self.attribution_window_seconds,
                 _TRACEMALLOC_DEPTH,
             )
-            before: Final = tracemalloc.take_snapshot()
-            await asyncio.sleep(self.attribution_window_seconds)
-            after: Final = tracemalloc.take_snapshot()
+            before: Final = _tracemalloc_take_snapshot()
+            await self._sleep(self.attribution_window_seconds)
+            after: Final = _tracemalloc_take_snapshot()
             diff: Final = after.compare_to(before, "lineno")
             monitor_logger.info(
                 "%s tracemalloc top growing allocation sites over %.0fs:",
@@ -259,7 +282,7 @@ class MemoryMonitor:
                     frame.lineno,
                     stat.traceback.format()[-1].strip()[:120],
                 )
-            traced: Final = tracemalloc.get_traced_memory()
+            traced: Final = _tracemalloc_get_traced_memory()
             monitor_logger.info(
                 "%s tracemalloc traced current=%.1fMB peak=%.1fMB",
                 _MONITOR_LOG_PREFIX,
@@ -271,7 +294,7 @@ class MemoryMonitor:
         finally:
             if started_tracing:
                 try:
-                    tracemalloc.stop()
+                    _tracemalloc_stop()
                 except RuntimeError as stop_err:
                     monitor_logger.warning("%s tracemalloc.stop() failed: %s", _MONITOR_LOG_PREFIX, stop_err)
 

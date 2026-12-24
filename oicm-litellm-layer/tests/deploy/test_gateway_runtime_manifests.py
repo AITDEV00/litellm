@@ -2,17 +2,37 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import subprocess
+import sys
 import threading
 import time
+import types
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Final
 
 import pytest
 import yaml
-from tests.deploy.helpers import by_key, live_ingress_documents, render_overlay
+from tests.deploy.helpers import (
+    by_key,
+    containers_by_name,
+    env_entries,
+    exec_command_script,
+    first_container,
+    live_ingress_documents,
+    pod_spec,
+    proc_start_time,
+    render_overlay,
+    secret_value,
+    wait_until,
+    worker_status_path,
+    write_worker_status,
+)
 
 _SERVICEMONITORS: Final = (
     Path(__file__).resolve().parents[2] / "deploy" / "prod" / "litellm-servicemonitor.yaml",
@@ -20,32 +40,28 @@ _SERVICEMONITORS: Final = (
 )
 
 
-def _render(overlay: str) -> dict[str, dict]:
-    return by_key(render_overlay(overlay))
-
-
 @pytest.fixture(scope="module")
 def prod() -> dict[str, dict]:
-    return _render("prod")
+    return by_key(render_overlay("prod"))
 
 
 @pytest.fixture(scope="module")
 def dev() -> dict[str, dict]:
-    return _render("dev")
+    return by_key(render_overlay("dev"))
 
 
-def _container(deployment: dict) -> dict:
-    return deployment["spec"]["template"]["spec"]["containers"][0]
-
-
-def _env(deployment: dict) -> dict[str, dict]:
-    return {entry["name"]: entry for entry in _container(deployment).get("env", [])}
-
-
-def _secret_value(secret: dict, key: str) -> str:
-    value = (secret.get("stringData") or {}).get(key)
-    assert isinstance(value, str) and value, f"{secret['metadata']['name']} has no stringData.{key}"
-    return value
+def _ingress_service_ports(ingress: dict) -> list[dict]:
+    ports: list[dict] = []
+    spec = ingress.get("spec") or {}
+    default_backend = (spec.get("defaultBackend") or {}).get("service") or {}
+    if isinstance(default_backend.get("port"), dict):
+        ports.append(default_backend["port"])
+    for rule in spec.get("rules") or []:
+        for path in (rule.get("http") or {}).get("paths") or []:
+            service = (path.get("backend") or {}).get("service") or {}
+            if isinstance(service.get("port"), dict):
+                ports.append(service["port"])
+    return ports
 
 
 @pytest.mark.parametrize(
@@ -64,18 +80,22 @@ def test_metrics_use_a_dedicated_cluster_internal_port(
 ) -> None:
     docs = prod if env == "prod" else dev
     deployment = docs[f"Deployment/{deployment_name}"]
-    container = _container(deployment)
+    container = first_container(deployment)
     assert {"containerPort": 4001, "name": "metrics"} in container["ports"]
-    assert _env(deployment)["PROMETHEUS_METRICS_PORT"]["value"] == "4001"
+    assert env_entries(container)["PROMETHEUS_METRICS_PORT"]["value"] == "4001"
     service = docs[f"Service/{service_name}"]["spec"]
     assert service.get("type", "ClusterIP") == "ClusterIP"
     service_ports = service["ports"]
     assert {"port": 4001, "targetPort": "metrics", "name": "metrics"} in service_ports
     assert all(port.get("type") not in ("NodePort", "LoadBalancer") for port in service_ports)
     for ingress in live_ingress_documents():
-        document = yaml.safe_dump(ingress)
-        assert "4001" not in document, "the unauthenticated metrics port must stay off every ingress"
-        assert "name: metrics" not in document
+        for backend_port in _ingress_service_ports(ingress):
+            assert backend_port.get("number") != 4001, (
+                f"{ingress['metadata']['name']} routes to the unauthenticated metrics port"
+            )
+            assert backend_port.get("name") != "metrics", (
+                f"{ingress['metadata']['name']} routes to the metrics service port name"
+            )
 
 
 def test_servicemonitors_scrape_the_metrics_port_with_a_relaxed_timeout() -> None:
@@ -120,9 +140,19 @@ def test_metrics_network_policy_limits_scrapes_to_monitoring(
 
 def test_stream_trace_is_disabled_in_both_environments(prod: dict[str, dict], dev: dict[str, dict]) -> None:
     for docs, name in ((prod, "litellm-proxy"), (dev, "litellm-proxy-dev")):
-        env_names = set(_env(docs[f"Deployment/{name}"]))
+        env_names = set(env_entries(first_container(docs[f"Deployment/{name}"])))
         assert "LITELLM_STREAM_TRACE_PATH" not in env_names
         assert "LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS" not in env_names
+
+
+def test_session_identity_legacy_dual_read_rollout_flag_is_enabled(
+    prod: dict[str, dict], dev: dict[str, dict]
+) -> None:
+    for docs, name in ((prod, "litellm-proxy"), (dev, "litellm-proxy-dev")):
+        entry = env_entries(first_container(docs[f"Deployment/{name}"]))["SESSION_IDENTITY_LEGACY_DUAL_READ"]
+        assert entry == {"name": "SESSION_IDENTITY_LEGACY_DUAL_READ", "value": "true"}, (
+            f"{name}: rollout window requires legacy dual-read enabled"
+        )
 
 
 def test_drain_hook_and_session_chunk_size_are_set_in_both_environments(
@@ -130,25 +160,23 @@ def test_drain_hook_and_session_chunk_size_are_set_in_both_environments(
 ) -> None:
     for docs, name in ((prod, "litellm-proxy"), (dev, "litellm-proxy-dev")):
         deployment = docs[f"Deployment/{name}"]
-        assert deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 120
-        container = _container(deployment)
-        env_by_name = _env(deployment)
+        assert pod_spec(deployment)["terminationGracePeriodSeconds"] == 120
+        container = first_container(deployment)
+        env_by_name = env_entries(container)
         assert env_by_name["GRACEFUL_SHUTDOWN_TIMEOUT"]["value"] == "80"
         assert env_by_name["SESSION_IDENTITY_CHUNK_SIZE_BYTES"]["value"] == "16384"
         token_ref = env_by_name["DRAIN_ENDPOINT_TOKEN"]["valueFrom"]["secretKeyRef"]
         expected_token_secret = "litellm-drain-token" if name == "litellm-proxy" else "litellm-drain-token-dev"
         assert token_ref == {"name": expected_token_secret, "key": "drain-token"}
-        pre_stop = container["lifecycle"]["preStop"]["exec"]["command"]
-        assert pre_stop[0] == "python3"
-        script = "\n".join(pre_stop[1:])
+        script = exec_command_script(container["lifecycle"]["preStop"]["exec"]["command"])
         assert "/health/drain" in script
         assert "X-Drain-Token" in script
         assert "DRAIN_ENDPOINT_TOKEN" in script
 
 
 def test_drain_tokens_are_different_per_environment(prod: dict[str, dict], dev: dict[str, dict]) -> None:
-    prod_token = _secret_value(prod["Secret/litellm-drain-token"], "drain-token")
-    dev_token = _secret_value(dev["Secret/litellm-drain-token-dev"], "drain-token")
+    prod_token = secret_value(prod["Secret/litellm-drain-token"], "drain-token")
+    dev_token = secret_value(dev["Secret/litellm-drain-token-dev"], "drain-token")
     assert prod_token != dev_token
 
 
@@ -180,34 +208,28 @@ def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], d
         assert "spend_logs_metadata_fields" not in general
 
 
-def _containers_by_name(deployment: dict) -> dict[str, dict]:
-    return {container["name"]: container for container in deployment["spec"]["template"]["spec"]["containers"]}
-
-
-def _env_entries(container: dict) -> dict[str, dict]:
-    return {entry["name"]: entry for entry in container.get("env", [])}
-
-
 def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: dict[str, dict]) -> None:
-    assert "collector" not in _containers_by_name(prod["Deployment/litellm-proxy"])
+    assert "collector" not in containers_by_name(prod["Deployment/litellm-proxy"])
     deployment = dev["Deployment/litellm-proxy-dev"]
-    pod_spec = deployment["spec"]["template"]["spec"]
+    deployment_pod_spec = pod_spec(deployment)
     assert deployment["spec"]["replicas"] == 1
 
-    containers = _containers_by_name(deployment)
+    containers = containers_by_name(deployment)
     assert set(containers) == {"litellm", "collector"}
     gateway = containers["litellm"]
     collector = containers["collector"]
-    assert pod_spec["containers"][0]["name"] == "litellm", "the gateway container must stay the pod's first container"
+    assert deployment_pod_spec["containers"][0]["name"] == "litellm", (
+        "the gateway container must stay the pod's first container"
+    )
     assert collector["image"] == gateway["image"], "the collector must run the same image as the gateway"
 
-    address = _env_entries(gateway)["LITELLM_COLLECTOR_ADDRESS"]["value"]
+    address = env_entries(gateway)["LITELLM_COLLECTOR_ADDRESS"]["value"]
     assert address.startswith("unix:///")
     socket_dir = address.removeprefix("unix://").rsplit("/", 1)[0]
     assert collector["command"] == ["python", "-m", "litellm.proxy.collector"]
 
-    gateway_env = _env_entries(gateway)
-    collector_env = _env_entries(collector)
+    gateway_env = env_entries(gateway)
+    collector_env = env_entries(collector)
     for name, value in (
         ("LITELLM_COLLECTOR_ENABLED", "true"),
         ("LITELLM_COLLECTOR_ADDRESS", address),
@@ -240,7 +262,7 @@ def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: 
     assert collector_mounts["config"] == {"name": "config", "mountPath": "/app/config.yaml", "subPath": "config.yaml"}
     assert collector_mounts["hooks"]["readOnly"] is True
 
-    volumes = {volume["name"]: volume for volume in pod_spec["volumes"]}
+    volumes = {volume["name"]: volume for volume in deployment_pod_spec["volumes"]}
     assert volumes["collector-socket"] == {"name": "collector-socket", "emptyDir": {"sizeLimit": "1Mi"}}
 
     assert "ports" not in collector, "the collector serves no network ports; it only listens on the pod-local socket"
@@ -248,8 +270,8 @@ def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: 
         "requests": {"cpu": "500m", "memory": "1Gi"},
         "limits": {"cpu": "1", "memory": "2Gi"},
     }
-    assert pod_spec["terminationGracePeriodSeconds"] == 120
-    assert int(_env_entries(collector)["LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS"]["value"]) < 120
+    assert deployment_pod_spec["terminationGracePeriodSeconds"] == 120
+    assert int(env_entries(collector)["LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS"]["value"]) < 120
 
     for probe_name in ("startupProbe", "readinessProbe", "livenessProbe"):
         probe = collector[probe_name]
@@ -263,14 +285,44 @@ def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: 
         assert probe["failureThreshold"] >= 5
 
 
-@pytest.mark.parametrize("worker_count", (1, 4))
-def test_prestop_script_waits_for_every_worker_within_grace_budget(
-    prod: dict[str, dict], tmp_path: Path, worker_count: int
-) -> None:
+def test_prestop_env_mount_and_grace_constants_agree(prod: dict[str, dict]) -> None:
+    """The preStop contract must be consistent across env vars, mounts, and the script."""
     deployment = prod["Deployment/litellm-proxy"]
-    command = _container(deployment)["lifecycle"]["preStop"]["exec"]["command"]
-    assert command[:2] == ["python3", "-c"]
-    script = command[2]
+    pod = pod_spec(deployment)
+    container = first_container(deployment)
+    env = env_entries(container)
+
+    grace = pod["terminationGracePeriodSeconds"]
+    assert grace == 120
+    assert float(env["LITELLM_TERMINATION_GRACE_PERIOD_SECONDS"]["value"]) == grace
+    graceful = float(env["GRACEFUL_SHUTDOWN_TIMEOUT"]["value"])
+    assert graceful == 80
+    assert 0 < graceful < grace
+
+    state_dir = env["LITELLM_DRAIN_STATE_DIR"]["value"]
+    mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert mounts["drain-state"]["mountPath"] == state_dir
+    assert "emptyDir" in volumes["drain-state"]
+
+    command = container["command"]
+    assert "--num_workers" in command
+    worker_count = int(command[command.index("--num_workers") + 1])
+    assert worker_count > 1
+
+    script = exec_command_script(container["lifecycle"]["preStop"]["exec"]["command"])
+    assert "LITELLM_DRAIN_STATE_DIR" in script
+    assert state_dir in script
+    assert "DRAIN_ENDPOINT_TOKEN" in script
+    http_port = next(port["containerPort"] for port in container["ports"] if port["name"] == "http")
+    assert f"http://127.0.0.1:{http_port}/health/drain" in script
+    assert 'positive_float("LITELLM_TERMINATION_GRACE_PERIOD_SECONDS", 120.0)' in script
+    assert 'positive_float("GRACEFUL_SHUTDOWN_TIMEOUT", 80.0)' in script
+    assert 'os.environ.get("LITELLM_WORKER_COUNT")' in script
+
+
+@contextmanager
+def _drain_server() -> Iterator[tuple[ThreadingHTTPServer, list[tuple[str, str | None]]]]:
     received: list[tuple[str, str | None]] = []
 
     class DrainStub(BaseHTTPRequestHandler):
@@ -286,45 +338,248 @@ def test_prestop_script_waits_for_every_worker_within_grace_budget(
     server: Final = ThreadingHTTPServer(("127.0.0.1", 0), DrainStub)
     thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    state_dir: Final = tmp_path / "drain"
+    try:
+        yield server, received
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _prestop_env(server: ThreadingHTTPServer, state_dir: Path, *, grace: str, graceful: str, workers: int) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
             "DRAIN_ENDPOINT_URL": f"http://127.0.0.1:{server.server_address[1]}/health/drain",
             "DRAIN_ENDPOINT_TOKEN": "test-drain-token",
-            "LITELLM_TERMINATION_GRACE_PERIOD_SECONDS": "3",
-            "GRACEFUL_SHUTDOWN_TIMEOUT": "1",
-            "LITELLM_WORKER_COUNT": str(worker_count),
+            "LITELLM_TERMINATION_GRACE_PERIOD_SECONDS": grace,
+            "GRACEFUL_SHUTDOWN_TIMEOUT": graceful,
+            "LITELLM_WORKER_COUNT": str(workers),
             "LITELLM_DRAIN_STATE_DIR": str(state_dir),
         }
     )
-    started: Final = time.monotonic()
-    process: Final = subprocess.Popen(
-        ["python3", "-c", script],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    return env
+
+
+def _wait_for_drain_request(state_dir: Path, timeout: float = 5.0) -> None:
+    wait_until(
+        lambda: (state_dir / "drain-requested").exists(),
+        timeout=timeout,
+        message="preStop never wrote drain-requested",
+    )
+
+
+@contextmanager
+def _worker_processes(count: int) -> Iterator[tuple[int, ...]]:
+    processes: Final = tuple(
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) for _ in range(count)
     )
     try:
-        deadline: Final = time.monotonic() + 1.0
-        while not (state_dir / "drain-requested").exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert (state_dir / "drain-requested").exists()
-        time.sleep(0.35)
-        for worker in range(worker_count):
-            (state_dir / f"worker-{1000 + worker}.done").write_text("{}")
-        _, stderr = process.communicate(timeout=5)
-        elapsed: Final = time.monotonic() - started
+        yield tuple(process.pid for process in processes)
     finally:
-        if process.poll() is None:
-            process.kill()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+
+
+def _manager_worker_status_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Load the production GracefulShutdownManager status writer with stubbed imports."""
+    source = Path(__file__).resolve().parents[3] / "litellm" / "proxy" / "shutdown" / "graceful_shutdown_manager.py"
+    if not source.is_file():
+        pytest.skip(f"gateway source tree not present at {source}")
+    modules: Final = {
+        "litellm": types.ModuleType("litellm"),
+        "litellm._logging": types.ModuleType("litellm._logging"),
+        "litellm.proxy": types.ModuleType("litellm.proxy"),
+        "litellm.proxy.middleware": types.ModuleType("litellm.proxy.middleware"),
+        "litellm.proxy.middleware.in_flight_requests_middleware": types.ModuleType(
+            "litellm.proxy.middleware.in_flight_requests_middleware"
+        ),
+    }
+    for package_name in ("litellm", "litellm.proxy", "litellm.proxy.middleware"):
+        setattr(modules[package_name], "__path__", [])
+    setattr(
+        modules["litellm._logging"],
+        "verbose_proxy_logger",
+        types.SimpleNamespace(
+            warning=lambda *_args, **_kwargs: None,
+            info=lambda *_args, **_kwargs: None,
+        ),
+    )
+    setattr(
+        modules["litellm.proxy.middleware.in_flight_requests_middleware"],
+        "get_in_flight_requests",
+        lambda: 0,
+    )
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location("graceful_shutdown_manager", source)
+    assert spec is not None and spec.loader is not None
+    loaded = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "graceful_shutdown_manager", loaded)
+    spec.loader.exec_module(loaded)
+    state_dir: Final = tmp_path / "manager-contract"
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(state_dir))
+    loaded.GracefulShutdownManager._write_worker_status_sync(
+        drained_requests=0, timed_out=False, elapsed_seconds=0.0
+    )
+    return state_dir
+
+
+def test_worker_status_naming_matches_graceful_shutdown_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state_dir: Final = _manager_worker_status_writer(tmp_path, monkeypatch)
+    written: Final = {path.name for path in state_dir.glob("worker-*.done")}
+    assert written == {worker_status_path(state_dir, os.getpid()).name}
+
+
+@pytest.mark.parametrize("worker_count", (1, 4))
+def test_prestop_script_waits_for_every_worker_within_grace_budget(
+    prod: dict[str, dict], tmp_path: Path, worker_count: int
+) -> None:
+    deployment = prod["Deployment/litellm-proxy"]
+    script = exec_command_script(first_container(deployment)["lifecycle"]["preStop"]["exec"]["command"])
+    state_dir: Final = tmp_path / "drain"
+    grace = 10
+    graceful = 4
+    budget: Final = min(graceful + 5.0, grace - max(1.0, min(grace * 0.2, 15.0)))
+    with _drain_server() as (server, received), _worker_processes(worker_count) as worker_pids:
+        env = _prestop_env(server, state_dir, grace=str(grace), graceful=str(graceful), workers=worker_count)
+        started: Final = time.monotonic()
+        process: Final = subprocess.Popen(
+            ["python3", "-c", script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_for_drain_request(state_dir)
+            wait_until(
+                lambda: len(received) == worker_count * 4,
+                timeout=5.0,
+                message=f"expected worker_count * 4 drain requests, got {len(received)}",
+            )
+            assert process.poll() is None, "preStop exited before any worker signalled completion"
+
+            for pid in worker_pids[:-1]:
+                write_worker_status(state_dir, pid)
+            time.sleep(0.5)
+            assert process.poll() is None, (
+                f"preStop exited after {len(worker_pids) - 1} of {len(worker_pids)} workers signalled"
+            )
+            assert {path.name for path in state_dir.glob("worker-*.done")} == {
+                worker_status_path(state_dir, pid).name for pid in worker_pids[:-1]
+            }
+            write_worker_status(state_dir, worker_pids[-1])
+            _, stderr = process.communicate(timeout=5)
+            elapsed: Final = time.monotonic() - started
+        finally:
+            if process.poll() is None:
+                process.kill()
 
     assert process.returncode == 0, stderr.decode()
-    assert elapsed >= 0.3, "preStop returned before workers signalled drain completion"
-    assert elapsed < 3.0, "preStop exceeded the termination grace budget"
-    assert received, "preStop did not call the drain endpoint"
+    assert elapsed < grace, "preStop exceeded the termination grace budget"
+    assert elapsed < budget + 2.0, "preStop did not exit promptly once every real worker signalled"
     assert {path for path, _token in received} == {"/health/drain"}
     assert {token for _path, token in received} == {"test-drain-token"}
+
+
+def test_prestop_cleans_dead_worker_statuses_before_accounting_completion(
+    prod: dict[str, dict], tmp_path: Path
+) -> None:
+    deployment = prod["Deployment/litellm-proxy"]
+    script = exec_command_script(first_container(deployment)["lifecycle"]["preStop"]["exec"]["command"])
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    grace = 10
+    graceful = 4
+    worker_count = 2
+    dead_pids: list[int] = []
+    for _ in range(worker_count):
+        exited: Final = subprocess.Popen([sys.executable, "-c", "pass"])
+        assert exited.wait(timeout=10) == 0
+        dead_pids.append(exited.pid)
+
+    with _drain_server() as (server, received), _worker_processes(worker_count) as worker_pids:
+        for pid in dead_pids:
+            write_worker_status(state_dir, pid)
+        reused_pid: Final = worker_pids[0]
+        reused_start: Final = proc_start_time(reused_pid)
+        assert reused_start is not None
+        write_worker_status(state_dir, reused_pid, start_time=reused_start + 1)
+        env = _prestop_env(server, state_dir, grace=str(grace), graceful=str(graceful), workers=worker_count)
+        process: Final = subprocess.Popen(
+            ["python3", "-c", script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_for_drain_request(state_dir)
+            wait_until(
+                lambda: len(received) == worker_count * 4,
+                timeout=5.0,
+                message=f"expected worker_count * 4 drain requests in stale-status case, got {len(received)}",
+            )
+            assert process.poll() is None, "preStop counted a dead worker's stale status and exited before live workers drained"
+            assert not any(worker_status_path(state_dir, pid).exists() for pid in dead_pids)
+            assert not worker_status_path(state_dir, reused_pid).exists()
+            marker_payload: Final = json.loads((state_dir / "drain-requested").read_text())
+            marker_pid: Final = marker_payload.get("pid")
+            marker_start: Final = marker_payload.get("start_time")
+            assert isinstance(marker_pid, int)
+            assert isinstance(marker_start, int)
+            assert marker_start == proc_start_time(marker_pid)
+
+            for pid in worker_pids[:-1]:
+                write_worker_status(state_dir, pid)
+            time.sleep(0.5)
+            assert process.poll() is None, "preStop exited before the last live worker signalled"
+            write_worker_status(state_dir, worker_pids[-1])
+            _, stderr = process.communicate(timeout=5)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+    assert process.returncode == 0, stderr.decode()
+    assert {path for path, _token in received} == {"/health/drain"}
+
+
+def test_prestop_times_out_when_a_worker_never_signals(prod: dict[str, dict], tmp_path: Path) -> None:
+    deployment = prod["Deployment/litellm-proxy"]
+    script = exec_command_script(first_container(deployment)["lifecycle"]["preStop"]["exec"]["command"])
+    state_dir: Final = tmp_path / "drain"
+    grace = 10
+    graceful = 0.1
+    budget: Final = min(graceful + 5.0, grace - max(1.0, min(grace * 0.2, 15.0)))
+    worker_count = 2
+    with _drain_server() as (server, received), _worker_processes(worker_count) as worker_pids:
+        env = _prestop_env(server, state_dir, grace=str(grace), graceful=str(graceful), workers=worker_count)
+        started: Final = time.monotonic()
+        process: Final = subprocess.Popen(
+            ["python3", "-c", script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_for_drain_request(state_dir)
+            wait_until(
+                lambda: len(received) == worker_count * 4,
+                timeout=5.0,
+                message=f"expected worker_count * 4 drain requests in timeout case, got {len(received)}",
+            )
+            write_worker_status(state_dir, worker_pids[0])
+            assert process.poll() is None, "preStop exited while a worker was still missing"
+            process.wait(timeout=grace + 3)
+            _, stderr = process.communicate(timeout=5)
+            elapsed: Final = time.monotonic() - started
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+    assert process.returncode == 0, stderr.decode()
+    assert elapsed >= budget - 0.5, "preStop ignored its drain budget and returned before timeout"
+    assert elapsed < grace, "preStop exceeded the termination grace budget while timing out"
+    assert len(received) == worker_count * 4
+    assert {path for path, _token in received} == {"/health/drain"}

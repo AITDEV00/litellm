@@ -727,12 +727,28 @@ async def call_with_db_reconnect_retry(
 _DATA_REJECTED_SQLSTATE_CLASSES: Final = frozenset({"22", "23"})
 
 
+def db_write_failure_is_permanent_data_rejection(e: Exception) -> bool:
+    """Whether Postgres permanently rejected the statement's data (SQLSTATE class 22 or 23)."""
+    sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(e)
+    return sqlstate is not None and sqlstate[:2] in _DATA_REJECTED_SQLSTATE_CLASSES
+
+
 def db_write_failure_is_requeue_safe(e: Exception) -> bool:
     """Whether a failed write provably never applied, so its rows can be sent again without double counting."""
     if isinstance(e, DB_CONNECTION_ERROR_TYPES):
         return isinstance(e, DB_RETRY_SAFE_ERROR_TYPES)
+    if db_write_never_sent(e):
+        return True
+    if (
+        PrismaDBExceptionHandler.is_deadlock_error(e)
+        or PrismaDBExceptionHandler.is_lock_timeout_error(e)
+        or PrismaDBExceptionHandler.is_statement_timeout_error(e)
+    ):
+        return True
     sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(e)
-    return sqlstate is None or sqlstate[:2] not in _DATA_REJECTED_SQLSTATE_CLASSES
+    if sqlstate is None:
+        return False
+    return not db_write_failure_is_permanent_data_rejection(e)
 
 
 def db_write_never_sent(e: Exception) -> bool:

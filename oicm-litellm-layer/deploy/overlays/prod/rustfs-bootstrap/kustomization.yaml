@@ -1,0 +1,10 @@
+# Prod rustfs bucket bootstrap, applied only after explicit prod approval.
+# Not referenced by deploy/overlays/prod, so a gateway overlay apply cannot
+# create the Job. Apply deploy/overlays/prod first, then this overlay through
+# `python3 scripts/guarded_apply.py prod --target bootstrap`; that wrapper fails
+# closed without LITELLM_PROD_APPLY_APPROVAL=approved and a reference.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../../base/rustfs-bootstrap

@@ -87,7 +87,14 @@ from litellm.proxy.auth.user_api_key_auth import check_api_key_for_custom_header
 from litellm.proxy import proxy_server
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token, encrypt_value_helper
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from prisma.errors import DataError
+from prisma.errors import (
+    DataError,
+    FieldNotFoundError,
+    MissingRequiredValueError,
+    RecordNotFoundError,
+    UniqueViolationError,
+)
+from pydantic import ValidationError
 from litellm.proxy.common_utils.user_api_key_cache import (
     END_USER_RESTRICTED_REGISTRY_OVERFLOW_SENTINEL,
     TAG_REGISTRY_OVERFLOW_SENTINEL,
@@ -11547,7 +11554,10 @@ def _allowlist(object_permission_id: str, vector_stores: list[str] | None) -> Li
 
 
 @pytest.fixture
-def fresh_user_lookups() -> None:
+def fresh_user_lookups() -> Iterator[None]:
+    auth_checks.last_db_access_time.clear()
+    auth_checks.email_in_use_checked_at.clear()
+    yield
     auth_checks.last_db_access_time.clear()
     auth_checks.email_in_use_checked_at.clear()
 
@@ -11639,6 +11649,100 @@ async def test_email_marked_unverified_never_selects_an_unlinked_row(upsert: boo
 
     assert table.row("owner").sso_user_id is None
     assert table.with_email("owner@example.com") == ["owner"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fresh_user_lookups")
+async def test_email_link_writes_through_the_writer_database() -> None:
+    table: Final = UserTable(user_row("owner", "owner@example.com"))
+    client: Final = prisma_over(table)
+
+    user: Final = await get_user_object(
+        user_id="idp-new",
+        prisma_client=client,
+        user_api_key_cache=UserApiKeyCache(),
+        user_id_upsert=False,
+        sso_user_id="idp-new",
+        user_email="owner@example.com",
+    )
+    await asyncio.sleep(0)
+
+    assert user is not None and user.user_id == "owner"
+    assert table.row("owner").sso_user_id == "idp-new"
+    writer_calls: Final = [operation for operation, _ in client.writer_db.litellm_usertable.calls]
+    reader_calls: Final = [operation for operation, _ in client.db.litellm_usertable.calls]
+    assert "find_first" in reader_calls
+    assert "update_many" not in reader_calls
+    assert writer_calls == ["update_many"]
+
+
+@pytest.mark.asyncio
+async def test_user_table_fake_rejects_unknown_and_invalid_columns() -> None:
+    table: Final = UserTable(user_row("owner", "owner@example.com"))
+    client: Final = prisma_over(table)
+
+    for operation in (
+        lambda: table.update(where={"user_id": "owner"}, data={"not_a_column": 1}),
+        lambda: table.update_many(where={"user_id": "owner"}, data={"not_a_column": 1}),
+        lambda: table.create(data={"user_id": "new", "not_a_column": 1}),
+        lambda: table.upsert(
+            where={"user_id": "owner"},
+            data={"create": {"user_id": "new"}, "update": {"not_a_column": 1}},
+        ),
+        lambda: table.upsert(
+            where={"user_id": "owner"},
+            data={"create": {"user_id": "new", "not_a_column": 1}, "update": {}},
+        ),
+        lambda: table.find_unique(where={"not_a_column": "owner"}),
+    ):
+        with pytest.raises(FieldNotFoundError):
+            await operation()
+
+    with pytest.raises(FieldNotFoundError):
+        await table.update(where={"user_id": "owner"}, data={"organization_memberships": []})
+    with pytest.raises(ValidationError):
+        await table.update(where={"user_id": "owner"}, data={"teams": "not-a-list"})
+    with pytest.raises(FieldNotFoundError):
+        await client.insert_data(data={"user_id": "new", "not_a_column": 1}, table_name="user")
+
+    assert table.row("owner").user_id == "owner"
+    assert [row.user_id for row in table.rows] == ["owner"]
+
+
+@pytest.mark.asyncio
+async def test_user_table_fake_enforces_update_create_and_upsert_semantics() -> None:
+    table: Final = UserTable(user_row("owner", "owner@example.com", sso_user_id="idp-owner"))
+
+    with pytest.raises(RecordNotFoundError):
+        await table.update(where={"user_id": "missing"}, data={"user_email": "new@example.com"})
+    with pytest.raises(MissingRequiredValueError):
+        await table.create(data={"user_email": "new@example.com"})
+    with pytest.raises(UniqueViolationError):
+        await table.create(data={"user_id": "owner"})
+    with pytest.raises(UniqueViolationError):
+        await table.create(data={"user_id": "new", "sso_user_id": "idp-owner"})
+    with pytest.raises(MissingRequiredValueError):
+        await table.upsert(where={"user_id": "owner"}, data={"create": {"user_id": "new"}})
+    with pytest.raises(MissingRequiredValueError):
+        await table.upsert(where={"user_id": "owner"}, data={"update": {"user_alias": "ignored"}})
+    with pytest.raises(MissingRequiredValueError):
+        await table.upsert(
+            where={"user_id": "owner"},
+            data={"create": {"user_email": "no-id@example.com"}, "update": {}},
+        )
+
+    created: Final = await table.upsert(
+        where={"user_id": "new"},
+        data={"create": {"user_id": "new"}, "update": {"user_email": "ignored@example.com"}},
+    )
+    updated: Final = await table.upsert(
+        where={"user_id": "owner"},
+        data={"create": {"user_id": "unused"}, "update": {"user_alias": "Owner"}},
+    )
+
+    assert created.user_id == "new" and created.user_email is None
+    assert updated.user_alias == "Owner"
+    assert [row.user_id for row in table.rows] == ["owner", "new"]
 
 
 @pytest.mark.asyncio

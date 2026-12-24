@@ -22,16 +22,16 @@ from litellm.proxy.db.spend_view_definitions import (
 )
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[4]
-MIGRATION_PATH: Path = (
-    REPO_ROOT
-    / "litellm-proxy-extras"
-    / "litellm_proxy_extras"
-    / "migrations"
-    / "20261223120000_spend_view_model_rollup"
-    / "migration.sql"
-)
+MIGRATIONS_DIR: Path = REPO_ROOT / "litellm-proxy-extras" / "litellm_proxy_extras" / "migrations"
+MIGRATION_PATH: Path = MIGRATIONS_DIR / "20261224130000_spend_view_model_rollup_replace" / "migration.sql"
+HISTORICAL_MIGRATION_PATH: Path = MIGRATIONS_DIR / "20261223120000_spend_view_model_rollup" / "migration.sql"
 
-from scripts.render_spend_view_migration import render_migration_sql  # noqa: E402
+from scripts.render_spend_view_migration import (  # noqa: E402
+    MIGRATION_PATH as RENDERER_MIGRATION_PATH,
+)
+from scripts.render_spend_view_migration import (  # noqa: E402
+    render_migration_sql,
+)
 
 EXPECTED_VIEWS: frozenset[str] = frozenset(
     {
@@ -57,8 +57,8 @@ def test_unknown_view_name_raises_instead_of_inventing_ddl():
 
 
 def test_daily_tag_spend_is_the_only_drop_recreate_view():
-    """The tag view's column contract changed, so it cannot be CREATE OR REPLACEd onto
-    the legacy 3-column shape; every other view has a stable column list."""
+    """The tag view's column contract changed, so it may need a drop/recreate when
+    its legacy shape is incompatible; every other view has a stable column list."""
     drop_recreate = {name for name in SPEND_VIEW_NAMES if not SPEND_VIEW_DDL[name].allow_replace}
     assert drop_recreate == {"DailyTagSpend"}
 
@@ -72,6 +72,33 @@ def test_migration_file_matches_the_authoritative_definitions():
     assert MIGRATION_PATH.is_file(), f"missing migration: {MIGRATION_PATH}"
     on_disk: str = MIGRATION_PATH.read_text()
     assert on_disk == render_migration_sql()
+
+
+def _view_block(rendered: str, name: str) -> str:
+    block: str = rendered.split(f"    -- {name}: ", 1)[1]
+    block = block.split("\n    -- ", 1)[0]
+    return block.split("\nEND\n$$;", 1)[0]
+
+
+def test_renderer_targets_only_the_new_superseding_migration():
+    """The already-applied 20261223120000 migration is immutable; regeneration must
+    write the new dated migration instead of rewriting history in place."""
+    assert MIGRATION_PATH == RENDERER_MIGRATION_PATH
+    assert MIGRATION_PATH.parent.name > HISTORICAL_MIGRATION_PATH.parent.name
+    assert HISTORICAL_MIGRATION_PATH.is_file()
+
+
+def test_historical_migration_keeps_its_pre_fix_absent_only_guard():
+    """20261223120000 was already applied in environments, so its SQL must stay the
+    pre-fix version whose DDL only runs when the view is absent."""
+    historical: str = HISTORICAL_MIGRATION_PATH.read_text()
+    assert historical != render_migration_sql()
+    for name in SPEND_VIEW_NAMES:
+        if not SPEND_VIEW_DDL[name].allow_replace:
+            continue
+        block: str = _view_block(historical, name)
+        assert "    IF object_kind IS NULL THEN" in block
+        assert "    ELSE\n" not in block
 
 
 def test_migration_renders_every_view_and_no_others():
@@ -95,20 +122,47 @@ def test_every_replaceable_view_declares_create_or_replace_view():
 
 
 def test_migration_runs_replace_ddl_for_existing_same_owner_views():
-    """The guarded block must not stop at the ownership check: an existing
-    same-owner view has object_kind='v' and object_owner=current_user, so the
-    guarded ELSE branch is the only place its DDL runs."""
+    """An existing same-owner view has object_kind='v' and object_owner=current_user,
+    so the refusal guards must fall through and run the replacement DDL once."""
     rendered: str = render_migration_sql()
     for name in SPEND_VIEW_NAMES:
         definition: SpendViewDefinition = SPEND_VIEW_DDL[name]
         if not definition.allow_replace:
             continue
         ddl: str = definition.ddl.strip()
-        block: str = rendered.split(f"    -- {name}: ", 1)[1]
-        block = block.split("\n    -- ", 1)[0]
-        assert f"    ELSE\n{ddl}\n    END IF;" in block, (
-            f"{name} has no guarded ELSE branch running its replacement DDL"
-        )
+        block: str = _view_block(rendered, name)
+        assert block.count(ddl) == 1, f"{name} must run its DDL exactly once"
+        assert "object_kind IS NOT NULL AND object_kind <> 'v'" in block
+        assert "object_owner IS NOT NULL AND object_owner <> current_role" in block
+        assert "refusing to borrow another owner" in block
+        assert block.index("refusing to borrow another owner") < block.index(ddl)
+        assert block.endswith(ddl), f"{name} DDL must run unconditionally after the guards"
+        assert "DROP VIEW" not in block, f"{name} must never be dropped while its column shape is compatible"
+
+
+def test_drop_recreate_is_conditional_on_incompatible_column_shape():
+    """DailyTagSpend is first replaced in place so compatible shapes keep their OID,
+    ACL grants, comments, and dependents. Only PostgreSQL's incompatible-shape error
+    (invalid_table_definition) falls back to dropping and recreating it, after both
+    ownership refusal guards have already passed."""
+    rendered: str = render_migration_sql()
+    for name in SPEND_VIEW_NAMES:
+        definition: SpendViewDefinition = SPEND_VIEW_DDL[name]
+        block: str = _view_block(rendered, name)
+        ddl: str = definition.ddl.strip()
+        if definition.allow_replace:
+            continue
+        drop: str = f'DROP VIEW "{name}";'
+        exception: str = "    EXCEPTION WHEN invalid_table_definition THEN"
+        begin: str = "    BEGIN\n"
+        assert block.count(drop) == 1
+        assert block.count(ddl) == 2, f"{name} must attempt replacement once, then retry after a drop"
+        assert "refusing to borrow another owner" in block[: block.index(begin)]
+        first_attempt: int = block.index(ddl)
+        second_attempt: int = block.index(ddl, first_attempt + len(ddl))
+        assert block.index(begin) < first_attempt
+        assert first_attempt < block.index(exception) < block.index(drop) < second_attempt
+        assert block.endswith("    END;")
 
 
 def test_migration_refuses_instead_of_borrowing_ownership():

@@ -4,7 +4,6 @@ from litellm.router_utils.session_identity.lineage import (
     LineageMatch,
     build_chain,
     declared_id,
-    root_seed,
     scoped_declared_session_id,
     synthesized_session_id,
 )
@@ -180,4 +179,14 @@ def test_config_reads_chunk_size_env_and_reduces_nodes(monkeypatch):
         cache_salt="",
         chunk_size=cfg.chunk_size_bytes,
     )
-    assert 0 < len(large) < len(small)
+    assert len(large) == 4
+    assert len(small) == 17
+
+
+def test_config_legacy_dual_read_env_flag_defaults_off_and_parses(monkeypatch):
+    from litellm.router_utils.session_identity.config import SessionIdentityConfig
+
+    monkeypatch.delenv("SESSION_IDENTITY_LEGACY_DUAL_READ", raising=False)
+    assert SessionIdentityConfig().legacy_dual_read is False
+    monkeypatch.setenv("SESSION_IDENTITY_LEGACY_DUAL_READ", "true")
+    assert SessionIdentityConfig().legacy_dual_read is True

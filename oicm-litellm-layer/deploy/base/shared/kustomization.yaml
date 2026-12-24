@@ -1,12 +1,10 @@
-# Resources both environments share, so a dev-only edit cannot change what prod
-# serves.
+# The shared base content for the hooks ConfigMap and Redis password Secret.
 #
-# These are applied by both overlays WITHOUT a name suffix, because the names are
-# part of the contract between them: the dev Deployment mounts the same
-# `litellm-hooks` ConfigMap the prod Deployment mounts, and both authenticate to
-# the same Redis with the same `litellm-redis-password`. Suffixing them would
-# silently give dev its own copy of each, which is exactly the divergence this
-# layout exists to prevent.
+# Prod applies these two objects unsuffixed. Dev pulls the same files through
+# deploy/overlays/dev/shared, which adds the -dev suffix: dev mounts
+# `litellm-hooks-dev` and authenticates with `litellm-redis-password-dev`, so
+# applying the dev overlay can never overwrite prod's objects. The values stay
+# in one place; only the object identities are per-environment.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

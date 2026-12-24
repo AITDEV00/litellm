@@ -16,17 +16,28 @@ summary; healthy streams do not serialize every chunk. A positive threshold
 enables gap recording and chunk events for gaps >= the threshold. Zero is the
 sentinel that disables gap recording and chunk events entirely (negative values
 are normalized to the same sentinel), leaving only first_chunk and the terminal
-record. Uses loguru with enqueue=True for async buffered writes and rotation to
-cap the file at LITELLM_STREAM_TRACE_MAX_BYTES (default 42MB).
+record. Trace records are handed to a dedicated per-path stdlib logger
+(propagate=False) whose QueueHandler enqueues them for a QueueListener thread
+that owns the rotating file handler capped at LITELLM_STREAM_TRACE_MAX_BYTES
+(default 42MB). Event-loop code never performs disk I/O, and records never
+reach unrelated loguru or root handlers. Emit and serialization failures are
+reported on a separate stderr logger so the JSONL trace file stays valid JSONL.
 """
 
 from __future__ import annotations
 
+import atexit
 import datetime
+import logging
 import os
+import queue
+import sys
+import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from typing import Final, Literal, TypeAlias
 
 import meteorjson
@@ -38,7 +49,6 @@ StreamEndKind: TypeAlias = Literal[
 _DEFAULT_MAX_BYTES: Final = 42 * 1024 * 1024
 _DEFAULT_GAP_THRESHOLD_MS: Final = 500
 _MAX_LARGE_GAPS: Final = 64
-_STREAM_TRACE_SINK_KEY: Final = "_stream_trace"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,18 +100,88 @@ def _noop_emit(_msg: str) -> None:
     return None
 
 
-def _install_owned_sink(path: str, max_bytes: int) -> int:
-    from loguru import logger as _loguru
+_stream_tracer_failure_logger: Final = logging.getLogger("LiteLLM StreamTracer.Errors")
+_stream_tracer_failure_logger.setLevel(logging.WARNING)
+_stream_tracer_failure_logger.propagate = False
+if not _stream_tracer_failure_logger.handlers:
+    _failure_handler: Final = logging.StreamHandler(sys.stderr)
+    _failure_handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+    _stream_tracer_failure_logger.addHandler(_failure_handler)
 
-    return _loguru.add(
-        path,
-        rotation=max_bytes,
-        retention=1,
-        enqueue=True,
-        format="{message}",
-        level="INFO",
-        filter=lambda record: record["extra"].get(_STREAM_TRACE_SINK_KEY, False),
-    )
+
+@dataclass(frozen=True, slots=True)
+class _OwnedSink:
+    logger: logging.Logger
+    queue_handler: QueueHandler
+    listener: QueueListener
+    file_handler: RotatingFileHandler
+    max_bytes: int
+    emit: Callable[[str], None]
+
+
+# mutable-ok: module-level idempotent registry maps each trace path to its single owned sink
+_installed_sinks: Final[dict[str, _OwnedSink]] = {}
+_installed_sinks_lock: Final = threading.Lock()
+
+
+def _sink_logger_name(path: str) -> str:
+    return f"LiteLLM StreamTracer.{path}"
+
+
+def _remove_owned_sink_locked(path: str) -> None:
+    sink: Final = _installed_sinks.pop(path, None)
+    if sink is None:
+        return
+    sink.listener.stop()
+    sink.file_handler.close()
+    sink.logger.removeHandler(sink.queue_handler)
+
+
+def _remove_owned_sink(path: str) -> None:
+    with _installed_sinks_lock:
+        _remove_owned_sink_locked(path)
+
+
+def _stop_all_owned_sinks() -> None:
+    with _installed_sinks_lock:
+        for path in tuple(_installed_sinks):
+            _remove_owned_sink_locked(path)
+
+
+atexit.register(_stop_all_owned_sinks)
+
+
+def _install_owned_sink(path: str, max_bytes: int) -> Callable[[str], None]:
+    with _installed_sinks_lock:
+        existing: Final = _installed_sinks.get(path)
+        if existing is not None:
+            if existing.max_bytes == max_bytes:
+                return existing.emit
+            _remove_owned_sink_locked(path)
+
+        file_handler: Final = RotatingFileHandler(path, maxBytes=max_bytes, backupCount=1, encoding="utf-8")
+        file_handler.setFormatter(logging.Formatter("%(message)s"))
+        log_queue: Final[queue.SimpleQueue[logging.LogRecord]] = queue.SimpleQueue()
+        queue_handler: Final = QueueHandler(log_queue)
+        sink_logger: Final = logging.getLogger(_sink_logger_name(path))
+        sink_logger.setLevel(logging.INFO)
+        sink_logger.propagate = False
+        sink_logger.addHandler(queue_handler)
+        listener: Final = QueueListener(log_queue, file_handler)
+        listener.start()
+
+        def _emit(msg: str) -> None:
+            sink_logger.info("%s", msg)
+
+        _installed_sinks[path] = _OwnedSink(
+            logger=sink_logger,
+            queue_handler=queue_handler,
+            listener=listener,
+            file_handler=file_handler,
+            max_bytes=max_bytes,
+            emit=_emit,
+        )
+        return _emit
 
 
 def _build_emit_fn(
@@ -109,25 +189,27 @@ def _build_emit_fn(
     path: str,
     max_bytes: int,
     *,
-    install_sink: Callable[[str, int], int] = _install_owned_sink,
+    install_sink: Callable[[str, int], Callable[[str], None] | None] = _install_owned_sink,
 ) -> Callable[[str], None]:
-    if not enabled:
+    if not enabled or not path:
         return _noop_emit
-    from loguru import logger as _loguru
-
-    install_sink(path, max_bytes)
-
-    def _loguru_emit(msg: str) -> None:
-        _loguru.bind(**{_STREAM_TRACE_SINK_KEY: True}).info(msg)
-
-    return _loguru_emit
+    try:
+        emitter: Final = install_sink(path, max_bytes)
+    except Exception as error:  # noqa: BLE001 - a broken trace sink must never break proxy startup
+        _stream_tracer_failure_logger.warning("stream trace sink install failed: %s: %s", type(error).__name__, error)
+        return _noop_emit
+    return _noop_emit if emitter is None else emitter
 
 
 _emit_fn: Final[Callable[[str], None]] = _build_emit_fn(_ENABLED, _PATH, _MAX_BYTES)
 
 
-def _gap_is_reportable(gap_ms: float) -> bool:
-    return _GAP_THRESHOLD_MS > 0 and gap_ms >= _GAP_THRESHOLD_MS
+def _gap_is_reportable(gap_threshold_ms: int, gap_ms: float) -> bool:
+    return gap_threshold_ms > 0 and gap_ms >= gap_threshold_ms
+
+
+def _log_emit_failure(error: Exception) -> None:
+    _stream_tracer_failure_logger.warning("stream trace emit failed: %s: %s", type(error).__name__, error)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,26 +253,28 @@ class _StreamTracer:
     api_base: str
     started_monotonic: float
     started_iso: str
+    gap_threshold_ms: int = _DEFAULT_GAP_THRESHOLD_MS
+    emit_fn: Callable[[str], None] = _noop_emit
+    clock: Callable[[], float] = time.monotonic
     chunk_seq: int = 0
     first_chunk_recorded: bool = False
     last_chunk_monotonic: float | None = None
-    large_gaps: list[int] = field(default_factory=list)  # mutable-ok: capped append-only ring of gaps
+    large_gaps: deque[int] = field(
+        default_factory=lambda: deque(maxlen=_MAX_LARGE_GAPS)
+    )  # mutable-ok: bounded ring buffer retains the most recent gaps
 
     def elapsed_ms(self) -> float:
-        return (time.monotonic() - self.started_monotonic) * 1000.0
+        return (self.clock() - self.started_monotonic) * 1000.0
 
     def _record_gap(self, gap_ms: float) -> None:
-        if len(self.large_gaps) < _MAX_LARGE_GAPS:
-            self.large_gaps.append(int(gap_ms))
+        self.large_gaps.append(int(gap_ms))
 
     def record_chunk(self, *, chars: int, finish_reason: str | None = None) -> None:
-        if not _ENABLED:
-            return
-        now: Final = time.monotonic()
+        now: Final = self.clock()
         since_prev: Final = (
             (now - self.last_chunk_monotonic) * 1000.0 if self.last_chunk_monotonic is not None else None
         )
-        gap_reportable: Final = since_prev is not None and _gap_is_reportable(since_prev)
+        gap_reportable: Final = since_prev is not None and _gap_is_reportable(self.gap_threshold_ms, since_prev)
         if since_prev is not None and gap_reportable:
             self._record_gap(since_prev)
         self.chunk_seq += 1
@@ -217,8 +301,6 @@ class _StreamTracer:
         self._emit(event)
 
     def record_end(self, kind: StreamEndKind, *, error_type: str | None = None, error_msg: str | None = None) -> None:
-        if not _ENABLED:
-            return
         event: Final = StreamEvent(
             event="end" if kind == "success" else "error",
             request_id=self.request_id,
@@ -237,16 +319,42 @@ class _StreamTracer:
 
     def _emit(self, event: StreamEvent) -> None:
         try:
-            _emit_fn(_event_record(event).decode("utf-8"))
-        except Exception:  # noqa: BLE001 - serialization or sink failures must never break streaming
-            return
+            self.emit_fn(_event_record(event).decode("utf-8"))
+        except Exception as error:  # noqa: BLE001 - serialization or sink failures must never break streaming
+            _log_emit_failure(error)
 
 
-def begin_trace(*, request_id: str, model: str, provider: str, api_base: str) -> _StreamTracer | None:
+def _emitter_for_config(config: _TracerConfig) -> Callable[[str], None]:
+    if not config.enabled or not config.path:
+        return _noop_emit
+    if config.path == _PATH and config.max_bytes == _MAX_BYTES:
+        return _emit_fn
+    return _build_emit_fn(True, config.path, config.max_bytes)
+
+
+def begin_trace(
+    *,
+    request_id: str,
+    model: str,
+    provider: str,
+    api_base: str,
+    config: _TracerConfig | None = None,
+    emit_fn: Callable[[str], None] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> _StreamTracer | None:
     """Called when a CustomStreamWrapper is created. Returns None when disabled."""
-    if not _ENABLED:
+    enabled: Final = _ENABLED if config is None else config.enabled
+    if not enabled:
         return None
-    started_monotonic: Final = time.monotonic()
+    gap_threshold_ms: Final = _GAP_THRESHOLD_MS if config is None else config.gap_threshold_ms
+    if emit_fn is not None:
+        tracer_emit: Final = emit_fn
+    elif config is not None:
+        tracer_emit = _emitter_for_config(config)
+    else:
+        tracer_emit = _emit_fn
+    now_fn: Final = time.monotonic if clock is None else clock
+    started_monotonic: Final = now_fn()
     tracer: Final = _StreamTracer(
         request_id=request_id,
         model=model,
@@ -254,6 +362,9 @@ def begin_trace(*, request_id: str, model: str, provider: str, api_base: str) ->
         api_base=api_base,
         started_monotonic=started_monotonic,
         started_iso=_utc_now_iso(),
+        gap_threshold_ms=gap_threshold_ms,
+        emit_fn=tracer_emit,
+        clock=now_fn,
     )
     event: Final = StreamEvent(
         event="start",

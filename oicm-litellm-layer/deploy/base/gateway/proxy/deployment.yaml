@@ -155,6 +155,11 @@ spec:
               value: "86400"
             - name: SESSION_IDENTITY_CHUNK_SIZE_BYTES
               value: "16384"
+            # Rollout window: keep the legacy dual-read path enabled in both
+            # environments until every gateway pod has rolled forward to the
+            # chunked session-identity store.
+            - name: SESSION_IDENTITY_LEGACY_DUAL_READ
+              value: "true"
             - name: PROMETHEUS_URL
               value: "http://kube-prometheus-stack-prometheus.kube-prometheus-stack:9090"
             # Client-distribution slice: the gateway streams artifacts from
@@ -211,6 +216,7 @@ spec:
                   - python3
                   - -c
                   - |
+                    import json
                     import os
                     import threading
                     import time
@@ -226,6 +232,54 @@ spec:
                         except (TypeError, ValueError):
                             return default
                         return value if value > 0 else default
+
+                    def proc_start_time(pid):
+                        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                            return None
+                        try:
+                            stat_fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                            return int(stat_fields[19])
+                        except (OSError, ValueError, IndexError):
+                            return None
+
+                    def pid_is_live(pid, start_time):
+                        if start_time is None:
+                            return False
+                        return proc_start_time(pid) == start_time
+
+                    def worker_status_pid(path):
+                        name = path.name
+                        for prefix, suffix in (("worker-", ".done"), (".worker-", ".tmp")):
+                            if name.startswith(prefix) and name.endswith(suffix):
+                                raw = name[len(prefix) : -len(suffix)]
+                                return int(raw) if raw.isdigit() else None
+                        return None
+
+                    def worker_status_identity(path):
+                        filename_pid = worker_status_pid(path)
+                        try:
+                            payload = json.loads(path.read_text())
+                        except (OSError, ValueError):
+                            return None, None
+                        if not isinstance(payload, dict) or payload.get("pid") != filename_pid:
+                            return None, None
+                        start_time = None
+                        for field_name in ("start_time", "pid_start_time", "process_start_time"):
+                            candidate = payload.get(field_name)
+                            if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
+                                start_time = candidate
+                                break
+                        return filename_pid, start_time
+
+                    def clear_stale_worker_statuses(state_dir):
+                        for pattern in ("worker-*.done", ".worker-*.tmp"):
+                            for path in state_dir.glob(pattern):
+                                pid, start_time = worker_status_identity(path)
+                                if not pid_is_live(pid, start_time):
+                                    try:
+                                        path.unlink()
+                                    except OSError:
+                                        pass
 
                     def configured_workers():
                         raw = os.environ.get("LITELLM_WORKER_COUNT")
@@ -258,8 +312,17 @@ spec:
                     attempts = max(1, workers * 4)
                     state_dir = Path(os.environ.get("LITELLM_DRAIN_STATE_DIR", "/tmp/litellm-drain"))
                     state_dir.mkdir(parents=True, exist_ok=True)
+                    clear_stale_worker_statuses(state_dir)
                     deadline = time.monotonic() + budget
-                    (state_dir / "drain-requested").write_text(str(time.time()))
+                    (state_dir / "drain-requested").write_text(
+                        json.dumps(
+                            {
+                                "pid": os.getpid(),
+                                "start_time": proc_start_time(os.getpid()),
+                                "requested_at": time.time(),
+                            }
+                        )
+                    )
                     token = os.environ.get("DRAIN_ENDPOINT_TOKEN", "")
                     url = os.environ.get("DRAIN_ENDPOINT_URL", "http://127.0.0.1:4000/health/drain")
 

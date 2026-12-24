@@ -6,7 +6,17 @@ in-flight work is done (bounded by GRACEFUL_SHUTDOWN_TIMEOUT) rather than
 sleeping for a fixed worst-case duration.
 """
 
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -273,17 +283,84 @@ def test_sigterm_capture_in_worker_thread_leaves_signal_ownership_unchanged() ->
         signal.signal(signal.SIGTERM, original)
 
 
-@pytest.mark.asyncio
-async def test_drain_request_marker_makes_workers_shutting_down_and_watcher_waits(tmp_path, monkeypatch):
-    stable_dir: Final = tmp_path / "drain"
-    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(stable_dir))
-    stable_dir.mkdir()
-    assert GracefulShutdownManager.is_shutting_down() is False
+def test_is_shutting_down_does_not_inspect_marker_file(monkeypatch):
+    def explode(*args: object, **kwargs: object) -> None:
+        raise AssertionError("is_shutting_down must not touch the drain marker file")
 
-    marker: Final = stable_dir / "drain-requested"
-    marker.write_text("now")
+    monkeypatch.setattr(GracefulShutdownManager, "drain_request_file", explode)
+    assert GracefulShutdownManager.is_shutting_down() is False
+    GracefulShutdownManager.start_shutdown()
     assert GracefulShutdownManager.is_shutting_down() is True
 
+
+def _exited_pid() -> int:
+    process: Final = subprocess.Popen([sys.executable, "-c", "pass"])
+    assert process.wait(timeout=10) == 0
+    return process.pid
+
+
+@contextmanager
+def _live_pid() -> Iterator[int]:
+    process: Final = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        yield process.pid
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _proc_start_time(pid: int) -> int | None:
+    try:
+        stat_fields: Final = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(stat_fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _marker_for(pid: int, start_time: int | None = None) -> str:
+    return json.dumps(
+        {
+            "pid": pid,
+            "start_time": start_time if start_time is not None else _proc_start_time(pid),
+            "requested_at": time.time(),
+        }
+    )
+
+
+def _status_for(pid: int, start_time: int | None = None) -> str:
+    return json.dumps(
+        {
+            "pid": pid,
+            "start_time": start_time if start_time is not None else _proc_start_time(pid),
+            "drained_requests": 0,
+            "timed_out": False,
+            "elapsed_seconds": 0.0,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_marker_and_worker_status_are_cleared_on_watcher_startup(tmp_path, monkeypatch):
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    marker: Final = state_dir / "drain-requested"
+    marker.write_text(_marker_for(_exited_pid()))
+    stale_statuses: Final = tuple(state_dir / f"worker-{_exited_pid()}.done" for _ in range(2))
+    for status_file in stale_statuses:
+        status_file.write_text(_status_for(int(status_file.stem.removeprefix("worker-"))))
+    sibling_status: Final = state_dir / f"worker-{os.getpid()}.done"
+    sibling_status.write_text(_status_for(os.getpid()))
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(state_dir))
+
+    ready: Final[asyncio.Event] = asyncio.Event()
+    loop: Final = asyncio.get_running_loop()
+    real_clear: Final = GracefulShutdownManager._clear_stale_state
+
+    def clearing(target: Path) -> None:
+        real_clear(target)
+        loop.call_soon_threadsafe(ready.set)
+
+    monkeypatch.setattr(GracefulShutdownManager, "_clear_stale_state", clearing)
     waits: list[float] = []
 
     async def fake_wait_for_drain(*, timeout: float | None = None, **kwargs: object) -> int:
@@ -294,7 +371,46 @@ async def test_drain_request_marker_makes_workers_shutting_down_and_watcher_wait
     monkeypatch.setattr(GracefulShutdownManager, "wait_for_drain", fake_wait_for_drain)
     task: Final = GracefulShutdownManager.start_drain_watcher()
     assert task is not None
-    await task
+    await asyncio.wait_for(ready.wait(), timeout=2)
+    assert not marker.exists()
+    assert not any(status.exists() for status in stale_statuses)
+    assert sibling_status.exists()  # fresh sibling worker status owned by this container
+    assert GracefulShutdownManager.is_shutting_down() is False
+
+    marker.write_text(_marker_for(os.getpid()))
+    await asyncio.wait_for(task, timeout=5)
+    assert waits == [1.0]
+    assert GracefulShutdownManager.is_shutting_down() is True
+
+
+@pytest.mark.asyncio
+async def test_drain_watcher_observes_fresh_marker_and_waits(tmp_path, monkeypatch):
+    stable_dir: Final = tmp_path / "drain"
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(stable_dir))
+    stable_dir.mkdir()
+
+    ready: Final[asyncio.Event] = asyncio.Event()
+    loop: Final = asyncio.get_running_loop()
+    real_clear: Final = GracefulShutdownManager._clear_stale_state
+
+    def clearing(target: Path) -> None:
+        real_clear(target)
+        loop.call_soon_threadsafe(ready.set)
+
+    monkeypatch.setattr(GracefulShutdownManager, "_clear_stale_state", clearing)
+    waits: list[float] = []
+
+    async def fake_wait_for_drain(*, timeout: float | None = None, **kwargs: object) -> int:
+        _ = timeout, kwargs
+        waits.append(1.0)
+        return 0
+
+    monkeypatch.setattr(GracefulShutdownManager, "wait_for_drain", fake_wait_for_drain)
+    task: Final = GracefulShutdownManager.start_drain_watcher()
+    assert task is not None
+    await asyncio.wait_for(ready.wait(), timeout=2)
+    (stable_dir / "drain-requested").write_text(_marker_for(os.getpid()))
+    await asyncio.wait_for(task, timeout=5)
     assert waits == [1.0]
     assert GracefulShutdownManager._shutdown_started_at is not None
 
@@ -307,13 +423,15 @@ async def test_drain_watcher_is_not_started_without_state_dir(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_wait_for_drain_writes_worker_status(tmp_path, monkeypatch):
-    import json
-
     monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(tmp_path))
+    GracefulShutdownManager.mark_drain_requested()
+    pid: Final = os.getpid()
     _ = await GracefulShutdownManager.wait_for_drain(timeout=1, count_fn=lambda: 0)
-    status_path: Final = tmp_path / f"worker-{__import__('os').getpid()}.done"
+    status_path: Final = tmp_path / f"worker-{pid}.done"
     status: Final = json.loads(status_path.read_text())
-    assert status["pid"] == __import__("os").getpid()
+    assert set(status) == {"pid", "start_time", "drained_requests", "timed_out", "elapsed_seconds"}
+    assert status["pid"] == pid
+    assert status["start_time"] == _proc_start_time(pid)
     assert status["drained_requests"] == 0
     assert status["timed_out"] is False
     assert status["elapsed_seconds"] >= 0
@@ -322,10 +440,292 @@ async def test_wait_for_drain_writes_worker_status(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_wait_for_drain_timeout_writes_timed_out_status(tmp_path, monkeypatch):
-    import json
-
     monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(tmp_path))
+    GracefulShutdownManager.mark_drain_requested()
+    pid: Final = os.getpid()
     _ = await GracefulShutdownManager.wait_for_drain(timeout=0.1, count_fn=lambda: 2)
-    status: Final = json.loads((tmp_path / f"worker-{__import__('os').getpid()}.done").read_text())
+    status: Final = json.loads((tmp_path / f"worker-{pid}.done").read_text())
+    assert set(status) == {"pid", "start_time", "drained_requests", "timed_out", "elapsed_seconds"}
+    assert status["start_time"] == _proc_start_time(pid)
     assert status["timed_out"] is True
     assert status["drained_requests"] == 0
+    assert 0.1 <= status["elapsed_seconds"] < 2.0
+
+
+@pytest.mark.asyncio
+async def test_timeout_reports_partial_drained_count(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(tmp_path))
+    GracefulShutdownManager.mark_drain_requested()
+    polls = {"count": 0}
+
+    def count_fn() -> int:
+        polls["count"] += 1
+        return 3 if polls["count"] == 1 else 1
+
+    drained = await GracefulShutdownManager.wait_for_drain(timeout=0.1, count_fn=count_fn)
+    assert drained == 2
+    status: Final = json.loads((tmp_path / f"worker-{os.getpid()}.done").read_text())
+    assert status["timed_out"] is True
+    assert status["drained_requests"] == 2
+
+
+@pytest.mark.asyncio
+async def test_wait_for_drain_writes_status_off_event_loop(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(tmp_path))
+    GracefulShutdownManager.mark_drain_requested()
+    loop_thread: Final = threading.get_ident()
+    write_threads: list[int] = []
+
+    def recording_status(**kwargs: object) -> None:
+        _ = kwargs
+        write_threads.append(threading.get_ident())
+
+    monkeypatch.setattr(GracefulShutdownManager, "_write_worker_status_sync", recording_status)
+    drained = await GracefulShutdownManager.wait_for_drain(timeout=0, count_fn=lambda: 3)
+    assert drained == 3
+    assert len(write_threads) == 1
+    assert write_threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+async def test_unwritable_state_dir_logs_status_write_failure(tmp_path, monkeypatch, caplog):
+    blocked: Final = tmp_path / "not-a-dir"
+    blocked.write_text("x")
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(blocked))
+    GracefulShutdownManager.mark_drain_requested()
+    with caplog.at_level(logging.WARNING):
+        drained = await GracefulShutdownManager.wait_for_drain(timeout=0, count_fn=lambda: 1)
+    assert drained == 1
+    assert any(
+        "could not write drain status" in record.getMessage() and str(blocked) in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_unwritable_state_dir_logs_cleanup_failure(tmp_path, monkeypatch, caplog):
+    blocked: Final = tmp_path / "not-a-dir"
+    blocked.write_text("x")
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(blocked))
+
+    ready: Final[asyncio.Event] = asyncio.Event()
+    loop: Final = asyncio.get_running_loop()
+    real_clear: Final = GracefulShutdownManager._clear_stale_state
+
+    def clearing(target: Path) -> None:
+        real_clear(target)
+        loop.call_soon_threadsafe(ready.set)
+
+    monkeypatch.setattr(GracefulShutdownManager, "_clear_stale_state", clearing)
+    with caplog.at_level(logging.WARNING):
+        task: Final = GracefulShutdownManager.start_drain_watcher()
+        assert task is not None
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert any(
+        "could not clear stale drain state" in record.getMessage() and str(blocked) in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_temp_status_cleanup_failure_is_logged(tmp_path, monkeypatch, caplog):
+    blocked: Final = tmp_path / "not-a-dir"
+    blocked.write_text("x")
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(blocked))
+    GracefulShutdownManager.mark_drain_requested()
+    with caplog.at_level(logging.WARNING):
+        await GracefulShutdownManager.wait_for_drain(timeout=0, count_fn=lambda: 1)
+    assert any("could not remove drain status temp file" in record.getMessage() for record in caplog.records)
+
+
+def test_live_marker_and_fresh_sibling_status_are_never_deleted(tmp_path):
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    with _live_pid() as sibling_pid:
+        marker: Final = state_dir / "drain-requested"
+        marker_content: Final = _marker_for(os.getpid())
+        marker.write_text(marker_content)
+        sibling_status: Final = state_dir / f"worker-{sibling_pid}.done"
+        status_content: Final = _status_for(sibling_pid)
+        sibling_status.write_text(status_content)
+        fresh_temp: Final = state_dir / f".worker-{sibling_pid}.tmp"
+        fresh_temp.write_text(status_content)
+
+        GracefulShutdownManager._clear_stale_state(state_dir)
+
+        assert marker.read_text() == marker_content
+        assert sibling_status.read_text() == status_content
+        assert fresh_temp.read_text() == status_content
+
+
+def test_cleanup_removes_dead_owner_state_regardless_of_age_and_keeps_live_sibling(tmp_path):
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    dead_pid: Final = _exited_pid()
+    dead_status: Final = state_dir / f"worker-{dead_pid}.done"
+    dead_status.write_text(_status_for(dead_pid))
+    dead_temp: Final = state_dir / f".worker-{dead_pid}.tmp"
+    dead_temp.write_text(_status_for(dead_pid))
+    dead_marker: Final = state_dir / "drain-requested"
+    dead_marker.write_text(_marker_for(dead_pid))
+    with _live_pid() as live_pid:
+        live_status: Final = state_dir / f"worker-{live_pid}.done"
+        live_status.write_text(_status_for(live_pid))
+
+        GracefulShutdownManager._clear_stale_state(state_dir)
+
+        assert not dead_marker.exists()
+        assert not dead_status.exists()
+        assert not dead_temp.exists()
+        assert live_status.exists()
+
+
+def test_cleanup_removes_live_pid_state_when_start_time_is_mismatched(tmp_path):
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    with _live_pid() as live_pid:
+        actual_start: Final = _proc_start_time(live_pid)
+        assert actual_start is not None
+        mismatched_start: Final = actual_start + 1
+        marker: Final = state_dir / "drain-requested"
+        marker.write_text(_marker_for(live_pid, mismatched_start))
+        status: Final = state_dir / f"worker-{live_pid}.done"
+        status.write_text(_status_for(live_pid, mismatched_start))
+        temp: Final = state_dir / f".worker-{live_pid}.tmp"
+        temp.write_text(_status_for(live_pid, mismatched_start))
+
+        GracefulShutdownManager._clear_stale_state(state_dir)
+
+        assert not marker.exists()
+        assert not status.exists()
+        assert not temp.exists()
+
+
+def test_cleanup_preserves_live_pid_state_when_start_time_matches(tmp_path):
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    with _live_pid() as live_pid:
+        actual_start: Final = _proc_start_time(live_pid)
+        assert actual_start is not None
+        marker: Final = state_dir / "drain-requested"
+        marker.write_text(_marker_for(live_pid, actual_start))
+        status: Final = state_dir / f"worker-{live_pid}.done"
+        status.write_text(_status_for(live_pid, actual_start))
+
+        GracefulShutdownManager._clear_stale_state(state_dir)
+
+        assert marker.exists()
+        assert status.exists()
+
+
+def test_cleanup_does_not_delete_marker_replaced_between_check_and_unlink(tmp_path, monkeypatch):
+    """TOCTOU: a stale marker replaced by a live preStop marker after the first
+    stale check but before the second stat must not be unlinked."""
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    marker: Final = state_dir / "drain-requested"
+    marker.write_text(_marker_for(_exited_pid()))
+    live_content: Final = _marker_for(os.getpid())
+    real_read_text: Final = Path.read_text
+    real_unlink: Final = Path.unlink
+    read_calls = {"marker": 0}
+    unlink_calls: list[Path] = []
+
+    def racing_read_text(self: Path, *args: object, **kwargs: object):
+        result = real_read_text(self, *args, **kwargs)
+        if self == marker:
+            read_calls["marker"] += 1
+            if read_calls["marker"] == 1:
+                marker.write_text(live_content)
+        return result
+
+    def recording_unlink(self: Path, *args: object, **kwargs: object):
+        if self == marker:
+            unlink_calls.append(self)
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", racing_read_text)
+    monkeypatch.setattr(Path, "unlink", recording_unlink)
+    GracefulShutdownManager._clear_stale_state(state_dir)
+
+    assert read_calls["marker"] >= 1
+    assert marker.exists()
+    assert marker.read_text() == live_content
+    assert unlink_calls == []
+
+
+def test_cleanup_never_unlinks_a_marker_that_appears_during_cleanup(tmp_path, monkeypatch):
+    """TOCTOU: a marker recreated as live after cleanup read stale content must survive."""
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    marker: Final = state_dir / "drain-requested"
+    marker.write_text(_marker_for(_exited_pid()))
+    live_content: Final = _marker_for(os.getpid())
+    real_read_text: Final = Path.read_text
+    real_unlink: Final = Path.unlink
+    read_calls = {"marker": 0}
+    cleanup_unlinks: list[Path] = []
+
+    def racing_read_text(self: Path, *args: object, **kwargs: object):
+        result = real_read_text(self, *args, **kwargs)
+        if self == marker:
+            read_calls["marker"] += 1
+            if read_calls["marker"] == 1:
+                real_unlink(marker)
+                marker.write_text(live_content)
+        return result
+
+    def recording_unlink(self: Path, *args: object, **kwargs: object):
+        if self == marker:
+            cleanup_unlinks.append(self)
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", racing_read_text)
+    monkeypatch.setattr(Path, "unlink", recording_unlink)
+    GracefulShutdownManager._clear_stale_state(state_dir)
+
+    assert read_calls["marker"] >= 1
+    assert marker.exists()
+    assert marker.read_text() == live_content
+    assert cleanup_unlinks == []
+
+
+@pytest.mark.asyncio
+async def test_wait_for_drain_without_drain_request_leaves_no_permanent_status(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(tmp_path))
+    GracefulShutdownManager.start_shutdown()
+    drained: Final = await GracefulShutdownManager.wait_for_drain(timeout=0, count_fn=lambda: 0)
+    assert drained == 0
+    assert not tuple(tmp_path.glob("worker-*.done"))
+
+
+@pytest.mark.asyncio
+async def test_wait_for_drain_writes_status_when_marker_exists_without_watcher_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(tmp_path))
+    (tmp_path / "drain-requested").write_text(_marker_for(os.getpid()))
+    _ = await GracefulShutdownManager.wait_for_drain(timeout=0, count_fn=lambda: 0)
+    assert (tmp_path / f"worker-{os.getpid()}.done").exists()
+
+
+@pytest.mark.asyncio
+async def test_drain_watcher_failure_marks_worker_shutting_down(tmp_path, monkeypatch, caplog):
+    state_dir: Final = tmp_path / "drain"
+    state_dir.mkdir()
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(state_dir))
+
+    def broken_clearup(target: Path) -> None:
+        _ = target
+        raise OSError("state dir unreadable")
+
+    monkeypatch.setattr(GracefulShutdownManager, "_clear_stale_state", broken_clearup)
+    with caplog.at_level(logging.ERROR):
+        task: Final = GracefulShutdownManager.start_drain_watcher()
+        assert task is not None
+        with pytest.raises(OSError, match="state dir unreadable"):
+            await task
+        await asyncio.sleep(0)
+    assert GracefulShutdownManager.is_shutting_down() is True
+    assert any("drain_watcher_failed" in record.getMessage() for record in caplog.records)

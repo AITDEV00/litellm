@@ -33,6 +33,7 @@ metadata bucket (copy-on-write). Covers only the OpenAI chat surface
 
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast
 
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
@@ -42,7 +43,11 @@ from litellm.router_utils.session_identity.config import SessionIdentityConfig
 from litellm.router_utils.session_identity.lineage import (
     LEGACY_LINEAGE_CHUNK_SIZE_BYTES,
     IdentityResolution,
-    LineageMatch,
+    LineageLookupHit,
+    LineageLookupMiss,
+    LineageLookupResult,
+    LineageLookupUnavailable,
+    LookupUnavailableReason,
     build_chain,
     declared_id,
     scoped_declared_session_id,
@@ -78,6 +83,13 @@ def _header_session_id(data: Mapping[str, object]) -> str | None:
         return normalized
     raw_header: Final = data.get("x-litellm-session-id")
     return raw_header if isinstance(raw_header, str) and raw_header else None
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolutionDeferred:
+    """Lineage state is uncertain; fail open without synthesizing or teaching."""
+
+    reason: LookupUnavailableReason
 
 
 class SessionIdentityResolver(CustomLogger):
@@ -160,7 +172,7 @@ class SessionIdentityResolver(CustomLogger):
 
     async def _lookup_legacy(
         self, store: SessionIdentityStore, request: RequestView, model_group: str, scope: str, chain: tuple[bytes, ...]
-    ) -> LineageMatch | None:
+    ) -> LineageLookupResult:
         try:
             legacy_chain: Final = (
                 chain
@@ -172,16 +184,20 @@ class SessionIdentityResolver(CustomLogger):
                     chunk_size=LEGACY_LINEAGE_CHUNK_SIZE_BYTES,
                 )
             )
-        except Exception as e:  # noqa: BLE001  # fail-open: compatibility read must never block a request
+        except Exception as e:  # noqa: BLE001  # model the failure; callers must not synthesize over it
             verbose_logger.warning("session_identity: legacy chain build failed: %s", e)
-            return None
+            return LineageLookupUnavailable(reason="chain_build_error")
         if not legacy_chain:
-            return None
-        return await store.lookup_legacy(chain=legacy_chain, model_group=model_group, scope=scope)
+            return LineageLookupMiss()
+        try:
+            return await store.lookup_legacy(chain=legacy_chain, model_group=model_group, scope=scope)
+        except Exception as e:  # noqa: BLE001  # model the failure; callers must not synthesize over it
+            verbose_logger.warning("session_identity: legacy lineage lookup failed: %s", e)
+            return LineageLookupUnavailable(reason="lookup_error")
 
     async def _resolve(
         self, store: SessionIdentityStore, request: RequestView, chain: tuple[bytes, ...], model_group: str, scope: str
-    ) -> IdentityResolution | None:
+    ) -> IdentityResolution | _ResolutionDeferred | None:
         declared: Final = declared_id(request)
         if declared is not None:
             return IdentityResolution(
@@ -192,14 +208,33 @@ class SessionIdentityResolver(CustomLogger):
             )
         if not chain:
             return None
-        match: Final = await store.lookup(chain=chain, model_group=model_group, scope=scope)
-        if match is None:
-            legacy_match: Final = await self._lookup_legacy(store, request, model_group, scope, chain)
-            if legacy_match is not None and legacy_match.is_continuation():
+        try:
+            lookup_result: Final = await store.lookup(chain=chain, model_group=model_group, scope=scope)
+        except Exception as e:  # noqa: BLE001  # model the failure; callers must not synthesize over it
+            verbose_logger.warning("session_identity: lineage lookup failed: %s", e)
+            return _ResolutionDeferred(reason="lookup_error")
+        if isinstance(lookup_result, LineageLookupUnavailable):
+            verbose_logger.warning(
+                "session_identity: lineage lookup unavailable (%s); routing without inference", lookup_result.reason
+            )
+            return _ResolutionDeferred(reason=lookup_result.reason)
+        if isinstance(lookup_result, LineageLookupMiss) and self.config.legacy_dual_read:
+            legacy_result: Final = await self._lookup_legacy(store, request, model_group, scope, chain)
+            if isinstance(legacy_result, LineageLookupUnavailable):
+                verbose_logger.warning(
+                    "session_identity: legacy lineage lookup unavailable (%s); routing without inference",
+                    legacy_result.reason,
+                )
+                return _ResolutionDeferred(reason=legacy_result.reason)
+            if isinstance(legacy_result, LineageLookupHit) and legacy_result.match.is_continuation():
                 # matched depth is in legacy-chain units; teach the full current chain
-                return IdentityResolution(session_id=legacy_match.session_id, matched_depth=0, source="history")
-        if match is not None and match.is_continuation():
-            return IdentityResolution(session_id=match.session_id, matched_depth=match.matched_depth, source="history")
+                return IdentityResolution(session_id=legacy_result.match.session_id, matched_depth=0, source="history")
+        if isinstance(lookup_result, LineageLookupHit) and lookup_result.match.is_continuation():
+            return IdentityResolution(
+                session_id=lookup_result.match.session_id,
+                matched_depth=lookup_result.match.matched_depth,
+                source="history",
+            )
         return IdentityResolution(
             session_id=synthesized_session_id(chain=chain, model_group=model_group, scope=scope),
             matched_depth=0,
@@ -290,6 +325,8 @@ class SessionIdentityResolver(CustomLogger):
             verbose_logger.warning("session_identity: resolution failed, routing normally: %s", e)
             return data
 
+        if isinstance(resolution, _ResolutionDeferred):
+            return data
         if resolution is None or not resolution.session_id:
             return data
 

@@ -2581,16 +2581,32 @@ _GEMINI_ROW_FLAGS: Final = (
 )
 
 
-@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
-@pytest.mark.parametrize("model", ["gemini-flash-custom", "gemini-3-custom"])
+@pytest.mark.parametrize(
+    "model, key, expected_unlisted",
+    [
+        ("gemini-flash-custom", "gemini_supports_function_call_id", False),
+        ("gemini-flash-custom", "gemini_supports_penalty_parameters", True),
+        ("gemini-flash-custom", "gemini_uses_thinking_level", False),
+        ("gemini-flash-custom", "gemini_requires_thought_signature", False),
+        ("gemini-flash-custom", "gemini_uses_v1alpha_api", False),
+        ("gemini-flash-custom", "gemini_supports_response_json_schema", False),
+        ("gemini-3-custom", "gemini_supports_function_call_id", True),
+        ("gemini-3-custom", "gemini_supports_penalty_parameters", False),
+        ("gemini-3-custom", "gemini_uses_thinking_level", True),
+        ("gemini-3-custom", "gemini_requires_thought_signature", True),
+        ("gemini-3-custom", "gemini_uses_v1alpha_api", True),
+        ("gemini-3-custom", "gemini_supports_response_json_schema", True),
+    ],
+)
 @pytest.mark.parametrize("row_value", [True, False])
 def test_gemini_row_flag_wins_over_what_the_model_name_implies(
-    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, model: str, row_value: bool
+    monkeypatch: pytest.MonkeyPatch, model: str, key: GeminiRowFlag, expected_unlisted: bool, row_value: bool
 ) -> None:
-    from_name: Final = gemini_row_flag(model, key)
+    assert gemini_row_flag(model, key) is expected_unlisted
     monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
 
-    assert (gemini_row_flag(model, key), gemini_row_flag(f"{model}-unlisted", key)) == (row_value, from_name)
+    assert gemini_row_flag(model, key) is row_value
+    assert gemini_row_flag(f"{model}-unlisted", key) is expected_unlisted
 
 
 @pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)

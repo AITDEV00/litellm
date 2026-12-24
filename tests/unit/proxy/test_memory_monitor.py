@@ -1,8 +1,8 @@
 """MemoryMonitor regression tests: cheap Tier-1 gauges and opt-in detached tracemalloc."""
 
 import asyncio
+import gc
 import logging
-import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +14,11 @@ def test_gc_summary_does_not_walk_every_live_object(monkeypatch):
     def _forbidden():
         raise AssertionError("gc.get_objects() walks every live object synchronously")
 
-    monkeypatch.setattr(memory_monitor.gc, "get_objects", _forbidden)
+    monkeypatch.setattr(
+        memory_monitor,
+        "gc",
+        SimpleNamespace(get_stats=gc.get_stats, get_count=gc.get_count, get_objects=_forbidden),
+    )
     summary = memory_monitor._gc_summary()
     assert "gc_collections=" in summary
     assert "gc_count=" in summary
@@ -25,7 +29,11 @@ def test_log_sample_survives_gc_get_objects_being_forbidden(monkeypatch):
     def _forbidden():
         raise AssertionError("gc.get_objects() must not be called")
 
-    monkeypatch.setattr(memory_monitor.gc, "get_objects", _forbidden)
+    monkeypatch.setattr(
+        memory_monitor,
+        "gc",
+        SimpleNamespace(get_stats=gc.get_stats, get_count=gc.get_count, get_objects=_forbidden),
+    )
     captured = []
 
     class _Handler(logging.Handler):
@@ -45,19 +53,39 @@ def test_log_sample_survives_gc_get_objects_being_forbidden(monkeypatch):
     assert "delta_mb=+1.0" in captured[0]
 
 
-def test_prometheus_metric_count_does_not_walk_collectors(monkeypatch):
+def test_prometheus_metric_count_reads_names_index_without_walking_collectors(monkeypatch):
     from prometheus_client import REGISTRY
 
-    class _ForbiddenMapping:
+    class _NamesIndex:
+        def __len__(self):
+            return 7
+
+        def __iter__(self):
+            raise AssertionError("iterating the metric-name index is not needed for a count")
+
+        def keys(self):
+            raise AssertionError("key iteration is not needed for a count")
+
+        def values(self):
+            raise AssertionError("value iteration would walk collectors")
+
+        def items(self):
+            raise AssertionError("item iteration would walk collectors")
+
+    class _ForbiddenCollectors:
         def __iter__(self):
             raise AssertionError("walking collectors/collect() is expensive")
 
         def __len__(self):
             raise AssertionError("walking collectors/collect() is expensive")
 
-    monkeypatch.setattr(REGISTRY, "_collector_to_names", _ForbiddenMapping())
-    count = memory_monitor._prometheus_metric_count()
-    assert isinstance(count, int)
+    def _forbidden_collect():
+        raise AssertionError("walking collectors/collect() is expensive")
+
+    monkeypatch.setattr(REGISTRY, "_names_to_collectors", _NamesIndex())
+    monkeypatch.setattr(REGISTRY, "_collector_to_names", _ForbiddenCollectors())
+    monkeypatch.setattr(REGISTRY, "collect", _forbidden_collect)
+    assert memory_monitor._prometheus_metric_count() == 7
 
 
 @pytest.mark.parametrize("registry", [object(), SimpleNamespace(_names_to_collectors=5)])
@@ -108,38 +136,59 @@ async def test_growth_does_not_start_tracemalloc_when_gate_is_off(monkeypatch):
     monkeypatch.delenv("LITELLM_MEMORY_MONITOR_TRACEMALLOC", raising=False)
     started = []
     snapshots = []
+    captured = []
 
-    monkeypatch.setattr(tracemalloc, "is_tracing", lambda: False)
-    monkeypatch.setattr(tracemalloc, "start", lambda depth: started.append(depth))
-    monkeypatch.setattr(tracemalloc, "take_snapshot", lambda: snapshots.append(True))
+    class _Handler(logging.Handler):
+        def emit(self, record):
+            captured.append(record.getMessage())
 
-    readings = iter([100.0, 100.0, 400.0, 400.0])
+    handler = _Handler()
+    memory_monitor.monitor_logger.addHandler(handler)
+    monkeypatch.setattr(memory_monitor, "_tracemalloc_is_tracing", lambda: False)
+    monkeypatch.setattr(memory_monitor, "_tracemalloc_start", lambda depth: started.append(depth))
+    monkeypatch.setattr(memory_monitor, "_tracemalloc_take_snapshot", lambda: snapshots.append(True))
+
+    readings = iter([100.0, 400.0])
     monkeypatch.setattr(memory_monitor, "_current_rss_mb", lambda: next(readings))
     monitor = memory_monitor.MemoryMonitor(attribution_window_seconds=0.0)
 
-    await monitor.sample()
-    await monitor.sample()
+    try:
+        await monitor.sample()
+        await monitor.sample()
+    finally:
+        memory_monitor.monitor_logger.removeHandler(handler)
 
     assert started == []
     assert snapshots == []
     assert monitor._attribution_task is None
     assert monitor._attribution_running is False
+    assert len(captured) == 2
+    assert "growth_detected=true" in captured[1]
+    assert "arming_tracemalloc=false" in captured[1]
 
 
 @pytest.mark.asyncio
 async def test_enabled_attribution_runs_detached_from_scheduler(monkeypatch):
     monkeypatch.setenv("LITELLM_MEMORY_MONITOR_TRACEMALLOC", "1")
     events = []
+    captured = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record):
+            captured.append(record.getMessage())
+
+    handler = _Handler()
+    memory_monitor.monitor_logger.addHandler(handler)
 
     class _Snapshot:
         def compare_to(self, other, key):
             return []
 
-    monkeypatch.setattr(tracemalloc, "is_tracing", lambda: False)
-    monkeypatch.setattr(tracemalloc, "start", lambda depth: events.append(("start", depth)))
-    monkeypatch.setattr(tracemalloc, "stop", lambda: events.append(("stop",)))
-    monkeypatch.setattr(tracemalloc, "take_snapshot", lambda: _Snapshot())
-    monkeypatch.setattr(tracemalloc, "get_traced_memory", lambda: (0, 0))
+    monkeypatch.setattr(memory_monitor, "_tracemalloc_is_tracing", lambda: False)
+    monkeypatch.setattr(memory_monitor, "_tracemalloc_start", lambda depth: events.append(("start", depth)))
+    monkeypatch.setattr(memory_monitor, "_tracemalloc_stop", lambda: events.append(("stop",)))
+    monkeypatch.setattr(memory_monitor, "_tracemalloc_take_snapshot", lambda: _Snapshot())
+    monkeypatch.setattr(memory_monitor, "_tracemalloc_get_traced_memory", lambda: (0, 0))
 
     gate = asyncio.Event()
     real_sleep = asyncio.sleep
@@ -148,24 +197,26 @@ async def test_enabled_attribution_runs_detached_from_scheduler(monkeypatch):
         events.append(("sleep", seconds))
         await gate.wait()
 
-    monkeypatch.setattr(memory_monitor.asyncio, "sleep", _blocking_sleep)
-
     readings = iter([100.0, 400.0])
     monkeypatch.setattr(memory_monitor, "_current_rss_mb", lambda: next(readings))
-    monitor = memory_monitor.MemoryMonitor(attribution_window_seconds=123.0)
+    monitor = memory_monitor.MemoryMonitor(attribution_window_seconds=123.0, sleep=_blocking_sleep)
 
-    await monitor.sample()
-    await asyncio.wait_for(monitor.sample(), timeout=1.0)
-    await real_sleep(0)
+    try:
+        await monitor.sample()
+        await asyncio.wait_for(monitor.sample(), timeout=1.0)
+        await real_sleep(0)
 
-    task = monitor._attribution_task
-    assert task is not None
-    assert not task.done()
-    assert ("sleep", 123.0) in events
-    assert ("stop",) not in events
+        task = monitor._attribution_task
+        assert task is not None
+        assert not task.done()
+        assert ("sleep", 123.0) in events
+        assert ("stop",) not in events
+        assert any("growth_detected=true" in message and "arming_tracemalloc=true" in message for message in captured)
 
-    gate.set()
-    await asyncio.wait_for(task, timeout=1.0)
+        gate.set()
+        await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        memory_monitor.monitor_logger.removeHandler(handler)
     assert ("start", 1) in events
     assert ("stop",) in events
     assert monitor._attribution_running is False
@@ -175,8 +226,9 @@ async def test_enabled_attribution_runs_detached_from_scheduler(monkeypatch):
 async def test_stale_attribution_callback_does_not_clear_newer_task():
     monitor = memory_monitor.MemoryMonitor(attribution_window_seconds=0.0)
     loop = asyncio.get_running_loop()
-    stale_task = loop.create_task(asyncio.sleep(10))
-    current_task = loop.create_task(asyncio.sleep(10))
+    never = asyncio.Event()
+    stale_task = loop.create_task(never.wait())
+    current_task = loop.create_task(never.wait())
     try:
         monitor._attribution_task = current_task
         assert monitor._attribution_running is True

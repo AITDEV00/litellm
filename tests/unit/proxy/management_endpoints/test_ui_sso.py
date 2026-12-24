@@ -11063,7 +11063,9 @@ async def test_cli_sso_login_never_serves_the_admin_login_form_on_a_ui_disabled_
     assert 'name="username"' not in body
 
 
-@pytest.mark.parametrize("value, expected", [(False, False), ("false", False), ("true", True), (None, None)])
+@pytest.mark.parametrize(
+    "value, expected", [(False, False), ("false", False), (True, True), ("true", True), (None, None)]
+)
 def test_generic_response_convertor_carries_email_verified(value: object, expected: bool | None) -> None:
     from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
 
@@ -11075,14 +11077,32 @@ def test_generic_response_convertor_carries_email_verified(value: object, expect
     assert generic_response_convertor(response=response, jwt_handler=jwt_handler).email_verified is expected
 
 
-async def _sso_sign_in(table: UserTable, sso_id: str, email_verified: bool | None = None) -> object:
+def _sso_result(sso_id: str, email_verified: bool | str | None) -> CustomOpenID:
+    if not isinstance(email_verified, str):
+        return CustomOpenID(id=sso_id, email="owner@example.com", team_ids=[], email_verified=email_verified)
+    from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
+
+    jwt_handler: Final = MagicMock()
+    jwt_handler.get_all_jwt_team_ids.return_value = []
+    return generic_response_convertor(
+        response={
+            "sub": sso_id,
+            "preferred_username": sso_id,
+            "email": "owner@example.com",
+            "email_verified": email_verified,
+        },
+        jwt_handler=jwt_handler,
+    )
+
+
+async def _sso_sign_in(table: UserTable, sso_id: str, email_verified: bool | str | None = None) -> object:
     from litellm.proxy.auth import auth_checks
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
 
     auth_checks.last_db_access_time.clear()
     return await get_user_info_from_db(
-        result=CustomOpenID(id=sso_id, email="owner@example.com", team_ids=[], email_verified=email_verified),
+        result=_sso_result(sso_id, email_verified),
         prisma_client=prisma_over(table),
         user_api_key_cache=UserApiKeyCache(),
         proxy_logging_obj=MagicMock(),
@@ -11133,22 +11153,31 @@ async def test_sso_sign_in_keeps_the_user_when_the_email_in_use_check_fails() ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "owner_sso_user_id, email_verified, new_user_email",
-    [("idp-owner", None, None), (None, False, None), (None, None, None)],
+    "owner_sso_user_id, email_verified, links_owner",
+    [
+        ("idp-owner", None, False),
+        (None, False, False),
+        (None, "false", False),
+        (None, True, True),
+        (None, "true", True),
+        (None, None, True),
+    ],
 )
 async def test_first_sso_sign_in_creates_its_own_user_without_another_users_email(
-    owner_sso_user_id: str | None, email_verified: bool | None, new_user_email: str | None
+    owner_sso_user_id: str | None, email_verified: bool | str | None, links_owner: bool
 ) -> None:
     table: Final = UserTable(user_row("owner", "owner@example.com", sso_user_id=owner_sso_user_id))
-    links_owner: Final = owner_sso_user_id is None and email_verified is None
 
     with patch("litellm.proxy.proxy_server.prisma_client", prisma_over(table)):
         user: Final = await _sso_sign_in(table, "idp-new", email_verified=email_verified)
 
     assert getattr(user, "user_id", None) == ("owner" if links_owner else "idp-new")
     assert table.row("owner").sso_user_id == ("idp-new" if links_owner else owner_sso_user_id)
-    if not links_owner:
-        assert table.row("idp-new").user_email == new_user_email
+    if links_owner:
+        assert [r.user_id for r in table.rows] == ["owner"]
+    else:
+        assert table.row("idp-new").user_email is None
+        assert table.with_email("owner@example.com") == ["owner"]
 
 
 @pytest.mark.asyncio

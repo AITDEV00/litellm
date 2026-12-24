@@ -17,9 +17,11 @@ database privileges and view shapes rather than mocked call counts:
   mistaken blanket REVOKE leaves behind) denies its own owner, so the repair's
   snapshot captures ACLs and the desired end state is ``relacl IS NULL``.
 
-The suite is skipped unless a disposable Postgres is reachable at
-``SPEND_VIEW_TEST_PG_URL`` (application role) and ``SPEND_VIEW_TEST_PG_SUPERUSER_URL``
-(superuser). CI runs them against the ephemeral container; locally:
+In CI, ``.github/workflows/test-spend-view-postgres.yml`` starts a disposable
+Postgres service, provisions the roles, exports ``SPEND_VIEW_TEST_PG_URL`` and
+``SPEND_VIEW_TEST_PG_SUPERUSER_URL``, and sets ``SPEND_VIEW_TEST_REQUIRE_PG=1``
+so a missing fixture fails instead of skipping. Locally the suite is skipped
+unless the two URLs are set; to run it by hand:
 
     docker run -d --name spend-view-test-pg -e POSTGRES_PASSWORD=testpass \\
         -e POSTGRES_USER=postgres -p 15433:5432 postgres:16-alpine
@@ -43,9 +45,18 @@ from litellm.proxy.db.spend_view_definitions import SPEND_VIEW_NAMES, spend_view
 from scripts.render_spend_view_migration import render_migration_sql  # noqa: E402
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[4]
+MIGRATIONS_DIR: Path = REPO_ROOT / "litellm-proxy-extras" / "litellm_proxy_extras" / "migrations"
+PRE_FIX_MIGRATIONS: tuple[str, ...] = (
+    "20261124120000_spend_view_definitions_and_ownership",
+    "20261223120000_spend_view_model_rollup",
+)
 
 _APP_URL: str | None = os.environ.get("SPEND_VIEW_TEST_PG_URL")
 _SUPER_URL: str | None = os.environ.get("SPEND_VIEW_TEST_PG_SUPERUSER_URL")
+if os.environ.get("SPEND_VIEW_TEST_REQUIRE_PG") == "1" and (_APP_URL is None or _SUPER_URL is None):
+    raise RuntimeError(
+        "SPEND_VIEW_TEST_REQUIRE_PG=1 requires SPEND_VIEW_TEST_PG_URL and SPEND_VIEW_TEST_PG_SUPERUSER_URL"
+    )
 
 pytestmark = pytest.mark.skipif(
     _APP_URL is None or _SUPER_URL is None,
@@ -97,8 +108,12 @@ def clean_schema() -> Iterator[psycopg.Connection]:
 
 
 def _apply_migration(conn: psycopg.Connection) -> None:
+    _apply_sql(conn, render_migration_sql())
+
+
+def _apply_sql(conn: psycopg.Connection, sql_text: str) -> None:
     with conn.transaction():
-        conn.execute(render_migration_sql())
+        conn.execute(sql_text)
 
 
 def _drop_named_objects(conn: psycopg.Connection) -> None:
@@ -125,6 +140,32 @@ def _view_state(conn: psycopg.Connection, name: str) -> tuple[str, str, str | No
     return (row[0], row[1], row[2]) if row else ("", "", None)
 
 
+def _view_oid(conn: psycopg.Connection, name: str) -> int:
+    row = conn.execute(
+        """
+        SELECT c.oid
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema() AND c.relname = %s
+        """,
+        (name,),
+    ).fetchone()
+    assert row is not None, f"view {name} is missing"
+    return int(row[0])
+
+
+def _view_definition(conn: psycopg.Connection, name: str) -> str:
+    row = conn.execute(
+        """
+        SELECT pg_get_viewdef(c.oid)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema() AND c.relname = %s
+        """,
+        (name,),
+    ).fetchone()
+    assert row is not None, f"view {name} is missing"
+    return str(row[0])
+
+
 class TestGuardedMigrationOnCleanSchema:
     def test_creates_all_seven_views_owned_by_the_application_role_with_default_acl(self, clean_schema):
         _apply_migration(clean_schema)
@@ -138,12 +179,61 @@ class TestGuardedMigrationOnCleanSchema:
 
     def test_is_idempotent_when_rerun(self, clean_schema):
         _apply_migration(clean_schema)
+        definitions: dict[str, str] = {name: _view_definition(clean_schema, name) for name in SPEND_VIEW_NAMES}
+        oids: dict[str, int] = {name: _view_oid(clean_schema, name) for name in SPEND_VIEW_NAMES}
         _apply_migration(clean_schema)
         current: str = clean_schema.execute("SELECT current_user").fetchone()[0]
         for name in SPEND_VIEW_NAMES:
             owner, relkind, _ = _view_state(clean_schema, name)
             assert owner == current
             assert relkind == "v"
+            assert _view_definition(clean_schema, name) == definitions[name]
+            assert _view_oid(clean_schema, name) == oids[name], (
+                f"{name} must be replaced in place, not dropped, on a rerun"
+            )
+
+    def test_compatible_shape_replace_preserves_oid_acl_comment_and_dependents(self, clean_schema):
+        """A compatible existing DailyTagSpend must be replaced in place: dropping it
+        would change its OID, strip explicit grants and comments, and fail or cascade
+        through a dependent view."""
+        _apply_migration(clean_schema)
+        oid_before: int = _view_oid(clean_schema, "DailyTagSpend")
+        with psycopg.connect(_SUPER_URL, connect_timeout=10, autocommit=True) as super_conn:
+            super_conn.execute("DROP ROLE IF EXISTS spend_view_tag_reader")
+            super_conn.execute("CREATE ROLE spend_view_tag_reader NOLOGIN")
+        try:
+            clean_schema.execute('GRANT SELECT ON "DailyTagSpend" TO spend_view_tag_reader')
+            clean_schema.execute("COMMENT ON VIEW \"DailyTagSpend\" IS 'spend tag dashboard view'")
+            clean_schema.execute(
+                'CREATE VIEW "tag_spend_dependent" AS SELECT individual_request_tag FROM "DailyTagSpend"'
+            )
+            _apply_migration(clean_schema)
+            assert _view_oid(clean_schema, "DailyTagSpend") == oid_before
+            grants = clean_schema.execute(
+                """
+                SELECT pg_get_userbyid(a.grantee), a.privilege_type
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                CROSS JOIN LATERAL aclexplode(c.relacl) AS a
+                WHERE n.nspname = current_schema() AND c.relname = 'DailyTagSpend'
+                  AND pg_get_userbyid(a.grantee) = 'spend_view_tag_reader'
+                """
+            ).fetchall()
+            assert ("spend_view_tag_reader", "SELECT") in [(str(g[0]), str(g[1])) for g in grants]
+            comment: object = clean_schema.execute(
+                """
+                SELECT obj_description(c.oid, 'pg_class')
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = current_schema() AND c.relname = 'DailyTagSpend'
+                """
+            ).fetchone()[0]
+            assert comment == "spend tag dashboard view"
+            clean_schema.execute('SELECT individual_request_tag FROM "tag_spend_dependent" LIMIT 0')
+        finally:
+            with psycopg.connect(_SUPER_URL, connect_timeout=10, autocommit=True) as super_conn:
+                super_conn.execute('DROP VIEW IF EXISTS "tag_spend_dependent"')
+                super_conn.execute('REVOKE ALL ON "DailyTagSpend" FROM spend_view_tag_reader')
+                super_conn.execute("DROP ROLE IF EXISTS spend_view_tag_reader")
 
 
 class TestLast30dModelsBySpendRollup:
@@ -177,34 +267,20 @@ class TestLast30dModelsBySpendRollup:
 
 
 class TestLegacySameOwnerUpgrade:
-    def test_rerunning_migration_replaces_legacy_same_owner_model_view_with_rollup_source(self, clean_schema):
-        """Reproduces an upgraded database: the previous migration already created
-        a same-owner Last30dModelsBySpend over LiteLLM_SpendLogs. Rerunning the new
-        migration must replace it, not skip it because the ownership guard passes."""
-        clean_schema.execute(
-            """
-            CREATE VIEW "Last30dModelsBySpend" AS
-            SELECT "model", SUM("spend") AS total_spend
-            FROM "LiteLLM_SpendLogs"
-            WHERE "model" != ''
-            AND "startTime" >= CURRENT_DATE - INTERVAL '30 days'
-            GROUP BY "model"
-            ORDER BY total_spend DESC;
-            """
-        )
-        current_role: str = clean_schema.execute("SELECT current_user").fetchone()[0]
-        owner, relkind, _ = _view_state(clean_schema, "Last30dModelsBySpend")
-        assert (owner, relkind) == (current_role, "v")
-        before: str = clean_schema.execute("SELECT pg_get_viewdef('\"Last30dModelsBySpend\"'::regclass)").fetchone()[0]
-        assert '"LiteLLM_SpendLogs"' in before
+    @staticmethod
+    def _apply_pre_fix_migrations(conn: psycopg.Connection) -> None:
+        for migration in PRE_FIX_MIGRATIONS:
+            _apply_sql(conn, (MIGRATIONS_DIR / migration / "migration.sql").read_text())
 
-        clean_schema.execute(
+    @staticmethod
+    def _seed_spend_sources(conn: psycopg.Connection) -> None:
+        conn.execute(
             """
             INSERT INTO "LiteLLM_SpendLogs" ("startTime", "spend", "model")
             VALUES (CURRENT_DATE, 7.0, 'legacy-model')
             """
         )
-        clean_schema.execute(
+        conn.execute(
             """
             INSERT INTO "LiteLLM_DailyModelUsage"
                 ("date", "model_group", "model", "custom_llm_provider", "task_type", "spend", "updated_at")
@@ -212,21 +288,127 @@ class TestLegacySameOwnerUpgrade:
                     'provider', 'chat', 5.0, CURRENT_TIMESTAMP)
             """
         )
+
+    @staticmethod
+    def _clear_spend_sources(conn: psycopg.Connection) -> None:
+        conn.execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "model" = \'legacy-model\'')
+        conn.execute('DELETE FROM "LiteLLM_DailyModelUsage" WHERE "model" = \'rollup-model\'')
+
+    def test_pre_fix_migrations_leave_a_same_owner_model_view_on_spend_logs(self, clean_schema):
+        """Without the replacement migration, 20261223120000's absent-only guard
+        skips the existing same-owner view, so the rollup source never lands."""
+        self._apply_pre_fix_migrations(clean_schema)
+        current_role: str = clean_schema.execute("SELECT current_user").fetchone()[0]
+        owner, relkind, _ = _view_state(clean_schema, "Last30dModelsBySpend")
+        assert (owner, relkind) == (current_role, "v")
+        before: str = _view_definition(clean_schema, "Last30dModelsBySpend")
+        assert '"LiteLLM_SpendLogs"' in before
+        assert '"LiteLLM_DailyModelUsage"' not in before
         try:
+            self._seed_spend_sources(clean_schema)
+            rows = clean_schema.execute(
+                'SELECT "model", "total_spend" FROM "Last30dModelsBySpend" ORDER BY "total_spend" DESC'
+            ).fetchall()
+        finally:
+            self._clear_spend_sources(clean_schema)
+        assert [str(row[0]) for row in rows] == ["legacy-model"]
+        assert float(rows[0][1]) == pytest.approx(7.0)
+
+    def test_replacement_migration_converges_legacy_state_and_rerun_is_idempotent(self, clean_schema):
+        """Upgrading from the pre-fix migration state must replace the same-owner
+        model view with the rollup source, keep replaceable view OIDs, and rerun
+        cleanly with identical definitions and results."""
+        self._apply_pre_fix_migrations(clean_schema)
+        current_role: str = clean_schema.execute("SELECT current_user").fetchone()[0]
+        preexisting_oids: dict[str, int] = {name: _view_oid(clean_schema, name) for name in SPEND_VIEW_NAMES}
+        assert '"LiteLLM_SpendLogs"' in _view_definition(clean_schema, "Last30dModelsBySpend")
+        try:
+            self._seed_spend_sources(clean_schema)
             _apply_migration(clean_schema)
-            after: str = clean_schema.execute("SELECT pg_get_viewdef('\"Last30dModelsBySpend\"'::regclass)").fetchone()[
-                0
-            ]
+            after: str = _view_definition(clean_schema, "Last30dModelsBySpend")
             assert '"LiteLLM_DailyModelUsage"' in after
             assert '"LiteLLM_SpendLogs"' not in after
+            for name in SPEND_VIEW_NAMES:
+                owner, relkind, _ = _view_state(clean_schema, name)
+                assert (owner, relkind) == (current_role, "v")
+                assert _view_oid(clean_schema, name) == preexisting_oids[name], (
+                    f"{name} must be replaced in place during the upgrade"
+                )
             rows = clean_schema.execute(
                 'SELECT "model", "total_spend" FROM "Last30dModelsBySpend" ORDER BY "total_spend" DESC'
             ).fetchall()
             assert [str(row[0]) for row in rows] == ["rollup-model"]
             assert float(rows[0][1]) == pytest.approx(5.0)
+
+            definitions: dict[str, str] = {name: _view_definition(clean_schema, name) for name in SPEND_VIEW_NAMES}
+            oids: dict[str, int] = {name: _view_oid(clean_schema, name) for name in SPEND_VIEW_NAMES}
+            _apply_migration(clean_schema)
+            for name in SPEND_VIEW_NAMES:
+                assert _view_definition(clean_schema, name) == definitions[name]
+                assert _view_oid(clean_schema, name) == oids[name]
+            rerun_rows = clean_schema.execute(
+                'SELECT "model", "total_spend" FROM "Last30dModelsBySpend" ORDER BY "total_spend" DESC'
+            ).fetchall()
+            assert rerun_rows == rows
         finally:
-            clean_schema.execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "model" = \'legacy-model\'')
-            clean_schema.execute('DELETE FROM "LiteLLM_DailyModelUsage" WHERE "model" = \'rollup-model\'')
+            self._clear_spend_sources(clean_schema)
+
+    def test_incompatible_shape_drops_and_recreates_then_compatible_rerun_preserves_acl(self, clean_schema):
+        """The legacy tag shape cannot be replaced in place, so the guarded block drops
+        and recreates it once. The converged view is then replaced in place on rerun,
+        keeping its OID, explicit grants, and comments."""
+        clean_schema.execute(
+            """
+            CREATE VIEW "DailyTagSpend" AS
+            SELECT jsonb_array_elements_text(request_tags) AS individual_request_tag,
+                   SUM(spend) AS total_spend
+            FROM "LiteLLM_SpendLogs"
+            GROUP BY individual_request_tag;
+            """
+        )
+        legacy_oid: int = _view_oid(clean_schema, "DailyTagSpend")
+        _apply_migration(clean_schema)
+        columns = clean_schema.execute(
+            """
+            SELECT column_name FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'DailyTagSpend'
+            ORDER BY ordinal_position
+            """
+        ).fetchall()
+        assert [c[0] for c in columns] == ["individual_request_tag", "spend_date", "log_count", "total_spend"]
+        converged_oid: int = _view_oid(clean_schema, "DailyTagSpend")
+        assert converged_oid != legacy_oid, "an incompatible shape must be dropped and recreated"
+        with psycopg.connect(_SUPER_URL, connect_timeout=10, autocommit=True) as super_conn:
+            super_conn.execute("DROP ROLE IF EXISTS spend_view_tag_rerun_reader")
+            super_conn.execute("CREATE ROLE spend_view_tag_rerun_reader NOLOGIN")
+        try:
+            clean_schema.execute('GRANT SELECT ON "DailyTagSpend" TO spend_view_tag_rerun_reader')
+            clean_schema.execute("COMMENT ON VIEW \"DailyTagSpend\" IS 'rerun preserved comment'")
+            _apply_migration(clean_schema)
+            assert _view_oid(clean_schema, "DailyTagSpend") == converged_oid
+            grants = clean_schema.execute(
+                """
+                SELECT pg_get_userbyid(a.grantee), a.privilege_type
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                CROSS JOIN LATERAL aclexplode(c.relacl) AS a
+                WHERE n.nspname = current_schema() AND c.relname = 'DailyTagSpend'
+                  AND pg_get_userbyid(a.grantee) = 'spend_view_tag_rerun_reader'
+                """
+            ).fetchall()
+            assert ("spend_view_tag_rerun_reader", "SELECT") in [(str(g[0]), str(g[1])) for g in grants]
+            comment: object = clean_schema.execute(
+                """
+                SELECT obj_description(c.oid, 'pg_class')
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = current_schema() AND c.relname = 'DailyTagSpend'
+                """
+            ).fetchone()[0]
+            assert comment == "rerun preserved comment"
+        finally:
+            with psycopg.connect(_SUPER_URL, connect_timeout=10, autocommit=True) as super_conn:
+                super_conn.execute('REVOKE ALL ON "DailyTagSpend" FROM spend_view_tag_rerun_reader')
+                super_conn.execute("DROP ROLE IF EXISTS spend_view_tag_rerun_reader")
 
 
 class TestGuardedMigrationRefusals:

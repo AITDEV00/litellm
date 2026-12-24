@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _get_budget_reservation_from_metadata,
     _should_track_cost_callback,
     _update_database_and_spend_counters,
+    close_proxy_db_loggers,
     run_spend_event,
 )
 from litellm.proxy.litellm_pre_call_utils import prepare_custom_guardrail_billing
@@ -3155,6 +3157,321 @@ async def test_a_slow_spend_counter_store_does_not_stall_the_failure_and_still_r
 
     store_answers.set()
     assert await asyncio.wait_for(raised_cost, timeout=5.0) == 0.125
+
+
+@pytest.mark.asyncio
+async def test_failure_spend_counter_tasks_are_bounded_in_count_and_concurrency(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.hooks import proxy_track_cost_callback
+
+    monkeypatch.setattr(proxy_track_cost_callback, "_MAX_PENDING_FAILURE_SPEND_COUNTER_TASKS", 2)
+    monkeypatch.setattr(proxy_track_cost_callback, "_MAX_CONCURRENT_FAILURE_SPEND_COUNTER_TASKS", 1)
+    release = asyncio.Event()
+    started = []
+    finished = []
+
+    async def blocking_counter_store(**counter_args: object) -> None:
+        started.append(counter_args["response_cost"])
+        await release.wait()
+        finished.append(counter_args["response_cost"])
+
+    writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+    logger: Final = ProxyDBLogger(
+        spend_counters=lambda: blocking_counter_store,
+        spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
+    )
+    failure = {
+        "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+        "response_cost": 0.125,
+    }
+    hooks = [asyncio.create_task(_fail_request(logger, failure, settle_counters=False)) for _ in range(4)]
+    try:
+        await asyncio.sleep(0.05)
+        assert len(logger._pending_increments) == 2  # pyright: ignore[reportPrivateUsage]  # bound under test
+        assert len([task for task in logger._pending_increments if not task.done()]) == 2  # pyright: ignore[reportPrivateUsage]  # bound under test
+        assert len(started) == 1
+        assert sum(not task.done() for task in hooks) == 2
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*hooks), timeout=5.0)
+        await logger.close(drain_timeout=5.0)
+        while pending := tuple(logger._pending_increments):  # pyright: ignore[reportPrivateUsage]  # deterministic drain
+            await asyncio.gather(*pending)
+    finally:
+        release.set()
+    assert sorted(finished) == [0.125, 0.125, 0.125, 0.125]
+
+
+@pytest.mark.asyncio
+async def test_close_drains_pending_failure_spend_counter_tasks():
+    release = asyncio.Event()
+    finished = []
+
+    async def blocking_counter_store(**counter_args: object) -> None:
+        await release.wait()
+        finished.append(counter_args["response_cost"])
+
+    writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+    logger: Final = ProxyDBLogger(
+        spend_counters=lambda: blocking_counter_store,
+        spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
+    )
+    await _fail_request(
+        logger,
+        {
+            "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+            "response_cost": 0.125,
+        },
+        settle_counters=False,
+    )
+    assert logger._pending_increments  # pyright: ignore[reportPrivateUsage]  # outstanding task under test
+    closing: Final = asyncio.create_task(logger.close(drain_timeout=5.0))
+    try:
+        await asyncio.sleep(0)
+        assert not closing.done()
+        release.set()
+        await asyncio.wait_for(closing, timeout=5.0)
+        assert logger._pending_increments == set()  # pyright: ignore[reportPrivateUsage]  # drained by close
+    finally:
+        release.set()
+    assert finished == [0.125]
+
+
+@pytest.mark.asyncio
+async def test_overloaded_failure_spend_counters_drop_after_bounded_wait(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    from litellm.proxy.hooks import proxy_track_cost_callback
+
+    monkeypatch.setattr(proxy_track_cost_callback, "_MAX_PENDING_FAILURE_SPEND_COUNTER_TASKS", 1)
+    monkeypatch.setattr(proxy_track_cost_callback, "_MAX_CONCURRENT_FAILURE_SPEND_COUNTER_TASKS", 1)
+    monkeypatch.setattr(proxy_track_cost_callback, "_FAILURE_SPEND_COUNTER_ENQUEUE_TIMEOUT_SECONDS", 0.05)
+    release = asyncio.Event()
+    started = []
+
+    async def blocking_counter_store(**counter_args: object) -> None:
+        started.append(counter_args["response_cost"])
+        await release.wait()
+
+    writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+    logger: Final = ProxyDBLogger(
+        spend_counters=lambda: blocking_counter_store,
+        spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
+    )
+    failure = {
+        "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+        "response_cost": 0.125,
+    }
+    try:
+        await _fail_request(logger, failure, settle_counters=False)
+        start: Final = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            await asyncio.wait_for(_fail_request(logger, failure, settle_counters=False), timeout=1.0)
+        elapsed: Final = time.monotonic() - start
+        assert elapsed < 0.5
+        assert len(started) == 1
+        assert any("failure_spend_counters_dropped reason=overload" in record.getMessage() for record in caplog.records)
+    finally:
+        release.set()
+        await logger.close(drain_timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_pending_failure_spend_counters_after_timeout():
+    cancelled = asyncio.Event()
+
+    async def hanging_counter_store(**counter_args: object) -> None:
+        _ = counter_args
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+    logger: Final = ProxyDBLogger(
+        spend_counters=lambda: hanging_counter_store,
+        spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
+    )
+    await _fail_request(
+        logger,
+        {
+            "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+            "response_cost": 0.125,
+        },
+        settle_counters=False,
+    )
+    start: Final = time.monotonic()
+    await asyncio.wait_for(logger.close(drain_timeout=0.05), timeout=1.0)
+    assert cancelled.is_set()
+    assert time.monotonic() - start < 0.8
+    await asyncio.wait_for(logger.close(drain_timeout=0.05), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_failure_spend_counter_scheduled_after_close_is_dropped(
+    caplog: pytest.LogCaptureFixture,
+):
+    counters = AsyncMock(return_value=None)
+    writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+    logger: Final = ProxyDBLogger(
+        spend_counters=lambda: counters,
+        spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
+    )
+    await logger.close(drain_timeout=0.05)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        await _fail_request(
+            logger,
+            {
+                "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+                "response_cost": 0.125,
+            },
+        )
+    assert counters.await_count == 0
+    assert any("failure_spend_counters_dropped reason=closed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_close_proxy_db_loggers_drains_every_registered_instance(monkeypatch: pytest.MonkeyPatch):
+    release = asyncio.Event()
+    finished = []
+
+    def logger_for(name: str) -> ProxyDBLogger:
+        async def counter(**counter_args: object) -> None:
+            await release.wait()
+            finished.append(name)
+
+        writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+        return ProxyDBLogger(
+            spend_counters=lambda: counter,
+            spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
+        )
+
+    general_logger: Final = logger_for("general")
+    success_logger: Final = logger_for("async-success")
+    monkeypatch.setattr(litellm, "callbacks", [general_logger])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [success_logger])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    failure = {
+        "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+        "response_cost": 0.125,
+    }
+    await _fail_request(general_logger, failure, settle_counters=False)
+    await _fail_request(success_logger, failure, settle_counters=False)
+    close_task: Final = asyncio.create_task(close_proxy_db_loggers())
+    try:
+        await asyncio.sleep(0)
+        assert not close_task.done()
+        release.set()
+        await asyncio.wait_for(close_task, timeout=2.0)
+    finally:
+        release.set()
+    assert sorted(finished) == ["async-success", "general"]
+
+
+@pytest.mark.asyncio
+async def test_proxy_shutdown_event_closes_all_loggers_before_prisma_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy import proxy_server
+
+    release = asyncio.Event()
+    order: list[str] = []
+
+    def logger_for(name: str) -> ProxyDBLogger:
+        async def counter(**counter_args: object) -> None:
+            _ = counter_args
+            await release.wait()
+            order.append(f"counter:{name}")
+
+        writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+        return ProxyDBLogger(
+            spend_counters=lambda: counter,
+            spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
+        )
+
+    general_logger: Final = logger_for("general")
+    success_logger: Final = logger_for("async-success")
+    monkeypatch.setattr(litellm, "callbacks", [general_logger])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [success_logger])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+
+    fake_prisma = MagicMock()
+    fake_prisma.disconnect = AsyncMock(side_effect=lambda: order.append("disconnect"))
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma, raising=False)
+    monkeypatch.setattr(proxy_server, "_drain_audit_tasks_on_shutdown", AsyncMock())
+    monkeypatch.setattr(proxy_server, "_flush_request_accumulators", AsyncMock())
+    monkeypatch.setattr(proxy_server, "drain_post_call_redis_batches", AsyncMock())
+    monkeypatch.setattr(proxy_server, "jwt_handler", MagicMock(close=AsyncMock()), raising=False)
+    monkeypatch.setattr(proxy_server, "db_writer_client", None, raising=False)
+    monkeypatch.setattr(litellm, "cache", None, raising=False)
+
+    failure = {
+        "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+        "response_cost": 0.125,
+    }
+    await _fail_request(general_logger, failure, settle_counters=False)
+    await _fail_request(success_logger, failure, settle_counters=False)
+    shutdown_task: Final = asyncio.create_task(proxy_server.proxy_shutdown_event())
+    try:
+        await asyncio.sleep(0)
+        assert not shutdown_task.done()
+        release.set()
+        await asyncio.wait_for(shutdown_task, timeout=2.0)
+    finally:
+        release.set()
+    assert set(order[:2]) == {"counter:general", "counter:async-success"}
+    assert order[2:] == ["disconnect"]
+
+
+@pytest.mark.asyncio
+async def test_proxy_shutdown_event_closes_loggers_even_when_an_earlier_step_raises(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy import proxy_server
+
+    release = asyncio.Event()
+    finished = []
+
+    async def counter(**counter_args: object) -> None:
+        _ = counter_args
+        await release.wait()
+        finished.append("counter")
+
+    writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+    logger: Final = ProxyDBLogger(
+        spend_counters=lambda: counter,
+        spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+
+    fake_prisma = MagicMock()
+    fake_prisma.disconnect = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma, raising=False)
+    monkeypatch.setattr(proxy_server, "jwt_handler", MagicMock(close=AsyncMock()), raising=False)
+    monkeypatch.setattr(proxy_server, "db_writer_client", None, raising=False)
+    monkeypatch.setattr(litellm, "cache", None, raising=False)
+    worker_heartbeat = MagicMock()
+    worker_heartbeat.deregister = AsyncMock(side_effect=RuntimeError("deregister failed"))
+
+    await _fail_request(
+        logger,
+        {
+            "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+            "response_cost": 0.125,
+        },
+        settle_counters=False,
+    )
+    asyncio.get_running_loop().call_later(0.05, release.set)
+    with pytest.raises(RuntimeError, match="deregister failed"):
+        await asyncio.wait_for(proxy_server.proxy_shutdown_event(worker_heartbeat=worker_heartbeat), timeout=2.0)
+    assert finished == ["counter"]
 
 
 @pytest.mark.asyncio

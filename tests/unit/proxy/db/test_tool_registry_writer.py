@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from prisma.errors import PrismaError, RawQueryError
 
@@ -535,7 +536,7 @@ async def test_commit_without_redis_writes_only_this_workers_tools_in_one_statem
 @pytest.mark.parametrize(
     ("failure", "requeued"),
     [
-        (Exception("connection reset"), True),
+        (httpx.ConnectError("connection reset"), True),
         (_postgres_rejection("23502"), False),
     ],
     ids=["connection_error_goes_back_to_redis", "rejected_row_is_dropped"],

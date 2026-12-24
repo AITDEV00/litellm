@@ -195,6 +195,27 @@ class LineageMatch:
         return self.matched_depth >= self.taught_chain_len - 1
 
 
+LookupUnavailableReason: TypeAlias = Literal["breaker_open", "lookup_error", "chain_build_error"]
+
+
+@dataclass(frozen=True, slots=True)
+class LineageLookupHit:
+    match: LineageMatch
+
+
+@dataclass(frozen=True, slots=True)
+class LineageLookupMiss:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class LineageLookupUnavailable:
+    reason: LookupUnavailableReason
+
+
+LineageLookupResult: TypeAlias = LineageLookupHit | LineageLookupMiss | LineageLookupUnavailable
+
+
 @dataclass(frozen=True, slots=True)
 class IdentityResolution:
     """

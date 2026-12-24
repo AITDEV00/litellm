@@ -25,6 +25,7 @@ from typing import Final
 
 import pytest
 import yaml
+from tests.deploy.helpers import env_entries, first_container, load_yaml_documents, pod_spec
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _MANIFESTS: Final = {
@@ -45,20 +46,16 @@ _EXPECTED_KEY_SECRET: Final = {"dev": "litellm-master-key-dev", "prod": "litellm
 
 
 def _deployment(env: str) -> dict:
-    docs = [d for d in yaml.safe_load_all(_MANIFESTS[env].read_text()) if isinstance(d, dict)]
+    docs = load_yaml_documents(_MANIFESTS[env])
     return next(d for d in docs if d["kind"] == "Deployment")
 
 
-def _container(env: str) -> dict:
-    return _deployment(env)["spec"]["template"]["spec"]["containers"][0]
-
-
 def _env(env: str) -> dict[str, dict]:
-    return {entry["name"]: entry for entry in _container(env).get("env", [])}
+    return env_entries(first_container(_deployment(env)))
 
 
 def _volumes(env: str) -> dict[str, dict]:
-    return {v["name"]: v for v in _deployment(env)["spec"]["template"]["spec"]["volumes"]}
+    return {v["name"]: v for v in pod_spec(_deployment(env))["volumes"]}
 
 
 @pytest.mark.parametrize("env", sorted(_MANIFESTS))

@@ -8513,7 +8513,14 @@ async def test_decode_trusted_assertion_runs_the_configured_custom_validate_on_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "claims, links", [({"email_verified": False}, False), ({"email_verified": "false"}, False), ({}, True)]
+    "claims, links",
+    [
+        ({"email_verified": False}, False),
+        ({"email_verified": "false"}, False),
+        ({"email_verified": True}, True),
+        ({"email_verified": "true"}, True),
+        ({}, True),
+    ],
 )
 async def test_get_objects_links_by_email_only_when_the_token_does_not_mark_it_unverified(
     claims: dict[str, object], links: bool
@@ -8606,7 +8613,13 @@ async def _signed_sign_in(
 @pytest.mark.parametrize("scope", [{}, {"scope": "litellm_proxy_admin"}])
 @pytest.mark.parametrize(
     "verified, resolved",
-    [({"email_verified": False}, None), ({"email_verified": "false"}, None), ({}, "owner")],
+    [
+        ({"email_verified": False}, None),
+        ({"email_verified": "false"}, None),
+        ({"email_verified": True}, "owner"),
+        ({"email_verified": "true"}, "owner"),
+        ({}, "owner"),
+    ],
 )
 async def test_signed_token_links_by_email_only_when_it_does_not_mark_the_email_unverified(
     monkeypatch: pytest.MonkeyPatch, scope: dict[str, object], verified: dict[str, object], resolved: str | None

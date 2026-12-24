@@ -1,8 +1,11 @@
 # Production overlay: the gateway base plus the shared resources, both unchanged.
 #
 # Rendering this must reproduce the objects the cluster already runs. Inspect it
-# with `kubectl kustomize deploy/overlays/prod` and apply it with
-# `kubectl apply -k deploy/overlays/prod`; the Makefile wraps both.
+# with `kubectl kustomize deploy/overlays/prod`; apply it only through
+# `python3 scripts/guarded_apply.py prod --target gateway`, which fails closed
+# without prod approval. The overlay does not render the bootstrap Job; apply
+# deploy/overlays/prod first, then the bootstrap overlay through the same
+# wrapper with `--target bootstrap` after separate approval.
 #
 # There is no name suffix here. Prod is the base's names, verbatim.
 apiVersion: kustomize.config.k8s.io/v1beta1

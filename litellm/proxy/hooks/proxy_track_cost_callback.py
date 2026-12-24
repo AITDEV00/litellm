@@ -1,4 +1,5 @@
 import asyncio
+import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -107,6 +108,10 @@ class _FalResultAccounting:
 
 
 _BATCH_ACCOUNTING: Final[ContextVar[BatchAccountingOutcome | None]] = ContextVar("batch_accounting", default=None)
+_MAX_PENDING_FAILURE_SPEND_COUNTER_TASKS: Final = 32
+_MAX_CONCURRENT_FAILURE_SPEND_COUNTER_TASKS: Final = 8
+DEFAULT_FAILURE_SPEND_COUNTER_DRAIN_TIMEOUT_SECONDS: Final = 10.0
+_FAILURE_SPEND_COUNTER_ENQUEUE_TIMEOUT_SECONDS: Final = 0.5
 _BATCH_CALLBACK_FIELDS: Final = TypeAdapter(dict[str, object])
 
 
@@ -414,6 +419,8 @@ class _ProxyDBLogger(CustomLogger):
         self._deployment_lookup: Final = deployment_lookup
         self._spend_counters: Final = spend_counters
         self._pending_increments: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tasks leave when done
+        self._failure_spend_counter_semaphore: Final = asyncio.Semaphore(_MAX_CONCURRENT_FAILURE_SPEND_COUNTER_TASKS)
+        self._closed: bool = False
 
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
@@ -663,9 +670,9 @@ class _ProxyDBLogger(CustomLogger):
             row for row, row_charged in zip(spend_rows, charged, strict=True) if row_charged and row[0] > 0
         )
         if counted_rows and not ProxyUpdateSpend.disable_spend_updates():
-            self._schedule_failure_spend_counters(user_api_key_dict, token, end_user_id, counted_rows, start_time)
+            await self._schedule_failure_spend_counters(user_api_key_dict, token, end_user_id, counted_rows, start_time)
 
-    def _schedule_failure_spend_counters(
+    async def _schedule_failure_spend_counters(
         self,
         user_api_key_dict: UserAPIKeyAuth,
         token: str | None,
@@ -675,7 +682,26 @@ class _ProxyDBLogger(CustomLogger):
     ) -> None:
         """The counters the success path raises for the same spend, sent off the request path so a slow
         counter store never holds the error back. The reservation was already released, so every counter
-        takes the full row cost."""
+        takes the full row cost. Back-pressure is bounded by count and wait so a slow store can neither
+        accumulate unbounded tasks nor stall the failure path forever."""
+        deadline: Final = time.monotonic() + _FAILURE_SPEND_COUNTER_ENQUEUE_TIMEOUT_SECONDS
+        while True:
+            if self._closed:
+                verbose_proxy_logger.warning("failure_spend_counters_dropped reason=closed rows=%d", len(counted_rows))
+                return
+            active = tuple(task for task in self._pending_increments if not task.done())
+            if len(active) < _MAX_PENDING_FAILURE_SPEND_COUNTER_TASKS:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                verbose_proxy_logger.warning(
+                    "failure_spend_counters_dropped reason=overload pending=%d max_pending=%d rows=%d",
+                    len(active),
+                    _MAX_PENDING_FAILURE_SPEND_COUNTER_TASKS,
+                    len(counted_rows),
+                )
+                return
+            await asyncio.wait(active, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
         increment: Final = asyncio.create_task(
             self._raise_failure_spend_counters(user_api_key_dict, token, end_user_id, counted_rows, start_time)
         )
@@ -687,6 +713,27 @@ class _ProxyDBLogger(CustomLogger):
         if not task.cancelled() and (error := task.exception()) is not None:
             verbose_proxy_logger.error("Failed to raise spend counters for failure spend rows: %s", error)
 
+    async def close(
+        self, *, drain_timeout: float | None = DEFAULT_FAILURE_SPEND_COUNTER_DRAIN_TIMEOUT_SECONDS
+    ) -> None:
+        """Drain outstanding failure spend counter tasks and reject late ones.
+
+        Idempotent shutdown hook: after close, newly scheduled failure counters
+        are dropped with a log instead of leaking past teardown."""
+        self._closed = True
+        pending: Final = tuple(self._pending_increments)
+        if not pending:
+            return
+        if drain_timeout is None:
+            await asyncio.gather(*pending, return_exceptions=True)
+            return
+        timeout: Final = max(0.0, drain_timeout)
+        _, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for task in still_pending:
+            task.cancel()
+        if still_pending:
+            await asyncio.gather(*still_pending, return_exceptions=True)
+
     async def _raise_failure_spend_counters(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -695,11 +742,12 @@ class _ProxyDBLogger(CustomLogger):
         counted_rows: Sequence[tuple[float, Mapping[str, object]]],
         start_time: datetime,
     ) -> None:
-        for row_cost, row_kwargs in counted_rows:
-            await self._raise_row_spend_counters(
-                user_api_key_dict, token, end_user_id, row_cost, row_kwargs, start_time
-            )
-        await flush_post_call_redis_batches()
+        async with self._failure_spend_counter_semaphore:
+            for row_cost, row_kwargs in counted_rows:
+                await self._raise_row_spend_counters(
+                    user_api_key_dict, token, end_user_id, row_cost, row_kwargs, start_time
+                )
+            await flush_post_call_redis_batches()
 
     async def _raise_row_spend_counters(
         self,
@@ -1064,6 +1112,26 @@ class _ProxyDBLogger(CustomLogger):
 
 
 ProxyDBLogger: Final = _ProxyDBLogger
+
+
+async def close_proxy_db_loggers(
+    drain_timeout: float | None = DEFAULT_FAILURE_SPEND_COUNTER_DRAIN_TIMEOUT_SECONDS,
+) -> None:
+    """Close every registered ProxyDBLogger, draining all failure spend counters."""
+    loggers: Final = tuple(
+        logger
+        for logger in litellm.logging_callback_manager.get_custom_loggers_for_type(_ProxyDBLogger)
+        if isinstance(logger, _ProxyDBLogger)
+    )
+    if not loggers:
+        return
+    results: Final = await asyncio.gather(
+        *(logger.close(drain_timeout=drain_timeout) for logger in loggers), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            verbose_proxy_logger.error("Failed to close a ProxyDBLogger during shutdown: %s", result)
+
 
 FailureBilling: TypeAlias = Callable[[UserAPIKeyAuth, Exception, dict[str, object]], Awaitable[None]]
 

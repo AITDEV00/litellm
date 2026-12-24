@@ -51,8 +51,9 @@ restore delta.
 - **CNPG-generated Secrets and the Postgres cluster.** Operator-owned.
 - **PVCs, database contents, Redis/RustFS data, completed Jobs.** The package
   restores exported Kubernetes configuration, not data.
-- **The RustFS bootstrap Job.** Its `mc:latest` pin is a known gap; creating
-  it is a separate operator decision, not part of a restore.
+- **The RustFS bootstrap Job.** Its `mc` image is digest-pinned and the Job
+  lives in its own overlay; creating it is a separate operator decision, not
+  part of a restore.
 - **OICM provisioning Jobs and tenant Secrets.** Re-running them rotates
   tenant credentials.
 - **`litellm-db-credentials-dev`.** Must never exist; dev reads the CNPG dev

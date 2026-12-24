@@ -12,6 +12,7 @@ import pytest
 import litellm
 from litellm._service_logger import ServiceLogging
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError
+from litellm.types.caching import RedisStreamAddOperation
 
 
 @pytest.fixture
@@ -151,13 +152,13 @@ async def test_async_rpush_pipeline_empty_list_returns_empty(monkeypatch, redis_
     with patch.object(redis_cache, "init_async_client", return_value=mock_redis_instance):
         result = await redis_cache.async_rpush_pipeline(rpush_list=[])
 
-    assert result == []
+    assert result == ()
     mock_redis_instance.pipeline.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_async_lpop_pipeline_empty_list(monkeypatch, redis_no_ping):
-    """Empty lpop_list should return empty list without touching Redis"""
+    """Empty lpop_list should return no outcomes without touching Redis"""
     monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
     redis_cache = RedisCache()
 
@@ -166,7 +167,7 @@ async def test_async_lpop_pipeline_empty_list(monkeypatch, redis_no_ping):
     with patch.object(redis_cache, "init_async_client", return_value=mock_redis_instance):
         result = await redis_cache.async_lpop_pipeline(lpop_list=[])
 
-    assert result == []
+    assert result == ()
     mock_redis_instance.pipeline.assert_not_called()
 
 
@@ -1033,8 +1034,9 @@ def test_prometheus_services_logger_starts_from_the_breakers_already_built(monke
     monkeypatch.setattr(litellm, "service_callback", ["prometheus_system"])
     gc.collect()
     ServiceLogging()
-    assert REGISTRY.get_sample_value("litellm_redis_circuit_breaker_state", {"state": "closed"}) == (
-        redis_breaker_state_counts()["closed"]
+    assert (
+        REGISTRY.get_sample_value("litellm_redis_circuit_breaker_state", {"state": "closed"})
+        == (redis_breaker_state_counts()["closed"])
     )
 
 
@@ -1697,3 +1699,784 @@ async def test_async_set_cache_pipeline_does_not_format_cached_values_for_loggin
 
     assert _FormatCountingStr.format_calls == 0
     assert pipe.sets == [("k1", '"embedding"', timedelta(seconds=60))]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_half_open_probe_reopens_breaker_and_allows_a_later_probe():
+    from litellm.caching.redis_cache import (
+        RedisCircuitBreaker,
+        RedisCircuitBreakerOpenError,
+        _run_under_circuit_breaker,
+    )
+
+    breaker = RedisCircuitBreaker(failure_threshold=3, recovery_timeout=60)
+    for _ in range(3):
+        breaker.record_failure()
+    breaker._opened_at = time.time() - 9999
+    probe_started = asyncio.Event()
+
+    async def hanging_probe() -> str:
+        probe_started.set()
+        await asyncio.sleep(60)
+        return "never"
+
+    task = asyncio.ensure_future(_run_under_circuit_breaker(breaker, "probe", hanging_probe))
+    await asyncio.wait_for(probe_started.wait(), timeout=5)
+    assert breaker._state == breaker.HALF_OPEN
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert breaker._state == breaker.OPEN
+    assert breaker.is_open() is True
+    with pytest.raises(RedisCircuitBreakerOpenError):
+        await _run_under_circuit_breaker(breaker, "probe", AsyncMock(return_value="too early"))
+
+    breaker._opened_at = time.time() - 9999
+    assert await _run_under_circuit_breaker(breaker, "probe", AsyncMock(return_value="ok")) == "ok"
+    assert breaker._state == breaker.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_non_health_response_error_during_half_open_probe_reopens_breaker():
+    from redis.exceptions import ResponseError
+
+    from litellm.caching.redis_cache import RedisCircuitBreaker, _run_under_circuit_breaker
+
+    breaker = RedisCircuitBreaker(failure_threshold=3, recovery_timeout=60)
+    for _ in range(3):
+        breaker.record_failure()
+    breaker._opened_at = time.time() - 9999
+
+    async def failing_probe() -> str:
+        raise ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
+
+    with pytest.raises(ResponseError):
+        await _run_under_circuit_breaker(breaker, "probe", failing_probe)
+
+    assert breaker._state == breaker.OPEN
+    breaker._opened_at = time.time() - 9999
+    assert await _run_under_circuit_breaker(breaker, "probe", AsyncMock(return_value="ok")) == "ok"
+    assert breaker._state == breaker.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_stale_failure_admitted_before_the_breaker_opened_does_not_refresh_recovery_timer():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import RedisCircuitBreaker, _run_under_circuit_breaker
+
+    breaker = RedisCircuitBreaker(failure_threshold=3, recovery_timeout=60)
+    stale_started = asyncio.Event()
+    stale_release = asyncio.Event()
+
+    async def stale_call() -> str:
+        stale_started.set()
+        await stale_release.wait()
+        raise RedisConnectionError("redis unreachable")
+
+    stale_task = asyncio.ensure_future(_run_under_circuit_breaker(breaker, "stale", stale_call))
+    await asyncio.wait_for(stale_started.wait(), timeout=5)
+    for _ in range(3):
+        breaker.record_failure()
+    opened_at = breaker._opened_at
+    assert breaker._state == breaker.OPEN
+
+    stale_release.set()
+    with pytest.raises(RedisConnectionError):
+        await stale_task
+
+    assert breaker._state == breaker.OPEN
+    assert breaker._opened_at == opened_at
+    assert breaker._failure_count == 3
+
+
+@pytest.mark.asyncio
+async def test_stale_failure_during_the_recovery_probe_does_not_resolve_it():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import RedisCircuitBreaker, _run_under_circuit_breaker
+
+    breaker = RedisCircuitBreaker(failure_threshold=3, recovery_timeout=60)
+    stale_started = asyncio.Event()
+    stale_release = asyncio.Event()
+
+    async def stale_call() -> str:
+        stale_started.set()
+        await stale_release.wait()
+        raise RedisConnectionError("redis unreachable")
+
+    stale_task = asyncio.ensure_future(_run_under_circuit_breaker(breaker, "stale", stale_call))
+    await asyncio.wait_for(stale_started.wait(), timeout=5)
+    for _ in range(3):
+        breaker.record_failure()
+    breaker._opened_at = time.time() - 9999
+    probe_started = asyncio.Event()
+    probe_release = asyncio.Event()
+
+    async def probe_call() -> str:
+        probe_started.set()
+        await probe_release.wait()
+        return "probe"
+
+    probe_task = asyncio.ensure_future(_run_under_circuit_breaker(breaker, "probe", probe_call))
+    await asyncio.wait_for(probe_started.wait(), timeout=5)
+    assert breaker._state == breaker.HALF_OPEN
+    opened_at = breaker._opened_at
+
+    stale_release.set()
+    with pytest.raises(RedisConnectionError):
+        await stale_task
+
+    assert breaker._state == breaker.HALF_OPEN
+    assert breaker._opened_at == opened_at
+    probe_release.set()
+    assert await probe_task == "probe"
+    assert breaker._state == breaker.CLOSED
+
+
+def test_decode_stream_message_rejects_malformed_payloads():
+    from litellm.caching.redis_cache import RedisCache, RedisStreamDecodeError
+
+    with pytest.raises(RedisStreamDecodeError, match="missing its payload field"):
+        RedisCache._decode_stream_message((b"1-0", {b"other": b"x"}))
+    with pytest.raises(RedisStreamDecodeError, match="payload is not valid UTF-8"):
+        RedisCache._decode_stream_message((b"1-0", {b"payload": b"\xff\xfe"}))
+    with pytest.raises(RedisStreamDecodeError, match="payload must be text"):
+        RedisCache._decode_stream_message((b"1-0", {b"payload": 5}))
+    with pytest.raises(RedisStreamDecodeError, match="duplicate payload fields"):
+        RedisCache._decode_stream_message((b"1-0", {b"payload": b"a", "payload": b"b"}))
+    with pytest.raises(RedisStreamDecodeError, match="malformed stream message with 1 fields"):
+        RedisCache._decode_stream_message((b"1-0",))
+    with pytest.raises(RedisStreamDecodeError, match="stream id is not valid UTF-8"):
+        RedisCache._decode_stream_message((b"\xff", {b"payload": b"x"}))
+    with pytest.raises(RedisStreamDecodeError, match="expected a sequence"):
+        RedisCache._decode_stream_message(42)
+
+    deleted = RedisCache._decode_stream_message((b"2-0", None))
+    assert deleted.deleted_entry_id == "2-0"
+    assert RedisCache._decode_stream_message((None, None)).unidentifiable_deleted is True
+
+
+def test_decode_stream_id_rejects_bad_ids():
+    from litellm.caching.redis_cache import RedisCache, RedisStreamDecodeError
+
+    assert RedisCache._decode_stream_id(b"1-0", "context") == "1-0"
+    assert RedisCache._decode_stream_id("1-0", "context") == "1-0"
+    with pytest.raises(RedisStreamDecodeError, match="stream id is not valid UTF-8"):
+        RedisCache._decode_stream_id(b"\xff", "context")
+    with pytest.raises(RedisStreamDecodeError, match="expected a stream id"):
+        RedisCache._decode_stream_id(42, "context")
+
+
+def test_decode_stream_group_backlog_rejects_malformed_group_responses():
+    from litellm.caching.redis_cache import RedisCache, RedisStreamDecodeError
+
+    assert RedisCache._decode_stream_group_backlog([], "group", 4, "key") == 4
+    assert (
+        RedisCache._decode_stream_group_backlog(
+            [{b"name": b"group", b"pending": b"2", b"lag": b"3"}], "group", 99, "key"
+        )
+        == 5
+    )
+    assert RedisCache._decode_stream_group_backlog(None, None, 7, "key") == 7
+    assert RedisCache._decode_stream_group_backlog([{b"name": b"group", b"pending": b"2"}], "group", 99, "key") == 2
+    assert (
+        RedisCache._decode_stream_group_backlog(
+            [{b"name": b"group", b"pending": b"2", b"lag": b"-1"}], "group", 99, "key"
+        )
+        == 99
+    )
+    with pytest.raises(RedisStreamDecodeError, match="missing pending count"):
+        RedisCache._decode_stream_group_backlog([{b"name": b"group", b"lag": b"3"}], "group", 99, "key")
+    with pytest.raises(RedisStreamDecodeError, match="stream id is not valid UTF-8"):
+        RedisCache._decode_stream_group_backlog(
+            [{b"name": b"\xff", b"pending": b"2", b"lag": b"0"}], "group", 99, "key"
+        )
+    with pytest.raises(RedisStreamDecodeError, match="expected a sequence"):
+        RedisCache._decode_stream_group_backlog({b"name": b"group"}, "group", 99, "key")
+
+
+def test_decode_pending_and_read_responses_reject_malformed_shapes():
+    from litellm.caching.redis_cache import RedisCache, RedisStreamDecodeError
+
+    with pytest.raises(RedisStreamDecodeError, match="XPENDING summary is empty"):
+        RedisCache._decode_xpending_count([])
+    with pytest.raises(RedisStreamDecodeError, match="expected an integer, got bytes"):
+        RedisCache._decode_xpending_count([b"not-a-count"])
+    with pytest.raises(RedisStreamDecodeError, match="missing message_id"):
+        RedisCache._decode_xpending_range_item({b"consumer": b"consumer"})
+    with pytest.raises(RedisStreamDecodeError, match="must contain a key and entries"):
+        RedisCache._decode_xreadgroup_response([["key"]])
+    with pytest.raises(RedisStreamDecodeError, match="expected a sequence"):
+        RedisCache._decode_xreadgroup_response({b"stream": b"entries"})
+    with pytest.raises(RedisStreamDecodeError, match="must contain a next id and entries"):
+        RedisCache._decode_xautoclaim_response([])
+    with pytest.raises(RedisStreamDecodeError, match="expected a stream id"):
+        RedisCache._decode_xautoclaim_response([b"0-0", [], [42]])
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            "WRONGTYPE Operation against a key holding the wrong kind of value",
+            "wrong_type",
+            id="wrong_type_without_error_prefix",
+        ),
+        pytest.param(
+            "ERR WRONGTYPE Operation against a key holding the wrong kind of value",
+            "wrong_type",
+            id="wrong_type_with_error_prefix",
+        ),
+        pytest.param(
+            "NOGROUP No such key 'buf:stream' or consumer group 'g' in XREADGROUP with GROUP option",
+            "missing_group",
+            id="missing_group",
+        ),
+        pytest.param(
+            "ERR unknown command 'XAUTOCLAIM', with args beginning with: 'key'",
+            "unsupported_command",
+            id="redis_6_unknown_command",
+        ),
+        pytest.param("ERR unknown subcommand 'XAUTOCLAIM'", "unsupported_command", id="unknown_subcommand"),
+        pytest.param(
+            "ERR Unknown subcommand or wrong number of arguments for 'XAUTOCLAIM'. Try XAUTOCLAIM HELP.",
+            "unsupported_command",
+            id="older_unknown_subcommand",
+        ),
+        pytest.param("ERR unsupported command 'XAUTOCLAIM'", "unsupported_command", id="unsupported_command"),
+        pytest.param("ERR payload contains unsupported bytes", "other", id="false_positive_unsupported_substring"),
+        pytest.param("ERR key name has WRONGTYPE in its payload", "other", id="false_positive_wrong_type_substring"),
+        pytest.param("ERR wrong type of argument", "other", id="false_positive_wrong_type_space"),
+        pytest.param("ERR value contains NOGROUP", "other", id="false_positive_nogroup_substring"),
+    ],
+)
+def test_classify_redis_stream_error_matches_known_prefixes_only(message, expected):
+    from redis.exceptions import ResponseError
+
+    from litellm.caching.redis_cache import classify_redis_stream_error
+
+    assert classify_redis_stream_error(ResponseError(message)).value == expected
+
+
+def test_classify_redis_stream_error_returns_other_for_non_response_errors():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import RedisStreamErrorKind, classify_redis_stream_error
+
+    assert (
+        classify_redis_stream_error(RedisConnectionError("WRONGTYPE Operation against a key"))
+        is RedisStreamErrorKind.OTHER
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_xreadgroup_raises_decode_error_for_malformed_response(monkeypatch, redis_no_ping):
+    from litellm.caching.redis_cache import RedisStreamDecodeError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache()
+    client = MagicMock()
+    client.xreadgroup = AsyncMock(return_value=[["stream-key"]])
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        with pytest.raises(RedisStreamDecodeError, match="must contain a key and entries"):
+            await redis_cache.async_xreadgroup("stream-key", "group", "consumer", count=10)
+
+
+class _StreamPipeline:
+    def __init__(self, execute_result: object) -> None:
+        self.commands: tuple[tuple[object, ...], ...] = ()
+        self.execute_kwargs: tuple[dict[str, object], ...] = ()
+        self._execute_result = execute_result
+
+    async def __aenter__(self) -> "_StreamPipeline":
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
+    def _record(self, *command: object) -> None:
+        self.commands = (*self.commands, command)
+
+    def xadd(self, name: str, fields: dict[str, str]) -> None:
+        self._record("xadd", name, tuple(fields.items()))
+
+    def xack(self, name: str, group: str, *entry_ids: str) -> None:
+        self._record("xack", name, group, *entry_ids)
+
+    def xdel(self, name: str, *entry_ids: str) -> None:
+        self._record("xdel", name, *entry_ids)
+
+    def xinfo_groups(self, name: str) -> None:
+        self._record("xinfo_groups", name)
+
+    def xlen(self, name: str) -> None:
+        self._record("xlen", name)
+
+    def smembers(self, name: str) -> None:
+        self._record("smembers", name)
+
+    def xpending(self, name: str, group: str) -> None:
+        self._record("xpending", name, group)
+
+    def rpush(self, name: str, *values: object) -> None:
+        self._record("rpush", name, *values)
+
+    def lpop(self, name: str, count: int | None = None) -> None:
+        self._record("lpop", name, count)
+
+    def xautoclaim(
+        self,
+        name: str,
+        group: str,
+        consumer: str,
+        min_idle_time: int,
+        start_id: str,
+        count: int,
+    ) -> None:
+        self._record("xautoclaim", name, group, consumer, min_idle_time, start_id, count)
+
+    def set(self, name: str, value: str, ex: int | None) -> None:
+        self._record("set", name, value, ex)
+
+    async def execute(self, **kwargs: object) -> object:
+        self.execute_kwargs = (*self.execute_kwargs, kwargs)
+        return self._execute_result
+
+
+class _StreamPipelineClient:
+    def __init__(self, pipelines: tuple[_StreamPipeline, ...]) -> None:
+        self._pipelines = pipelines
+        self.pipeline_transactions: tuple[bool, ...] = ()
+
+    def pipeline(self, transaction: bool = True) -> _StreamPipeline:
+        self.pipeline_transactions = (*self.pipeline_transactions, transaction)
+        return self._pipelines[len(self.pipeline_transactions) - 1]
+
+
+@pytest.mark.asyncio
+async def test_async_xadd_pipeline_survives_malformed_gauge_responses_after_writing(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    write_pipe = _StreamPipeline([b"1-0"])
+    gauge_pipe = _StreamPipeline([[{b"name": b"group", b"pending": b"not-an-int"}], [b"not-a-length"]])
+    client = _StreamPipelineClient((write_pipe, gauge_pipe))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_xadd_pipeline(
+            [RedisStreamAddOperation(key="stream", fields={"payload": "{}"})],
+            group="group",
+        )
+
+    assert len(outcomes) == 1
+    assert outcomes[0].error is None
+    assert outcomes[0].value is None
+    assert write_pipe.commands == (("xadd", "ns:stream", (("payload", "{}"),)),)
+    assert write_pipe.execute_kwargs == ({"raise_on_error": False},)
+    assert gauge_pipe.commands == (("xinfo_groups", "ns:stream"), ("xlen", "ns:stream"))
+    assert client.pipeline_transactions == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_async_xadd_pipeline_falls_back_to_xlen_when_group_info_is_unavailable(monkeypatch, redis_no_ping):
+    from redis.exceptions import ResponseError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    write_pipe = _StreamPipeline([b"1-0"])
+    gauge_pipe = _StreamPipeline([ResponseError("ERR unknown command 'XINFO'"), 4])
+    client = _StreamPipelineClient((write_pipe, gauge_pipe))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_xadd_pipeline(
+            [RedisStreamAddOperation(key="stream", fields={"payload": "{}"})],
+            group="group",
+        )
+
+    assert outcomes[0].error is None
+    assert outcomes[0].value == 4
+
+
+@pytest.mark.asyncio
+async def test_async_xadd_pipeline_reports_failed_write_command_in_its_outcome(monkeypatch, redis_no_ping):
+    from redis.exceptions import ResponseError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    write_pipe = _StreamPipeline([ResponseError("WRONGTYPE Operation against a key")])
+    gauge_pipe = _StreamPipeline([])
+    client = _StreamPipelineClient((write_pipe, gauge_pipe))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_xadd_pipeline(
+            [RedisStreamAddOperation(key="stream", fields={"payload": "{}"})],
+            group="group",
+        )
+
+    assert len(outcomes) == 1
+    assert isinstance(outcomes[0].error, ResponseError)
+    assert outcomes[0].value is None
+
+
+@pytest.mark.asyncio
+async def test_async_replace_stream_entries_raises_for_malformed_response(monkeypatch, redis_no_ping):
+    from litellm.caching.redis_cache import RedisStreamDecodeError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    pipe = _StreamPipeline(42)
+    client = _StreamPipelineClient((pipe,))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        with pytest.raises(RedisStreamDecodeError, match="expected a sequence"):
+            await redis_cache.async_replace_stream_entries("stream", "group", ("1-0", "2-0"), "{}")
+
+    assert pipe.commands == (
+        ("xadd", "ns:stream", (("payload", "{}"),)),
+        ("xack", "ns:stream", "group", "1-0", "2-0"),
+        ("xdel", "ns:stream", "1-0", "2-0"),
+    )
+    assert client.pipeline_transactions == (True,)
+
+
+@pytest.mark.asyncio
+async def test_async_get_stream_drain_metadata_returns_decode_error_per_key(monkeypatch, redis_no_ping):
+    from litellm.caching.redis_cache import RedisStreamDecodeError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    pipe = _StreamPipeline([[b"1-0"], {b"pending": b"not-an-int"}])
+    client = _StreamPipelineClient((pipe,))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_get_stream_drain_metadata(["stream"], "group")
+
+    assert len(outcomes) == 1
+    assert isinstance(outcomes[0], RedisStreamDecodeError)
+    assert pipe.commands == (
+        ("smembers", "ns:stream:committed"),
+        ("xpending", "ns:stream", "group"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_rpush_pipeline_reports_each_command_outcome(monkeypatch, redis_no_ping):
+    from redis.exceptions import ResponseError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    pipe = _StreamPipeline([2, ResponseError("WRONGTYPE Operation against a key")])
+    client = _StreamPipelineClient((pipe,))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_rpush_pipeline(
+            rpush_list=[
+                {"key": "good", "values": ["a"]},
+                {"key": "bad", "values": ["b"]},
+            ]
+        )
+
+    assert len(outcomes) == 2
+    assert outcomes[0].error is None
+    assert outcomes[0].value == 2
+    assert outcomes[1].value is None
+    assert isinstance(outcomes[1].error, ResponseError)
+    assert pipe.commands == (("rpush", "ns:good", "a"), ("rpush", "ns:bad", "b"))
+    assert pipe.execute_kwargs == ({"raise_on_error": False},)
+
+
+@pytest.mark.asyncio
+async def test_async_lpop_pipeline_reports_each_command_outcome(monkeypatch, redis_no_ping):
+    from redis.exceptions import ResponseError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    pipe = _StreamPipeline([[b"a"], ResponseError("WRONGTYPE Operation against a key")])
+    client = _StreamPipelineClient((pipe,))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_lpop_pipeline(
+            lpop_list=[{"key": "good", "count": 1}, {"key": "bad", "count": 1}]
+        )
+
+    assert len(outcomes) == 2
+    assert outcomes[0].error is None
+    assert outcomes[0].value == ["a"]
+    assert outcomes[1].value is None
+    assert isinstance(outcomes[1].error, ResponseError)
+    assert pipe.commands == (("lpop", "ns:good", 1), ("lpop", "ns:bad", 1))
+    assert pipe.execute_kwargs == ({"raise_on_error": False},)
+
+
+@pytest.mark.asyncio
+async def test_async_xadd_pipeline_reports_mixed_write_outcomes(monkeypatch, redis_no_ping):
+    from redis.exceptions import ResponseError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    write_pipe = _StreamPipeline([b"1-0", ResponseError("WRONGTYPE Operation against a key")])
+    gauge_pipe = _StreamPipeline([[{b"name": b"group", b"pending": b"2", b"lag": b"1"}], 5])
+    client = _StreamPipelineClient((write_pipe, gauge_pipe))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_xadd_pipeline(
+            [
+                RedisStreamAddOperation(key="good", fields={"payload": "{}"}),
+                RedisStreamAddOperation(key="bad", fields={"payload": "{}"}),
+            ],
+            group="group",
+        )
+
+    assert len(outcomes) == 2
+    assert outcomes[0].error is None
+    assert outcomes[0].value == 3
+    assert outcomes[1].value is None
+    assert isinstance(outcomes[1].error, ResponseError)
+    assert gauge_pipe.commands == (("xinfo_groups", "ns:good"), ("xlen", "ns:good"))
+
+
+@pytest.mark.asyncio
+async def test_async_xadd_pipeline_raises_for_malformed_write_response(monkeypatch, redis_no_ping):
+    from litellm.caching.redis_cache import RedisStreamDecodeError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    write_pipe = _StreamPipeline([])
+    client = _StreamPipelineClient((write_pipe,))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        with pytest.raises(RedisStreamDecodeError, match="XADD pipeline returned 0 results for 1 commands"):
+            await redis_cache.async_xadd_pipeline(
+                [RedisStreamAddOperation(key="stream", fields={"payload": "{}"})],
+                group="group",
+            )
+
+
+@pytest.mark.asyncio
+async def test_async_xadd_pipeline_reports_unknown_backlog_when_gauge_pipeline_response_is_short(
+    monkeypatch, redis_no_ping
+):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    write_pipe = _StreamPipeline([b"1-0"])
+    gauge_pipe = _StreamPipeline([])
+    client = _StreamPipelineClient((write_pipe, gauge_pipe))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_xadd_pipeline(
+            [RedisStreamAddOperation(key="stream", fields={"payload": "{}"})],
+            group="group",
+        )
+
+    assert outcomes[0].error is None
+    assert outcomes[0].value is None
+
+
+def test_decode_stream_messages_isolates_malformed_entries(caplog):
+    from litellm.caching.redis_cache import RedisCache
+
+    with caplog.at_level("ERROR"):
+        result = RedisCache._decode_xreadgroup_response(
+            [
+                [
+                    b"stream",
+                    [
+                        (b"1-0", {b"payload": b"healthy"}),
+                        (b"2-0", {b"unexpected": b"not-a-payload"}),
+                        (b"3-0", None),
+                    ],
+                ]
+            ]
+        )
+
+    assert [entry.entry_id for entry in result.entries] == ["1-0"]
+    assert result.entries[0].payload == "healthy"
+    assert result.deleted_entry_ids == ("3-0",)
+    assert result.malformed_entry_ids == ("2-0",)
+    assert any("malformed XREADGROUP stream entry 2-0" in record.message for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_async_xautoclaim_pipeline_passes_start_cursor_and_returns_next_cursor(monkeypatch, redis_no_ping):
+    from litellm.caching.redis_cache import RedisStreamClaimRequest, RedisStreamReadResult
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    pipe = _StreamPipeline(([b"5-0", [[b"1-0", {b"payload": b"{}"}]], []],))
+    client = _StreamPipelineClient((pipe,))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        outcomes = await redis_cache.async_xautoclaim_pipeline(
+            [
+                RedisStreamClaimRequest(
+                    key="stream",
+                    group="group",
+                    consumer="consumer",
+                    min_idle_ms=0,
+                    count=2,
+                    start_id="3-0",
+                )
+            ]
+        )
+
+    assert len(outcomes) == 1
+    assert isinstance(outcomes[0], RedisStreamReadResult)
+    assert outcomes[0].next_claim_cursor == "5-0"
+    assert [entry.entry_id for entry in outcomes[0].entries] == ["1-0"]
+    assert pipe.commands == (("xautoclaim", "ns:stream", "group", "consumer", 0, "3-0", 2),)
+
+
+@pytest.mark.asyncio
+async def test_async_xpending_ids_uses_exclusive_start_cursor(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    client = MagicMock(spec=["xpending_range"])
+    client.xpending_range = AsyncMock(return_value=[{b"message_id": b"2-0"}])
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        ids = await redis_cache.async_xpending_ids("stream", "group", 2, start_id="(1-0)")
+
+    assert ids == ("2-0",)
+    client.xpending_range.assert_awaited_once_with("ns:stream", "group", min="(1-0)", max="+", count=2)
+
+
+@pytest.mark.asyncio
+async def test_swallowed_stale_failure_during_recovery_probe_cannot_reopen_it():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import (
+        RedisCircuitBreaker,
+        _record_swallowed_redis_failure,
+        _run_under_circuit_breaker,
+    )
+
+    breaker = RedisCircuitBreaker(failure_threshold=3, recovery_timeout=60)
+    stale_started = asyncio.Event()
+    stale_release = asyncio.Event()
+
+    async def stale_swallowed_call() -> str:
+        stale_started.set()
+        await stale_release.wait()
+        try:
+            raise RedisConnectionError("redis unreachable")
+        except RedisConnectionError as e:
+            _record_swallowed_redis_failure(breaker, e)
+            return "swallowed"
+
+    stale_task = asyncio.ensure_future(_run_under_circuit_breaker(breaker, "stale", stale_swallowed_call))
+    await asyncio.wait_for(stale_started.wait(), timeout=5)
+    for _ in range(3):
+        breaker.record_failure()
+    assert breaker._state == breaker.OPEN
+    breaker._opened_at = time.time() - 9999
+    probe_started = asyncio.Event()
+    probe_release = asyncio.Event()
+
+    async def probe_call() -> str:
+        probe_started.set()
+        await probe_release.wait()
+        return "probe"
+
+    probe_task = asyncio.ensure_future(_run_under_circuit_breaker(breaker, "probe", probe_call))
+    await asyncio.wait_for(probe_started.wait(), timeout=5)
+    assert breaker._state == breaker.HALF_OPEN
+    failures_before = breaker._failure_count
+    opened_at = breaker._opened_at
+
+    stale_release.set()
+    assert await stale_task == "swallowed"
+
+    assert breaker._state == breaker.HALF_OPEN
+    assert breaker._failure_count == failures_before
+    assert breaker._opened_at == opened_at
+    probe_release.set()
+    assert await probe_task == "probe"
+    assert breaker._state == breaker.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_async_raw_mget_uses_namespace_and_cluster_mget_nonatomic(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    client = MagicMock()
+    client.mget_nonatomic = AsyncMock(return_value=[b"v"])
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        values = await redis_cache.async_raw_mget(("a", "ns:b"))
+
+    assert values == [b"v"]
+    client.mget_nonatomic.assert_awaited_once_with(keys=("ns:a", "ns:b"))
+    client.mget.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_raw_mget_uses_mget_when_cluster_method_absent(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    client = MagicMock(spec=["mget"])
+    client.mget = AsyncMock(return_value=[None])
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        values = await redis_cache.async_raw_mget(("a",))
+
+    assert values == [None]
+    client.mget.assert_awaited_once_with(keys=("ns:a",))
+
+
+@pytest.mark.asyncio
+async def test_async_raw_mget_propagates_backend_error_and_opens_breaker(monkeypatch, redis_no_ping):
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import RedisCircuitBreaker
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    redis_cache._circuit_breaker = RedisCircuitBreaker(failure_threshold=1, recovery_timeout=60)
+    client = MagicMock(spec=["mget"])
+    client.mget = AsyncMock(side_effect=RedisConnectionError("redis unreachable"))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        with pytest.raises(RedisConnectionError):
+            await redis_cache.async_raw_mget(("a",))
+        with pytest.raises(RedisCircuitBreakerOpenError):
+            await redis_cache.async_raw_mget(("a",))
+
+    assert client.mget.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_async_raw_set_pipeline_namespaces_entries_and_raises_failed_command(monkeypatch, redis_no_ping):
+    from redis.exceptions import ResponseError
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    pipe = _StreamPipeline([True, ResponseError("WRONGTYPE Operation against a key")])
+    client = _StreamPipelineClient((pipe,))
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        with pytest.raises(ResponseError, match="WRONGTYPE"):
+            await redis_cache.async_raw_set_pipeline((("a", "v1", 60), ("b", "v2", 30)))
+
+    assert pipe.commands == (("set", "ns:a", "v1", 60), ("set", "ns:b", "v2", 30))
+    assert pipe.execute_kwargs == ({"raise_on_error": False},)
+    assert client.pipeline_transactions == (False,)
+
+
+@pytest.mark.asyncio
+async def test_async_raw_set_pipeline_raises_breaker_open_without_touching_redis(monkeypatch, redis_no_ping):
+    from litellm.caching.redis_cache import RedisCircuitBreaker
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    breaker = RedisCircuitBreaker(failure_threshold=1, recovery_timeout=60)
+    breaker.record_failure()
+    redis_cache._circuit_breaker = breaker
+    client = MagicMock()
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        with pytest.raises(RedisCircuitBreakerOpenError):
+            await redis_cache.async_raw_set_pipeline((("a", "v", 60),))
+
+    client.pipeline.assert_not_called()

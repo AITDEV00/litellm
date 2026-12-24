@@ -158,16 +158,23 @@ class CatalogSnapshots:
         if is_collector_job_role():
             return _snapshot(self.manager, self._database_identity)
         if prisma_client is None:
+            await self._retry_deferred_openapi_if_due()
             return _snapshot(self.manager, self._database_identity)
         from litellm.proxy.proxy_server import should_load_db_object
 
         if not should_load_db_object("mcp"):
+            await self._retry_deferred_openapi_if_due()
             return _snapshot(self.manager, self._database_identity)
         from litellm.proxy._experimental.mcp_server.db import get_mcp_catalog_revision
 
         try:
             revision: Final = await get_mcp_catalog_revision(prisma_client)
-            if revision is not None and revision == self._applied_revision and self._shared_snapshot is not None:
+            if (
+                revision is not None
+                and revision == self._applied_revision
+                and self._shared_snapshot is not None
+                and not self.manager.has_due_deferred_openapi_registrations()
+            ):
                 return self._shared_snapshot
             self._arrival_ticket += 1
             arrival: Final = self._arrival_ticket
@@ -179,6 +186,16 @@ class CatalogSnapshots:
                 return self._shared_snapshot
         except Exception as exc:
             raise HTTPException(status_code=503, detail="MCP server configuration could not be refreshed") from exc
+
+    async def _retry_deferred_openapi_if_due(self) -> None:
+        if not self.manager.has_due_deferred_openapi_registrations():
+            return
+        async with self._refresh_lock:
+            if not self.manager.has_due_deferred_openapi_registrations():
+                return
+            settled: Final = await self.manager.retry_deferred_openapi_tools(initialize_mapping=False)
+            if not settled:
+                verbose_logger.debug("OpenAPI tool registration remains deferred after access-driven retry")
 
     async def list(self) -> Mapping[str, MCPServer]:
         async with self.operation() as snapshot:
@@ -505,6 +522,7 @@ class CatalogSnapshots:
         # Assign short prefixes against the full candidate set without
         # publishing the staged registry to concurrent callers.
         registered_registry: Final[dict[str, MCPServer]] = {}
+        attempted_openapi_server_ids: set[str] = set()  # mutable-ok: per-reload attempt journal
         for server_id, new_server in new_registry.items():
             try:
                 if new_server is not previous_registry.get(server_id):
@@ -515,10 +533,17 @@ class CatalogSnapshots:
                 if new_server is not previous_registry.get(server_id):
                     if previous_server := previous_registry.get(server_id):
                         self.manager.remove_server_tool_routing(previous_server)
-                    await self.manager.maybe_register_openapi_tools(new_server, initialize_mapping=False)
+                    self.manager.clear_deferred_openapi_registration(new_server.server_id)
+                    attempted_openapi_server_ids.add(server_id)
+                    if not await self.manager.maybe_register_openapi_tools(new_server, initialize_mapping=False):
+                        verbose_logger.info(
+                            "OpenAPI tool registration deferred for server %s; will retry on catalog access",
+                            new_server.server_id,
+                        )
                 registered_registry[server_id] = new_server
             except Exception as e:
                 self.manager.remove_server_tool_routing(new_server)
+                self.manager.clear_deferred_openapi_registration(new_server.server_id)
                 verbose_logger.exception(
                     "Skipping MCP server %s (%s) during DB reload: %s",
                     new_server.server_id,
@@ -530,6 +555,7 @@ class CatalogSnapshots:
         for registry_key in dropped_registry_keys:
             self.manager.remove_server_tool_routing(previous_registry[registry_key])
             self.manager.invalidate_oauth_discovery_state(previous_registry[registry_key].server_id)
+            self.manager.clear_deferred_openapi_registration(previous_registry[registry_key].server_id)
 
         for server_id in previous_registry.keys() | registered_registry.keys():
             if previous_registry.get(server_id) != registered_registry.get(server_id):
@@ -537,6 +563,11 @@ class CatalogSnapshots:
                 self.manager.invalidate_oauth_discovery_state(server_id)
         self._database_identity = database_identity
         self.manager.registry = registered_registry
+        settled: Final = await self.manager.retry_deferred_openapi_tools(
+            initialize_mapping=False, skip_server_ids=frozenset(attempted_openapi_server_ids)
+        )
+        if not settled:
+            verbose_logger.debug("OpenAPI tool registration remains deferred after catalog refresh")
         if not reuse_unchanged:
             self.manager.clear_initialize_instructions()
         warn_on_shared_identifier_prefixes(registered_registry.values())

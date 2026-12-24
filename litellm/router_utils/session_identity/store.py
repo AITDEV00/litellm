@@ -6,15 +6,18 @@ pod's stale "this hash does not exist" answer hide another pod's fresh teach.
 Without Redis the DualCache degrades to per-pod in-memory. No local backfill:
 with Redis attached every lookup goes to Redis, so a backfilled value is never read.
 
-When a raw async Redis client is available, lookups issue MGET through it
-directly, bypassing the service-logged cache helper while keeping the same
-128-key reverse windows and falling back to the cache reader otherwise. Both
-that MGET and the authoritative write pipeline run under the RedisCache circuit
-breaker, so an open breaker skips the network call and fails open.
+Lookups use RedisCache's public guarded raw MGET path when the backend offers
+it, bypassing the service-logged cache helper while keeping the same 128-key
+reverse windows. The public raw pipeline path is likewise used for
+authoritative writes. Both are namespace-, cluster-, and circuit-breaker-guarded
+by RedisCache; breaker-open and backend failures raise, which this store maps
+to an explicit ``unavailable`` lookup result (or a failed teach) rather than a
+cache miss, so callers never synthesize over uncertain reads. Test doubles and
+non-Redis caches fall back to the typed cache reader.
 
-Keys and records carry the lineage format version and chunk size, and lookups
-can also read the unversioned keys written by a pre-versioning pod during a
-rolling deploy.
+Keys and records carry the lineage format version and chunk size. Legacy
+unversioned keys written by a pre-versioning pod are read only when the
+resolver's ``legacy_dual_read`` rollout flag is enabled.
 
 Lookups search the chain newest-to-oldest in ``_LOOKUP_BATCH`` windows, so a
 normal continuation is one small MGET rather than a full-history one. Writes are
@@ -26,22 +29,24 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, TypeVar, cast
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
 import meteorjson
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.caching.redis_cache import (
-    RedisCache,
-    RedisCircuitBreaker,
-    RedisCircuitBreakerOpenError,
-    _run_under_circuit_breaker,  # pyright: ignore[reportPrivateUsage]  # same health signal as every RedisCache method
-)
+from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import SESSION_IDENTITY_CACHE_KEY_PREFIX
 from litellm.router_utils.session_identity.config import DEFAULT_CHUNK_SIZE_BYTES
-from litellm.router_utils.session_identity.lineage import LINEAGE_FORMAT_VERSION, LineageMatch
+from litellm.router_utils.session_identity.lineage import (
+    LINEAGE_FORMAT_VERSION,
+    LineageLookupHit,
+    LineageLookupMiss,
+    LineageLookupResult,
+    LineageLookupUnavailable,
+    LineageMatch,
+)
 from litellm.router_utils.session_identity.views import (
     CacheBatchResult,
     LineageCacheReader,
@@ -56,9 +61,8 @@ verbose_logger: Final = logging.getLogger("litellm")
 _DEFAULT_TTL: Final = 86_400  # 24h idle, aligned with deployment_affinity_ttl_seconds
 _LOOKUP_BATCH: Final = 128  # reverse-search window
 
-_T: Final = TypeVar("_T")
-
 WriteEntry: TypeAlias = tuple[str, object, str]
+RawWriteEntry: TypeAlias = tuple[str, str, int]
 
 
 class _LineageRecordV2(TypedDict):
@@ -73,27 +77,17 @@ class _LineageRecordV2(TypedDict):
 _LINEAGE_RECORD_ADAPTER: Final = TypeAdapter(_LineageRecordV2)
 
 
-class _AsyncPipeline(Protocol):
-    async def __aenter__(self) -> _AsyncPipeline: ...
-
-    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None: ...
-
-    def set(self, name: str, value: str, ex: int) -> object: ...
-
-    async def execute(self) -> Sequence[object]: ...
+@runtime_checkable
+class _RawRedisReader(Protocol):
+    async def async_raw_mget(self, keys: Sequence[str]) -> Sequence[object] | None: ...
 
 
-class _AsyncRedisClient(Protocol):
-    def pipeline(self, transaction: bool = True) -> _AsyncPipeline: ...
-
-    async def mget(self, keys: Sequence[str]) -> Sequence[object] | None: ...
+@runtime_checkable
+class _RawRedisWriter(Protocol):
+    async def async_raw_set_pipeline(self, entries: Sequence[RawWriteEntry]) -> None: ...
 
 
 class _RedisBackend(Protocol):
-    def init_async_client(self) -> _AsyncRedisClient: ...
-
-    def check_and_fix_namespace(self, key: str) -> str: ...
-
     async def async_batch_get_cache(self, cache_keys: Sequence[str]) -> CacheBatchResult: ...
 
 
@@ -122,15 +116,16 @@ class SessionIdentityStore:
                 "_RedisBackend | None", cache.redis_cache
             )
         )
+        self._raw_redis_reader: Final[_RawRedisReader | None] = (
+            self._redis if isinstance(self._redis, _RawRedisReader) else None
+        )
+        self._raw_redis_writer: Final[_RawRedisWriter | None] = (
+            self._redis if isinstance(self._redis, _RawRedisWriter) else None
+        )
         self._memory: Final[_MemoryBackend | None] = (
             cast(  # cast-ok: runtime-injected cache backend narrowed by the protocol
                 "_MemoryBackend | None", cache.in_memory_cache
             )
-        )
-        self._breaker: Final[RedisCircuitBreaker | None] = (
-            self._redis._circuit_breaker  # pyright: ignore[reportPrivateUsage]  # same breaker RedisCache's own methods use
-            if isinstance(self._redis, RedisCache)
-            else None
         )
         self.ttl_seconds = ttl_seconds
         self.chunk_size_bytes = chunk_size_bytes
@@ -158,67 +153,18 @@ class SessionIdentityStore:
     def _reader(self) -> LineageCacheReader | None:
         return self._redis if self._redis is not None else self._memory
 
-    async def _under_breaker(self, name: str, call: Callable[[], Awaitable[_T]]) -> _T:
-        breaker: Final = self._breaker
-        if breaker is None:
-            return await call()
-        return await _run_under_circuit_breaker(breaker, name, call)
-
-    def _raw_mget_client(self) -> _AsyncRedisClient | None:
-        redis_cache: Final = self._redis
-        if redis_cache is None:
-            return None
-        try:
-            init_client: Final = redis_cache.init_async_client
-            check_namespace: Final = redis_cache.check_and_fix_namespace
-        except AttributeError:  # test doubles may not expose the raw client path
-            return None
-        if not callable(init_client) or not callable(check_namespace):
-            return None
-        try:
-            client: Final = init_client()
-        except Exception:  # noqa: BLE001  # fall back to the cache reader path
-            return None
-        if not callable(getattr(client, "mget", None)) and not callable(getattr(client, "mget_nonatomic", None)):
-            return None
-        return client
-
-    @staticmethod
-    async def _raw_mget(client: _AsyncRedisClient, keys: Sequence[str]) -> Sequence[object] | None:
-        cluster_mget: Final = getattr(client, "mget_nonatomic", None)
-        if callable(cluster_mget):
-            return await cast(  # cast-ok: cluster client mget_nonatomic is looked up dynamically
-                "Callable[..., Awaitable[Sequence[object] | None]]", cluster_mget
-            )(keys=keys)
-        return await client.mget(keys=keys)
-
-    async def _write_redis(self, cache_list: tuple[WriteEntry, ...]) -> None:
-        redis_cache: Final = self._redis
-        if redis_cache is None:
-            raise RuntimeError("session_identity: no redis backend to teach to")
-        client: Final = redis_cache.init_async_client()
-        async with client.pipeline(transaction=False) as pipe:
-            for key, _value, serialized_value in cache_list:
-                # match the read path: RedisCache applies its namespace to
-                # reads, so writes must too or teach/lookup disagree on keys.
-                pipe.set(
-                    name=redis_cache.check_and_fix_namespace(key=key),
-                    value=serialized_value,
-                    ex=self.ttl_seconds,
-                )
-            results: Final = await pipe.execute()
-        for r in results:
-            if isinstance(r, Exception):
-                raise r
-
     async def _write(self, cache_list: tuple[WriteEntry, ...]) -> None:
         """Persist ``cache_list`` to the active backend, raising on failure.
 
         Redis: raw client pipeline under the cache's circuit breaker, raising on
         any per-command error. In-memory: its own pipeline, which propagates.
         Either path surfaces failure, unlike the DualCache wrapper."""
-        if self._redis is not None:
-            await self._under_breaker("session_identity_write", lambda: self._write_redis(cache_list))
+        raw_writer: Final = self._raw_redis_writer
+        if raw_writer is not None:
+            entries: Final = tuple((key, serialized, self.ttl_seconds) for key, _value, serialized in cache_list)
+            await raw_writer.async_raw_set_pipeline(entries=entries)
+        elif self._redis is not None:
+            raise RuntimeError("session_identity: redis backend cannot persist lineage without raw pipeline API")
         elif self._memory is not None:
             await self._memory.async_set_cache_pipeline(
                 cache_list=[(key, value) for key, value, _serialized in cache_list], ttl=self.ttl_seconds
@@ -238,22 +184,18 @@ class SessionIdentityStore:
 
     async def _lookup_with_prefix(
         self, chain: tuple[bytes, ...], prefix: str, reader: LineageCacheReader | None = None, *, legacy: bool = False
-    ) -> LineageMatch | None:
+    ) -> LineageLookupResult:
         active_reader: Final = reader if reader is not None else self._reader()
         if active_reader is None or not chain:
-            return None
-        raw_client: Final = self._raw_mget_client()
-        redis_cache: Final = self._redis
+            return LineageLookupMiss()
+        raw_reader: Final = self._raw_redis_reader
         total: Final = len(chain)
         for hi in range(total, 0, -_LOOKUP_BATCH):
             lo = max(0, hi - _LOOKUP_BATCH)
             keys = [self._key_for_prefix(prefix, node.hex()) for node in reversed(chain[lo:hi])]
             try:
-                if raw_client is not None and redis_cache is not None:
-                    fixed_keys = [redis_cache.check_and_fix_namespace(key=key) for key in keys]
-                    raw_values = await self._under_breaker(
-                        "session_identity_mget", lambda: self._raw_mget(raw_client, fixed_keys)
-                    )
+                if raw_reader is not None:
+                    raw_values = await raw_reader.async_raw_mget(keys=keys)
                     values = list(raw_values) if raw_values is not None else []
                 else:
                     raw = await active_reader.async_batch_get_cache(keys)
@@ -261,10 +203,10 @@ class SessionIdentityStore:
                         continue
                     values = [raw.get(k) for k in keys] if isinstance(raw, Mapping) else list(raw)
             except RedisCircuitBreakerOpenError:
-                return None
-            except Exception as e:  # noqa: BLE001  # fail-open: a cache miss routes normally
+                return LineageLookupUnavailable(reason="breaker_open")
+            except Exception as e:  # noqa: BLE001  # model the failure; callers must not treat it as a miss
                 verbose_logger.warning("session_identity: lineage lookup failed: %s", e)
-                return None
+                return LineageLookupUnavailable(reason="lookup_error")
             if not values:
                 continue
             # Redis returns a Mapping keyed by key; in-memory returns a positional list.
@@ -275,25 +217,27 @@ class SessionIdentityStore:
                 if record is None:
                     continue
                 matched = hi - offset  # offset 0 is the deepest node in this window
-                return LineageMatch(
-                    session_id=record["session_id"], matched_depth=matched, taught_chain_len=record["chain_len"]
+                return LineageLookupHit(
+                    match=LineageMatch(
+                        session_id=record["session_id"], matched_depth=matched, taught_chain_len=record["chain_len"]
+                    )
                 )
-        return None
+        return LineageLookupMiss()
 
-    async def lookup(self, chain: tuple[bytes, ...], model_group: str, scope: str) -> LineageMatch | None:
+    async def lookup(self, chain: tuple[bytes, ...], model_group: str, scope: str) -> LineageLookupResult:
         reader: Final = self._reader()
         if reader is None or not chain:
-            return None
+            return LineageLookupMiss()
         namespace: Final = self._namespace_hash(model_group, scope)
         prefix: Final = self._versioned_key_prefix(namespace, self.chunk_size_bytes)
         return await self._lookup_with_prefix(chain, prefix, reader)
 
-    async def lookup_legacy(self, chain: tuple[bytes, ...], model_group: str, scope: str) -> LineageMatch | None:
+    async def lookup_legacy(self, chain: tuple[bytes, ...], model_group: str, scope: str) -> LineageLookupResult:
         """Read lineage written by a pre-versioning pod under the unversioned key
         prefix. The caller builds ``chain`` with the legacy chunk size."""
         reader: Final = self._reader()
         if reader is None or not chain:
-            return None
+            return LineageLookupMiss()
         namespace: Final = self._namespace_hash(model_group, scope)
         prefix: Final = self._legacy_key_prefix(namespace)
         return await self._lookup_with_prefix(chain, prefix, reader, legacy=True)
@@ -344,13 +288,22 @@ class SessionIdentityStore:
 
         Looks up existing lineage once. Same id + append-only continuation writes
         only the appended suffix; an exact repeat refreshes the deepest node's
-        TTL. A different id, a fork/compaction, or no match rewrites the full
-        chain under the authoritative id (it supersedes any prior lineage)."""
+        TTL. A different id, a fork/compaction, or a clean miss rewrites the full
+        chain under the authoritative id (it supersedes any prior lineage). An
+        unavailable lookup writes nothing, so an uncertain read can never
+        overwrite existing lineage."""
         if not chain:
             return True
         namespace: Final = self._namespace_hash(model_group, scope)
         prefix: Final = self._versioned_key_prefix(namespace, self.chunk_size_bytes)
-        match: Final = await self._lookup_with_prefix(chain, prefix)
+        lookup_result: Final = await self._lookup_with_prefix(chain, prefix)
+        if isinstance(lookup_result, LineageLookupUnavailable):
+            verbose_logger.warning(
+                "session_identity: authoritative teach skipped; lineage lookup unavailable (%s)",
+                lookup_result.reason,
+            )
+            return False
+        match: Final = lookup_result.match if isinstance(lookup_result, LineageLookupHit) else None
         start_index = 0  # rebind-ok: narrowed to the continuation suffix when one is found
         if match is not None and match.session_id == session_id and match.is_continuation():
             start_index = match.matched_depth  # rebind-ok: narrowed to the continuation suffix

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import json
 import subprocess
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
@@ -111,25 +114,38 @@ def selector_terms(document: dict) -> tuple[tuple[str, str, tuple[str, ...]], ..
     return tuple(sorted(set(terms)))
 
 
+_SUPPORTED_SELECTOR_OPERATORS: Final = frozenset({"In", "Equals", "NotIn", "NotEquals", "Exists", "DoesNotExist"})
+
+
 def selector_labels(document: dict) -> tuple[str, ...]:
     values = {
         value
         for _key, operator, term_values in selector_terms(document)
-        if operator in ("In", "Equals")
+        if operator in ("In", "Equals", "NotIn", "NotEquals")
         for value in term_values
     }
     return tuple(sorted(values))
 
 
 def selector_targets_label(document: dict, key: str, value: str) -> bool:
-    for term_key, operator, values in selector_terms(document):
-        if term_key != key:
-            continue
-        if operator in ("In", "Equals") and value in values:
-            return True
-        if operator == "Exists":
-            return True
-    return False
+    """Whether a pod labeled ``key=value`` satisfies the selector's requirements for ``key``.
+
+    Unknown selector operators raise instead of being ignored: an operator this
+    helper does not understand could hide a selector that matches prod pods.
+    """
+    terms = tuple(term for term in selector_terms(document) if term[0] == key)
+    if not terms:
+        return False
+    for _term_key, operator, values in terms:
+        if operator not in _SUPPORTED_SELECTOR_OPERATORS:
+            raise ValueError(f"unsupported label selector operator: {operator!r}")
+        if operator in ("In", "Equals") and value not in values:
+            return False
+        if operator in ("NotIn", "NotEquals") and value in values:
+            return False
+        if operator == "DoesNotExist":
+            return False
+    return True
 
 
 def load_yaml_documents(path: Path) -> list[dict]:
@@ -149,3 +165,39 @@ def exec_command_script(probe_or_command: list[str]) -> str:
     assert probe_or_command[0] in ("python3", "python"), probe_or_command
     assert probe_or_command[1] == "-c", probe_or_command
     return "\n".join(probe_or_command[2:])
+
+
+def worker_status_path(state_dir: Path, pid: int) -> Path:
+    return state_dir / f"worker-{pid}.done"
+
+
+def proc_start_time(pid: int) -> int | None:
+    try:
+        stat_fields: Final = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(stat_fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def write_worker_status(state_dir: Path, pid: int, *, start_time: int | None = None) -> Path:
+    path: Final = worker_status_path(state_dir, pid)
+    path.write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "start_time": proc_start_time(pid) if start_time is None else start_time,
+                "drained_requests": 0,
+                "timed_out": False,
+                "elapsed_seconds": 0.0,
+            }
+        )
+    )
+    return path
+
+
+def wait_until(predicate: Callable[[], bool], *, timeout: float, message: str) -> None:
+    deadline: Final = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(message)
+        time.sleep(0.02)

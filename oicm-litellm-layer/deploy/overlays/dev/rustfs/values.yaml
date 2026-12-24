@@ -3,6 +3,9 @@
 # buckets. The base carries the prod values, the same way the gateway base
 # carries the prod master key. A strategic merge patch only replaces the
 # fields listed here; everything else comes from the base.
+#
+# The Job patch belongs to deploy/overlays/dev/rustfs-bootstrap/values.yaml now
+# that the bootstrap Job lives outside the gateway overlay.
 ---
 apiVersion: v1
 kind: Secret
@@ -41,18 +44,3 @@ data:
       mc mb --ignore-existing "rustfs/$bucket"
     done
     mc ls rustfs
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: litellm-rustfs-bootstrap
-  namespace: adeo-litellm
-spec:
-  template:
-    spec:
-      containers:
-        - name: mc
-          env:
-            # Point at the DEV store, not the base's prod service name.
-            - name: RUSTFS_ENDPOINT_URL
-              value: "http://rustfs-dev.adeo-litellm.svc.cluster.local:9000"

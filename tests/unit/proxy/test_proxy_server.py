@@ -320,6 +320,38 @@ async def test_shutdown_commits_queued_spend_before_waiting_on_agents_rows_and_k
     assert seen_by_drain[0] == (pytest.approx(26 - GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS), ("key spend",))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("elapsed", "expected_timeout"),
+    [(0.0, 10.0), (18.0, 2.0), (25.0, 0.0), (40.0, 0.0)],
+)
+async def test_shutdown_caps_failure_spend_logger_close_timeout_to_remaining_budget(
+    monkeypatch: pytest.MonkeyPatch, elapsed: float, expected_timeout: float
+) -> None:
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "30")
+    GracefulShutdownManager.start_shutdown()
+    started: Final = GracefulShutdownManager._shutdown_started_at
+    assert started is not None
+    seen_timeouts: list[float] = []
+
+    async def close_failure_loggers(timeout: float) -> None:
+        seen_timeouts.append(timeout)
+
+    try:
+        await litellm.proxy.proxy_server._flush_spend_around_agents_rows_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+            flush_spend=AsyncMock(),
+            clock=lambda: started + elapsed,
+            drain_deferred_rows=AsyncMock(),
+            close_failure_loggers=close_failure_loggers,
+        )
+    finally:
+        GracefulShutdownManager.reset()
+
+    assert seen_timeouts == [pytest.approx(expected_timeout)]
+
+
 token = MASTER_KEY
 
 headers = {"Authorization": f"Bearer {token}"}

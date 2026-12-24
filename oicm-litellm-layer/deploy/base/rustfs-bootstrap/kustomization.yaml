@@ -1,0 +1,12 @@
+# Separate from deploy/base/rustfs on purpose: the bootstrap Job mutates buckets
+# and must never be created as a side effect of a routine gateway overlay apply.
+# Required order: apply the main overlay first (it creates the
+# litellm-rustfs-bootstrap ConfigMap and litellm-rustfs-credentials Secret the
+# Job references), then apply deploy/overlays/<env>/rustfs-bootstrap only
+# through scripts/guarded_apply.py --target bootstrap after the explicit prod
+# approval recorded in the release plan.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - job.yaml

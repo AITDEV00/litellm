@@ -1,0 +1,15 @@
+# Dev rustfs bucket bootstrap, separate from the dev gateway overlay so a
+# routine dev apply cannot create the Job. Apply deploy/overlays/dev first so
+# the referenced dev ConfigMap and Secret exist, then apply this overlay through
+# `python3 scripts/guarded_apply.py dev --target bootstrap`. The suffix and
+# patches point every reference at dev's own config, credentials, and store.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../../base/rustfs-bootstrap
+
+nameSuffix: -dev
+
+patches:
+  - path: values.yaml

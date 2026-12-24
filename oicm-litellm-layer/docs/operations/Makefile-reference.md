@@ -212,24 +212,28 @@ One primitive per object group and environment, so a rollout touches only what
 it is meant to:
 
 ```bash
-make dev-controller    # apply dev controller manifest + dev exclusions, wait
+make dev-controller    # dev controller manifest + dev exclusions, wait
 make prod-controller   # apply prod controller manifest + prod exclusions, wait
 make dev-gateway       # kubectl apply -k deploy/overlays/dev
-make dev-gateway-scoped  # rendered dev overlay MINUS the excluded rustfs bootstrap Job
-make prod-gateway      # kubectl apply -k deploy/overlays/prod + prod ServiceMonitor
-make prod-gateway-scoped  # rendered prod overlay minus excluded objects + ServiceMonitor
+make dev-gateway-scoped  # dev overlay render guard + apply
+make prod-apply-guard  # approval check only; never touches the cluster
+make prod-gateway      # guarded prod overlay apply + prod ServiceMonitor
+make prod-gateway-scoped  # alias for the same guarded prod gateway apply
 
 make deploy-dev        # dev-config + dev-controller + dev-gateway
 make deploy            # prod-config + prod-controller + prod-gateway
 ```
 
-`dev-gateway-scoped` and `prod-gateway-scoped` exist because the overlays
-render the rustfs bootstrap Job on every build, and the apply inventory
-declares bootstrap Jobs excluded (unpinned `mc:latest`, separate operator
-approval). The `litellm-src-deploy-{dev,prod}` release targets use the
-scoped applies, so a gateway release cannot create the bootstrap Job as a
-side effect. The filter is `scripts/strip_excluded_objects.py`, matched by
-name and tested to stay in sync with the inventory.
+The main overlays no longer render the rustfs bootstrap Job; it lives in
+`deploy/overlays/<env>/rustfs-bootstrap` and references the ConfigMap and Secret
+created by the main overlay, so apply the main overlay first. Every prod apply
+must instead go through `scripts/guarded_apply.py prod --target gateway`
+(or `--target bootstrap` after approval), which enforces
+`LITELLM_PROD_APPLY_APPROVAL=approved` plus a reference before any kubectl call.
+All prod Makefile targets above depend on `prod-apply-guard` and invoke
+`scripts/guarded_apply.py` before any cluster call. `scripts/strip_excluded_objects.py`
+remains a fail-closed render guard that rejects any apply-excluded object in a
+rendered overlay rather than stripping it.
 
 `make deploy` used to be one monolithic apply, which meant shipping a controller
 change also re-applied the prod gateway overlay. It is now a composition of

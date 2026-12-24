@@ -11,16 +11,16 @@ structure with different values. Everything else is grouped by environment.
 ```
 deploy/
   base/
-    shared/    litellm-hooks ConfigMap + litellm-redis-password Secret, used by
-               BOTH environments unsuffixed, so a dev-only edit cannot change
-               what prod serves
+    shared/    litellm-hooks ConfigMap + litellm-redis-password Secret content;
+               prod applies them unsuffixed, dev renders isolated -dev copies
     gateway/   the gateway objects with production names and values: the three
                Secrets, litellm-config, Deployment, Service, PDB
+    rustfs-bootstrap/  bucket bootstrap Job, separate approval-gated overlay
   overlays/
     prod/      applies base/ unchanged; renders exactly what prod runs
     dev/       applies base/gateway with nameSuffix: -dev plus two patches
                (gateway/deployment.yaml, gateway/config.yaml) that hold the
-               complete dev/prod delta. base/shared comes in unsuffixed.
+               complete dev/prod delta. dev/shared renders the -dev copies.
   prod/, dev/, rollback/   non-gateway resources (controller, redis, ingress,
                postgres, janitor, servicemonitor, rollback sets)
 ```
@@ -37,7 +37,7 @@ they diverge in any way those patches do not declare.
 | Manifest | Resources | Applies to |
 |----------|-----------|-----------|
 | `deploy/overlays/prod/` | Deployment `litellm-proxy`, Secrets `litellm-master-key` / `litellm-salt-key` / `litellm-db-credentials`, ConfigMaps `litellm-config` / `litellm-hooks`, Secret `litellm-redis-password`, Service, PDB | `adeo-litellm` |
-| `deploy/overlays/dev/` | The same objects with `-dev` names, except the shared `litellm-hooks` and `litellm-redis-password` | `adeo-litellm` |
+| `deploy/overlays/dev/` | The same objects with `-dev` names, including isolated `litellm-hooks-dev` and `litellm-redis-password-dev` copies | `adeo-litellm` |
 | `deploy/prod/discovery-controller.yaml` | Deployment `oicm-discovery-controller` + RBAC + ServiceAccount | `adeo-litellm` (+ ClusterRole bindings reaching `adeo`) |
 | `deploy/prod/litellm-redis.yaml` | Redis StatefulSet | `redis` |
 | `deploy/prod/litellm-ingress.yaml` | Ingress | `adeo-litellm` |
@@ -109,15 +109,30 @@ Each Makefile target takes the usual variables (`TAG`, `BUILD`, `NAMESPACE`,
 `ROLLOUT_TIMEOUT`), see [Makefile reference](Makefile-reference.md).
 
 ```bash
-make controller-deploy-prod     # build, push, pin, apply, roll out the controller
-make litellm-src-release-prod   # build, push, pin, and roll out the gateway
+python3 scripts/guarded_apply.py dev --target gateway
+LITELLM_PROD_APPLY_APPROVAL=approved \
+  LITELLM_PROD_APPROVAL_REFERENCE=<approval-or-change-ref> \
+  python3 scripts/guarded_apply.py prod --target gateway
 ```
 
-`make deploy` and `make deploy-dev` still work as the convenience compositions
-(`prod-controller prod-gateway` and `dev-controller dev-gateway` respectively).
-Note that `prod-gateway` and `dev-gateway` only apply the overlay, which does not
-restart the gateway, so an unchanged image keeps its running container. Use
-`litellm-src-release-prod` when the image should move too.
+`scripts/guarded_apply.py` is the documented single prod apply path: it checks
+the inventory approval guard before invoking kubectl, rejects renders with
+apply-excluded objects, and for prod also applies the ServiceMonitor. The
+Makefile prod apply targets depend on `prod-apply-guard` and invoke the wrapper
+before any cluster call.
+
+The rustfs bootstrap Job is never part of the main overlays. Apply the main
+overlay first (it creates the referenced ConfigMap and credentials Secret),
+then apply `deploy/overlays/<env>/rustfs-bootstrap` through
+`python3 scripts/guarded_apply.py <env> --target bootstrap`. Prod fails closed
+without approval.
+
+The Makefile remains the path for image build/push/pin and controller/gateway
+build compositions. Note that the legacy `prod-gateway`/`dev-gateway` targets
+only apply the overlay and do not restart the gateway, so an unchanged image
+keeps its running container. Both environments set
+`SESSION_IDENTITY_LEGACY_DUAL_READ=true` for the rollout window until every
+gateway pod runs the chunked session-identity store.
 To apply an already-validated controller tag without rebuilding, pass `BUILD=0`
 and the tag:
 

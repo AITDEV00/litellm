@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -40,7 +41,7 @@ async def test_update_spend_invokes_writer_and_skips_empty_queue(
     proxy_logging = MagicMock()
     proxy_logging.db_spend_update_writer = MagicMock()
     proxy_logging.db_spend_update_writer.db_update_spend_transaction_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
 
     await update_spend(
         prisma_client=mock_prisma_client,
@@ -51,7 +52,7 @@ async def test_update_spend_invokes_writer_and_skips_empty_queue(
     pinned = {
         "handler_called": handler.await_count,
         "handler_kwargs": handler.await_args.kwargs,
-        "queue_empty": mock_prisma_client.spend_log_transactions,
+        "queue_empty": list(mock_prisma_client.spend_log_transactions),
     }
     assert pinned == {
         "handler_called": 1,
@@ -71,7 +72,7 @@ async def test_update_spend_processes_logs_when_queue_nonempty(
     proxy_logging = MagicMock()
     proxy_logging.db_spend_update_writer = MagicMock()
     proxy_logging.db_spend_update_writer.db_update_spend_transaction_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r1")])
 
     import litellm.proxy.utils as utils_mod
 
@@ -174,7 +175,7 @@ async def test_update_spend_logs_job_skips_when_queue_empty(
 ) -> None:
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock()
     await update_spend_logs_job(
         prisma_client=mock_prisma_client,
@@ -196,7 +197,7 @@ async def test_update_spend_logs_job_drains_tool_queue_when_spend_queue_empty(
 
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     mock_prisma_client.tool_usage_transactions = [MagicMock()]
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock()
     monkeypatch.setattr(guard_mod, "process_spend_logs_guardrail_usage", AsyncMock(), raising=False)
@@ -246,10 +247,10 @@ async def test_update_spend_logs_job_processes_and_clears_queue(
 ) -> None:
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [
+    mock_prisma_client.spend_log_transactions = deque([
         make_spend_log_row(request_id="r1"),
         make_spend_log_row(request_id="r2"),
-    ]
+    ])
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock()
 
     # Stub auxiliary imports so the test focuses on the spend-logs write path.
@@ -266,7 +267,7 @@ async def test_update_spend_logs_job_processes_and_clears_queue(
     )
     pinned = {
         "create_many_calls": mock_prisma_client.db.litellm_spendlogs.create_many.await_count,
-        "queue_after": mock_prisma_client.spend_log_transactions,
+        "queue_after": list(mock_prisma_client.spend_log_transactions),
         "first_data_request_id": mock_prisma_client.db.litellm_spendlogs.create_many.await_args.kwargs["data"][0][
             "request_id"
         ],
@@ -286,10 +287,10 @@ async def test_update_spend_logs_job_requeues_popped_rows_when_write_cancelled(
 ) -> None:
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [
+    mock_prisma_client.spend_log_transactions = deque([
         make_spend_log_row(request_id="r1"),
         make_spend_log_row(request_id="r2"),
-    ]
+    ])
 
     row_arriving_mid_flush = make_spend_log_row(request_id="r3")
 
@@ -320,7 +321,7 @@ async def test_update_spend_logs_job_does_not_requeue_when_cancelled_after_write
 
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r1")])
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock()
 
     monkeypatch.setattr(
@@ -337,7 +338,7 @@ async def test_update_spend_logs_job_does_not_requeue_when_cancelled_after_write
             proxy_logging_obj=proxy_logging,
         )
 
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
 
 
 @pytest.mark.asyncio
@@ -352,7 +353,7 @@ async def test_drain_spend_logs_queue_flushes_rows_queued_while_draining(
 
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r1")])
 
     written: list[str] = []
 
@@ -370,7 +371,7 @@ async def test_drain_spend_logs_queue_flushes_rows_queued_while_draining(
     )
 
     assert written == ["r1", "r2"]
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
 
 
 @pytest.mark.asyncio
@@ -385,7 +386,7 @@ async def test_drain_spend_logs_queue_stops_monitor_and_keeps_its_popped_rows(
 
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r1")])
 
     write_started = asyncio.Event()
     written: list[str] = []
@@ -417,7 +418,7 @@ async def test_drain_spend_logs_queue_stops_monitor_and_keeps_its_popped_rows(
     )
 
     assert written == ["r1"]
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
     assert mock_prisma_client.spend_logs_queue_monitor_task is None
 
 
@@ -433,7 +434,7 @@ async def test_drain_spend_logs_queue_gives_up_after_max_passes(
 
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r1")])
 
     async def _write_and_refill(*args: Any, **kwargs: Any) -> None:
         mock_prisma_client.spend_log_transactions.append(make_spend_log_row())
@@ -461,7 +462,7 @@ async def test_monitor_spend_logs_queue_invokes_job_when_queue_nonempty(
     monkeypatch.setattr(constants_mod, "SPEND_LOG_QUEUE_POLL_INTERVAL", 0.0, raising=False)
     monkeypatch.setattr(constants_mod, "SPEND_LOG_QUEUE_SIZE_THRESHOLD", 1, raising=False)
     proxy_logging = MagicMock()
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r1")])
 
     cancel_after = {"n": 0}
 
@@ -532,7 +533,7 @@ async def test_monitor_spend_logs_queue_flushes_as_soon_as_one_is_requested(
     from litellm.proxy.utils import request_spend_log_flush
 
     monkeypatch.setattr(constants_mod, "SPEND_LOG_QUEUE_POLL_INTERVAL", 30.0, raising=False)
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     mock_prisma_client.tool_usage_transactions = []
 
     flushed: Final = asyncio.Event()
@@ -586,7 +587,7 @@ def test_monitor_spend_logs_queue_flush_survives_an_earlier_event_loop(
             flushed.set()
 
         monkeypatch.setattr(utils_mod, "update_spend_logs_job", _fake_job)
-        mock_prisma_client.spend_log_transactions = []
+        mock_prisma_client.spend_log_transactions = deque([])
 
         monitor: Final = asyncio.create_task(
             monitor_spend_logs_queue(
@@ -628,7 +629,7 @@ async def test_flush_requested_before_the_monitor_starts_costs_the_row_nothing(
     monkeypatch.setattr(constants_mod, "SPEND_LOG_QUEUE_POLL_INTERVAL", 30.0, raising=False)
     mock_prisma_client.spend_log_flush_requested = None
     mock_prisma_client.tool_usage_transactions = []
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r1")])
 
     flushed: Final = asyncio.Event()
 
@@ -729,10 +730,10 @@ async def test_drain_spend_logs_queue_parks_unwritable_rows_in_redis_on_shutdown
 ) -> None:
     from prisma.errors import TableNotFoundError
 
-    mock_prisma_client.spend_log_transactions = [
+    mock_prisma_client.spend_log_transactions = deque([
         make_spend_log_row(request_id="r1"),
         make_spend_log_row(request_id="r2"),
-    ]
+    ])
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=_table_gone_error())
 
     with pytest.raises(TableNotFoundError):
@@ -742,7 +743,7 @@ async def test_drain_spend_logs_queue_parks_unwritable_rows_in_redis_on_shutdown
             proxy_logging_obj=proxy_logging_with_redis,
         )
 
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
     assert sorted(_parked_request_ids(fake_redis)) == ["r1", "r2"]
 
 
@@ -751,7 +752,7 @@ async def test_drain_spend_logs_queue_waits_for_an_in_flight_write_before_parkin
     mock_prisma_client: Any, make_spend_log_row: Any, proxy_logging_with_redis: MagicMock, fake_redis: Any
 ) -> None:
     db_outage_seen: Final = asyncio.Event()
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="in-flight")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="in-flight")])
 
     async def _fail_once_shutdown_starts(*args: Any, **kwargs: Any) -> None:
         await db_outage_seen.wait()
@@ -766,7 +767,7 @@ async def test_drain_spend_logs_queue_waits_for_an_in_flight_write_before_parkin
         )
     )
     await asyncio.sleep(0)
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
 
     async def _release_after_shutdown_started() -> None:
         await asyncio.sleep(0.05)
@@ -780,7 +781,7 @@ async def test_drain_spend_logs_queue_waits_for_an_in_flight_write_before_parkin
     )
 
     assert _parked_request_ids(fake_redis) == ["in-flight"]
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
     await release
     with suppress(Exception):
         await scheduler_write
@@ -799,7 +800,7 @@ async def test_drain_spend_logs_queue_parks_rows_left_after_max_passes(
 
     monkeypatch.setattr(guard_mod, "process_spend_logs_guardrail_usage", AsyncMock(), raising=False)
     monkeypatch.setattr(tool_mod, "flush_tool_usage_transactions", AsyncMock(), raising=False)
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r0")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r0")])
 
     async def _write_and_refill(*args: Any, **kwargs: Any) -> None:
         mock_prisma_client.spend_log_transactions.append(make_spend_log_row(request_id="late"))
@@ -812,7 +813,7 @@ async def test_drain_spend_logs_queue_parks_rows_left_after_max_passes(
         proxy_logging_obj=proxy_logging_with_redis,
     )
 
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
     assert _parked_request_ids(fake_redis) == ["late"]
 
 
@@ -823,7 +824,7 @@ async def test_drain_spend_logs_queue_keeps_rows_in_memory_when_redis_is_down(
     from prisma.errors import TableNotFoundError
 
     fake_redis.down = True
-    mock_prisma_client.spend_log_transactions = [make_spend_log_row(request_id="r1")]
+    mock_prisma_client.spend_log_transactions = deque([make_spend_log_row(request_id="r1")])
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=_table_gone_error())
 
     with pytest.raises(TableNotFoundError):
@@ -852,7 +853,7 @@ async def test_update_spend_writes_rows_parked_in_redis_by_a_previous_pod(
     monkeypatch.setattr(tool_mod, "flush_tool_usage_transactions", AsyncMock(), raising=False)
     buffer = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
     assert await buffer.store_spend_logs_in_redis([make_spend_log_row(request_id="parked")]) is True
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock()
 
     await update_spend(
@@ -864,7 +865,7 @@ async def test_update_spend_writes_rows_parked_in_redis_by_a_previous_pod(
     written = mock_prisma_client.db.litellm_spendlogs.create_many.await_args.kwargs["data"]
     assert [row["request_id"] for row in written] == ["parked"]
     assert _parked_request_ids(fake_redis) == []
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
 
 
 @pytest.mark.asyncio
@@ -873,7 +874,7 @@ async def test_recover_parked_spend_logs_re_parks_rows_when_the_enqueue_is_cance
 ) -> None:
     buffer = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
     assert await buffer.store_spend_logs_in_redis([make_spend_log_row(request_id="parked")]) is True
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     await mock_prisma_client._spend_log_transactions_lock.acquire()
     recovery: Final = asyncio.ensure_future(
         recover_parked_spend_logs(prisma_client=mock_prisma_client, proxy_logging_obj=proxy_logging_with_redis)
@@ -887,7 +888,7 @@ async def test_recover_parked_spend_logs_re_parks_rows_when_the_enqueue_is_cance
     mock_prisma_client._spend_log_transactions_lock.release()
 
     assert _parked_request_ids(fake_redis) == ["parked"]
-    assert mock_prisma_client.spend_log_transactions == []
+    assert list(mock_prisma_client.spend_log_transactions) == []
 
 
 @pytest.mark.asyncio
@@ -903,7 +904,7 @@ async def test_monitor_spend_logs_queue_pulls_parked_rows_before_each_flush(
     monkeypatch.setattr(constants_mod, "SPEND_LOG_QUEUE_POLL_INTERVAL", 0.0, raising=False)
     buffer = proxy_logging_with_redis.db_spend_update_writer.redis_update_buffer
     assert await buffer.store_spend_logs_in_redis([make_spend_log_row(request_id="parked")]) is True
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     seen: list[list[str]] = []
     polls = {"n": 0}
 
@@ -964,11 +965,11 @@ async def test_update_spend_logs_job_requeues_whole_batch_when_postgres_is_out_o
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
     proxy_logging: Final = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [
+    mock_prisma_client.spend_log_transactions = deque([
         make_spend_log_row(request_id="r1"),
         make_spend_log_row(request_id="r2"),
         make_spend_log_row(request_id="r3"),
-    ]
+    ])
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=_postgres_out_of_connections())
 
     with pytest.raises(Exception, match="too many clients already"):
@@ -1043,12 +1044,12 @@ async def test_update_spend_logs_job_keeps_every_row_while_postgres_restarts(
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     proxy_logging: Final = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
-    mock_prisma_client.spend_log_transactions = [
+    mock_prisma_client.spend_log_transactions = deque([
         make_spend_log_row(request_id="r1"),
         make_spend_log_row(request_id="r2"),
         make_spend_log_row(request_id="r3"),
         make_spend_log_row(request_id="r4"),
-    ]
+    ])
     mock_prisma_client.db.litellm_spendlogs.create_many = AsyncMock(side_effect=error)
 
     with suppress(Exception):
@@ -1087,7 +1088,7 @@ async def test_tool_usage_flush_requeues_when_postgres_is_out_of_connections(
     from prisma.errors import DataError
 
     mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock(side_effect=_postgres_out_of_connections())
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     first, second = _tool_usage_transaction("r1"), _tool_usage_transaction("r2")
     mock_prisma_client.tool_usage_transactions = [first, second]
 
@@ -1113,7 +1114,7 @@ async def test_tool_usage_flush_still_drops_ambiguous_failures(
     mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock(
         side_effect=RuntimeError("engine returned a malformed payload")
     )
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     mock_prisma_client.tool_usage_transactions = [_tool_usage_transaction("r1")]
 
     await update_spend_logs_job(
@@ -1156,7 +1157,7 @@ async def test_tool_usage_flush_requeues_when_the_rollup_row_lock_times_out(
     rollup_batch.__aenter__ = AsyncMock(return_value=MagicMock())
     rollup_batch.__aexit__ = AsyncMock(side_effect=_postgres_lock_timeout())
     mock_prisma_client.db.batch_ = MagicMock(return_value=rollup_batch)
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     first, second = _tool_usage_transaction("r1"), _tool_usage_transaction("r2")
     mock_prisma_client.tool_usage_transactions = [first, second]
     mock_prisma_client.model_usage_transactions = [_model_usage_transaction("gpt-4o")]
@@ -1194,7 +1195,7 @@ def _model_usage_batch_failing_with(error: Exception, mock_prisma_client: MagicM
     no tool usage queued so the tool rollup never opens one."""
     mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock()
     mock_prisma_client.tool_usage_transactions = []
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     rollup_batch = MagicMock()
     rollup_batch.__aenter__ = AsyncMock(return_value=MagicMock())
     rollup_batch.__aexit__ = AsyncMock(side_effect=error)
@@ -1266,7 +1267,7 @@ async def test_rollups_requeue_and_stop_the_job_while_postgres_cannot_take_write
     usage increments are kept for the next flush, and the job stops before draining the
     auto-router queue into the same outage."""
     mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock(side_effect=error)
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     first, second = _tool_usage_transaction("r1"), _tool_usage_transaction("r2")
     mock_prisma_client.tool_usage_transactions = [first, second]
     mock_prisma_client.autorouter_turn_transactions = [MagicMock(name="autorouter_turn")]
@@ -1291,7 +1292,7 @@ async def test_rollups_drop_a_batch_whose_session_the_server_terminated(
     """A terminated session (57P01) may have committed before it was cut, and the rollup
     increments are not idempotent, so the batch is dropped rather than counted twice."""
     mock_prisma_client.db.litellm_spendlogtoolindex.create_many = AsyncMock(side_effect=_postgres_terminated_session())
-    mock_prisma_client.spend_log_transactions = []
+    mock_prisma_client.spend_log_transactions = deque([])
     mock_prisma_client.tool_usage_transactions = [_tool_usage_transaction("r1")]
 
     await update_spend_logs_job(

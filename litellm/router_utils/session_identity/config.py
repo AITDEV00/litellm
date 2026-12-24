@@ -20,13 +20,17 @@ is unreachable.
 Changing ``chunk_size_bytes`` changes the chain hashes and therefore every
 node key. Lineage keys and records are versioned with the format version and
 ``chunk_size_bytes``, so pods with different chunk sizes never interpret each
-other's keys with the wrong chunking. New pods still dual-read pre-versioning
-lineage written with the legacy 2048-byte chunk size, so conversations started
-under the old config keep their session id through a rolling deploy.
-Conversations first taught under a new chunk size are only visible to pods
-with the same chunk size, so finish the rollout before relying on old-config
-pods to recover ids minted by new pods. Records carrying a different format
-version or chunk size, and mismatched records on a versioned key, are ignored.
+other's keys with the wrong chunking.
+
+``legacy_dual_read`` (``SESSION_IDENTITY_LEGACY_DUAL_READ``, default false)
+opts into a second lookup against pre-versioning legacy keys, for a rolling
+deploy from a pod that wrote them. It is a transition-only flag: remove the
+legacy dual-read path and this setting after the rollout window closes
+(planned removal 2027-01-31). Conversations first taught under a new chunk
+size are only visible to pods with the same chunk size, so finish the rollout
+before relying on old-config pods to recover ids minted by new pods. Records
+carrying a different format version or chunk size, and mismatched records on a
+versioned key, are ignored.
 """
 
 from typing import Final
@@ -44,6 +48,7 @@ class SessionIdentityConfig(BaseSettings):
 
     enabled: bool = False
     shadow_teach: bool = True
+    legacy_dual_read: bool = False
     chunk_size_bytes: int = Field(default=DEFAULT_CHUNK_SIZE_BYTES, ge=256, le=16384)
     ttl_seconds: int = Field(default=SESSION_IDENTITY_DEFAULT_TTL_SECONDS, ge=60)
     cache_salt: str = ""

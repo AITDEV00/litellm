@@ -1,0 +1,35 @@
+# Everything about the dev bootstrap Job that differs from the base: the dev
+# store label, dev endpoint, dev ConfigMap name, and dev credentials Secret.
+# Patches target BASE names before nameSuffix renames the object to -dev.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: litellm-rustfs-bootstrap
+  namespace: adeo-litellm
+  labels:
+    app: rustfs-dev
+spec:
+  template:
+    metadata:
+      labels:
+        app: rustfs-dev
+    spec:
+      containers:
+        - name: mc
+          env:
+            - name: RUSTFS_ENDPOINT_URL
+              value: "http://rustfs-dev.adeo-litellm.svc.cluster.local:9000"
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-rustfs-credentials-dev
+                  key: access-key
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-rustfs-credentials-dev
+                  key: secret-key
+      volumes:
+        - name: script
+          configMap:
+            name: litellm-rustfs-bootstrap-dev

@@ -61,8 +61,9 @@ Deployed in `adeo-litellm` alongside the gateway, Redis, and Postgres:
   only thing that reaches it, and it reaches it over the cluster network.
   The dev machine never talks to RustFS directly (that is the whole point
   of the gateway proxy).
-- A `NetworkPolicy` allowing ingress only from the gateway pods (prod and
-  dev labels) plus the bootstrap Job.
+- A per-environment `NetworkPolicy` allowing ingress only from that
+  environment's gateway pods plus its own store pods (which includes the
+  bootstrap Job).
 - Runtime contract, verified by running the pinned image: non-root
   `10001:10001`, `readOnlyRootFilesystem: true` with only `/data` mounted,
   no writable `/tmp` needed, console disabled, probes `/health` (liveness)
@@ -86,16 +87,22 @@ Deployed in `adeo-litellm` alongside the gateway, Redis, and Postgres:
   rule). The parity test pins that the two stay genuinely separate.
 
 Bucket creation: a one-shot Job at bootstrap creates both buckets with the
-`mc` client (Harbor's
-`registry.adeoaiengine.ecouncil.ae/minio/mc:latest`,
-`sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd`),
-which works unchanged against RustFS. RustFS has no
-`MINIO_DEFAULT_BUCKETS`-style startup hook, so the Job is required. It is
-idempotent: `mc mb --ignore-existing` succeeds on an existing bucket, and
-RustFS's own duplicate-bucket response is success rather than error. The Job
-pins `runAsUser: 65532` (the `mc` image runs as root by default, which would
-trip `runAsNonRoot`) and carries `ttlSecondsAfterFinished: 3600` so a
-completed run reaps itself, matching the repo's other Jobs.
+digest-pinned `mc` client from Harbor (the digest is the `mc` row in
+`deploy/README.md` "Image pins", tested against
+`deploy/base/rustfs-bootstrap/job.yaml`), which works unchanged against RustFS.
+RustFS has no `MINIO_DEFAULT_BUCKETS`-style startup hook, so the Job is
+required. It is idempotent: `mc mb --ignore-existing` succeeds on an existing
+bucket, and RustFS's own duplicate-bucket response is success rather than
+error. The Job pins `runAsUser: 65532` (the `mc` image runs as root by default,
+which would trip `runAsNonRoot`) and carries `ttlSecondsAfterFinished: 3600` so
+a completed run reaps itself, matching the repo's other Jobs.
+
+The Job is not part of the main gateway overlays. It lives in
+`deploy/overlays/<env>/rustfs-bootstrap`; apply the main overlay first so the
+referenced bootstrap ConfigMap and credentials Secret exist, then apply the
+bootstrap overlay through `scripts/guarded_apply.py <env> --target bootstrap`. Prod
+requires `LITELLM_PROD_APPLY_APPROVAL=approved` plus a reference and fails
+closed otherwise.
 
 ## The DRY S3 client
 
