@@ -97,13 +97,13 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 
 | Component | Repo / tag | Digest |
 | --------- | ---------- | ------ |
-| gateway | `litellm-src:jya0-v1.108.33-prod` | `sha256:a8f5a0e375b0dee23c627ef6aae04142b197b0436a661ecf14d1b250a2a82f5f` |
+| gateway | `litellm-src:litellm_stability-perf-research-prod` | `sha256:33216c4a9099db799db7d9e22c831702741f5bae27f857c1786b404795003b4e` |
 | broker | `litellm-mcp-broker:jya0-v1.108.33-prod` | `sha256:bde15dd8b1ee74a35823277562abd4d76da898a1d205141cf38d80bd4a6c6e2f` |
 | sidecar | `mcp-source-link-worker:jya0-v1.108.33-prod` | `sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c` |
 | controller | `oicm-discovery-controller:0.1.0-20261221-2cfe99e` | `sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c` |
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
 
-The base gateway deployment names `litellm-src:jya0-v1.108.33-dev` **without** a
+The base gateway deployment names `litellm-src:litellm_stability-perf-research-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild
 overwrites it, so applying base by itself can silently run a different image than
 prod intended. The prod overlay overrides it with the digest above.

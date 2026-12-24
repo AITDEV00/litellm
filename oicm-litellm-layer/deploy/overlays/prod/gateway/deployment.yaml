@@ -15,7 +15,7 @@ spec:
         - name: litellm
           # Prod pins the exact bytes it validated. The base names the mutable
           # `-dev` channel tag, which every dev rebuild overwrites.
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.33-prod@sha256:a8f5a0e375b0dee23c627ef6aae04142b197b0436a661ecf14d1b250a2a82f5f
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:litellm_stability-perf-research-prod@sha256:33216c4a9099db799db7d9e22c831702741f5bae27f857c1786b404795003b4e
           env:
             - name: LITELLM_PUBLIC_BASE_URL
               value: "https://litellm.ecouncil.ae"
