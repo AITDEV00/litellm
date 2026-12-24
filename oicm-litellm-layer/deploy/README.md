@@ -1,12 +1,12 @@
 # Deploy folder: what is here, and the state it describes
 
 State described by these manifests: the 2026-12-21 baseline (broker, sidecar,
-controller) plus the litellm_stability-perf-research gateway prepared and pinned
-for both environments. The dev cluster runs the stability branch; prod still runs
-its previous image until an explicitly approved prod rollout. This file records
-what the manifests say, how they are applied, and the parts that are not obvious
-from reading them. When live and these files disagree, live wins and one of them
-is wrong; find out which before changing anything.
+controller) plus the jya0-v1.108.33 gateway prepared and pinned for prod. The dev
+cluster still runs its prior dev-channel image; prod still runs its previous image
+until an explicitly approved prod rollout. This file records what the manifests
+say, how they are applied, and the parts that are not obvious from reading them.
+When live and these files disagree, live wins and one of them is wrong; find out
+which before changing anything.
 
 ## Layout
 
