@@ -29,15 +29,24 @@ from __future__ import annotations
 
 import argparse
 import base64
+import functools
 import json
 import os
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
+
+_LAYER_ROOT: Final = Path(__file__).resolve().parents[1]
+_SWITCHYARD_CONFIG_PATHS: Final = {
+    False: _LAYER_ROOT / "deploy" / "dev" / "switchyard" / "switchyard.toml",
+    True: _LAYER_ROOT / "deploy" / "prod" / "switchyard" / "switchyard.toml",
+}
 
 SWITCHYARD_DEV_SERVICE: Final = "switchyard-dev"
 SWITCHYARD_PROD_SERVICE: Final = "switchyard-prod"
@@ -48,27 +57,72 @@ _MASTER_KEY_SECRET: Final = "litellm-master-key-dev"
 _PROD_MASTER_KEY_SECRET: Final = "litellm-master-key"
 _MASTER_KEY_DATA_KEY: Final = "master-key"
 
-#: The three leaves the cascade routes between, in tier order. The aggregate
-#: metadata is derived from these rows through the same admin API transport
-#: the registration uses, so a leaf change surfaces at the next registration
-#: run instead of surviving as a stale stamp on the parent row.
-CASCADE_LEAVES: Final = (
-    "deepseek-ai/DeepSeek-V4.1-Flash",
-    "zai-org/GLM-5.3",
-    "moonshotai/Kimi-K3.1-Pro",
-)
+@dataclass(frozen=True, slots=True)
+class RouteTarget:
+    """One configured answer target for the `adeo/auto` route."""
 
-#: Which leaves may serve image-carrying requests, mirroring the
-#: `supports_images` declarations in the deployed switchyard.toml. The parent
-#: advertises vision only when routing keeps such requests off every
-#: image-disabled leaf, so this tuple is the eligibility contract, not a
-#: capability guess: it must match the TOML or the stamp is a lie.
-VISION_ELIGIBLE_LEAVES: Final = frozenset(
-    {
-        "deepseek-ai/DeepSeek-V4.1-Flash",
-        "moonshotai/Kimi-K3.1-Pro",
-    }
-)
+    name: str
+    model_id: str
+    supports_images: bool
+
+
+@functools.lru_cache(maxsize=2)
+def _route_targets(prod: bool = False) -> tuple[RouteTarget, ...]:
+    """Read the cascade targets from the canonical Switchyard TOML.
+
+    Deriving the leaf list and vision eligibility from the route plan keeps the
+    registration script aligned with the deployed topology instead of keeping a
+    second hand-maintained copy of the tiers.
+    """
+    path = _SWITCHYARD_CONFIG_PATHS[prod]
+    with path.open("rb") as handle:
+        config = tomllib.load(handle)
+    targets = config.get("targets")
+    routes = config.get("routes")
+    if not isinstance(targets, dict) or not isinstance(routes, dict):
+        raise ValueError(f"{path} is missing targets or routes tables")
+    route = routes.get("adeo_auto")
+    if not isinstance(route, dict):
+        raise ValueError(f"{path} is missing routes.adeo_auto")
+    route_type = route.get("type")
+    if route_type == "stage_cascade_tiers":
+        tiers = route.get("tiers")
+        if not isinstance(tiers, list):
+            raise ValueError(f"{path} stage_cascade_tiers route is missing tiers")
+        target_names = [
+            tier.get("target") for tier in tiers if isinstance(tier, dict)
+        ]
+    elif route_type == "stage_cascade":
+        target_names = [
+            route.get(key)
+            for key in ("capable_target", "efficient_target", "reasoner_target")
+            if isinstance(route.get(key), str)
+        ]
+    elif route_type == "stage_router":
+        target_names = [
+            route.get(key)
+            for key in ("capable_target", "efficient_target")
+            if isinstance(route.get(key), str)
+        ]
+    else:
+        raise ValueError(f"unsupported adeo/auto route type in {path}: {route_type!r}")
+    resolved: list[RouteTarget] = []
+    for name in target_names:
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{path} route tier has an invalid target name: {name!r}")
+        target = targets.get(name)
+        if not isinstance(target, dict) or not isinstance(target.get("id"), str) or not target["id"]:
+            raise ValueError(f"{path} target {name!r} is missing a model id")
+        resolved.append(
+            RouteTarget(
+                name=name,
+                model_id=target["id"],
+                supports_images=target.get("supports_images") is True,
+            )
+        )
+    if not resolved:
+        raise ValueError(f"{path} adeo/auto route has no answer targets")
+    return tuple(resolved)
 
 #: Efforts every cascade leaf accepts. Values outside this set stay out of the
 #: public contract until live validation proves all three leaves take them.
@@ -138,7 +192,7 @@ def _api_base(prod: bool = False) -> str:
     return f"http://{service}.{SWITCHYARD_NAMESPACE}.svc.cluster.local:{SWITCHYARD_PORT}/v1"
 
 
-def _leaf_facts(rows: list[dict]) -> dict:
+def _leaf_facts(rows: list[dict], *, prod: bool = False) -> dict:
     """Derive the cascade's public metadata from the live leaf rows.
 
     Scalars are combined by exact agreement: a minimum over disagreeing
@@ -152,12 +206,15 @@ def _leaf_facts(rows: list[dict]) -> dict:
     any leaf, so a param only one leaf takes would be a claim the next
     fallback turn could violate.
     """
+    route_targets = _route_targets(prod)
+    leaf_ids = tuple(target.model_id for target in route_targets)
+    vision_eligible = frozenset(target.model_id for target in route_targets if target.supports_images)
     leaves: dict[str, dict] = {}
     for row in rows:
         name = row.get("model_name")
-        if name in CASCADE_LEAVES:
+        if name in leaf_ids:
             leaves[name] = row.get("model_info") or {}
-    missing = [name for name in CASCADE_LEAVES if name not in leaves]
+    missing = [name for name in leaf_ids if name not in leaves]
     if missing:
         raise AggregateConflict(
             f"cannot derive {', '.join(missing)} capabilities: leaf rows are missing "
@@ -165,7 +222,7 @@ def _leaf_facts(rows: list[dict]) -> dict:
         )
 
     def agreeing(field: str) -> object:
-        values = {name: leaves[name].get(field) for name in CASCADE_LEAVES}
+        values = {name: leaves[name].get(field) for name in leaf_ids}
         distinct = set(values.values())
         if len(distinct) != 1:
             shown = ", ".join(f"{name}={value!r}" for name, value in values.items())
@@ -181,26 +238,26 @@ def _leaf_facts(rows: list[dict]) -> dict:
         "context_length": agreeing("context_length"),
         "mode": agreeing("mode"),
     }
-    for name in CASCADE_LEAVES:
+    for name in leaf_ids:
         if leaves[name].get("supports_function_calling") is False:
             raise AggregateConflict(
                 f"leaf {name} disables function calling, which the cascade advertises "
                 "on every turn; refusing to stamp tools support on the parent row"
             )
-    if any(leaves[name].get("supports_reasoning") is False for name in CASCADE_LEAVES):
+    if any(leaves[name].get("supports_reasoning") is False for name in leaf_ids):
         raise AggregateConflict(
             "a cascade leaf disables reasoning, which the parent row advertises; refusing to stamp reasoning support"
         )
-    for name in CASCADE_LEAVES:
+    for name in leaf_ids:
         params = leaves[name].get("supported_openai_params") or []
         if "reasoning_effort" not in params:
             raise AggregateConflict(
                 f"leaf {name} does not list reasoning_effort among its supported "
                 "params, so the parent cannot forward the caller's effort to it"
             )
-    vision = any(leaves[name].get("supports_vision") is True for name in VISION_ELIGIBLE_LEAVES)
+    vision = any(leaves[name].get("supports_vision") is True for name in vision_eligible)
     shared_params = (
-        set.intersection(*(set(leaves[name].get("supported_openai_params") or []) for name in CASCADE_LEAVES))
+        set.intersection(*(set(leaves[name].get("supported_openai_params") or []) for name in leaf_ids))
         - FACADE_REJECTED_PARAMS
     )
     return {
@@ -387,7 +444,7 @@ def sync_model(
 ) -> int:
     """Create, keep, or replace one row; returns the process exit code for it."""
     rows = admin.list_models()
-    leaf_facts = _leaf_facts(rows)
+    leaf_facts = _leaf_facts(rows, prod=prod)
     existing = [entry for entry in rows if entry.get("model_name") == model.model_name]
     for entry in existing:
         if not (entry.get("model_info") or {}).get("id"):
@@ -409,17 +466,32 @@ def sync_model(
         return 1
     if existing:
         try:
+            model_id = admin.create(model, leaf_facts, prod=prod)
+        except urllib.error.HTTPError as error:
+            print(
+                f"{model.model_name} replacement could not be created ({error}); "
+                "the existing registration is unchanged",
+                file=sys.stderr,
+            )
+            return 1
+        try:
             removed = _delete_all_rows(admin, existing)
         except urllib.error.HTTPError as error:
             print(
-                f"{model.model_name} could not be cleared for replacement ({error}); "
-                "the stale registration is still in place",
+                f"{model.model_name} replacement was created (model_id={model_id}), "
+                f"but stale rows could not be removed ({error})",
                 file=sys.stderr,
             )
             return 1
         print(f"removed {removed} stale {model.model_name} registration(s)")
+        print(f"created {model.model_name} (model_id={model_id})")
+        return 0
 
-    model_id = admin.create(model, leaf_facts, prod=prod)
+    try:
+        model_id = admin.create(model, leaf_facts, prod=prod)
+    except urllib.error.HTTPError as error:
+        print(f"{model.model_name} could not be created ({error})", file=sys.stderr)
+        return 1
     print(f"created {model.model_name} (model_id={model_id})")
     return 0
 

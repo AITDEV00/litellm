@@ -146,7 +146,9 @@ def _valid_header_value(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
-    if not text or len(text) > _MAX_HEADER_CHARS or "\r" in text or "\n" in text:
+    if not text or len(text) > _MAX_HEADER_CHARS:
+        return None
+    if any(ord(character) < 32 or ord(character) == 127 for character in text):
         return None
     return text
 
@@ -689,8 +691,8 @@ def _metadata_session_id(kwargs: dict[str, object], model_group: str) -> str | N
         metadata = kwargs.get(metadata_key)
         if not isinstance(metadata, dict):
             continue
-        session_id = metadata.get("session_id")
-        if not isinstance(session_id, str) or not session_id.strip():
+        session_id = _valid_identifier(metadata.get("session_id"))
+        if session_id is None:
             continue
         if metadata.get("litellm_session_id_generated") is True:
             continue
@@ -709,8 +711,8 @@ def _metadata_agent_id(kwargs: dict[str, object]) -> str | None:
         metadata = kwargs.get(metadata_key)
         if not isinstance(metadata, dict):
             continue
-        agent_id = metadata.get("agent_id")
-        if isinstance(agent_id, str) and agent_id.strip():
+        agent_id = _valid_identifier(metadata.get("agent_id"))
+        if agent_id is not None:
             return agent_id
     return None
 

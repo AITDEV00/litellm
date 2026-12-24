@@ -623,6 +623,11 @@ switchyard-dev-build:
 switchyard-dev-push:
 	podman push --tls-verify=false $(SWITCHYARD_DEV_IMAGE):$(SWITCHYARD_DEV_TAG)
 
+## Pin the validated dev image tag and manifest digest in the dev Deployment.
+switchyard-dev-pin:
+	@echo "Pinning $(SWITCHYARD_DEV_IMAGE):$(SWITCHYARD_DEV_TAG) in $(SWITCHYARD_DEV_DIR)/deployment.yaml"
+	$(call pin_prod_image_with_digest,$(SWITCHYARD_DEV_IMAGE),$(SWITCHYARD_DEV_TAG),$(SWITCHYARD_DEV_DIR)/deployment.yaml)
+
 ## Rewrite the committed TOML and hook copies from their sources, then validate
 ## the exact bytes the pod will mount with the real binary.
 switchyard-dev-config:
@@ -666,13 +671,15 @@ switchyard-dev-deploy: switchyard-dev-config switchyard-dev-observation-secret
 	$(KUBECTL) -n $(NAMESPACE) rollout restart deployment/$(SWITCHYARD_DEV_DEPLOYMENT)
 	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_DEV_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
 
-## Roll back the dev router to a previously validated image tag without editing
-## the manifest: SWITCHYARD_DEV_ROLLBACK_TAG=<tag>. The manifest keeps its pin,
-## so this is a live rollback, not a source change.
+## Roll back the dev router to a previously validated image without editing
+## the manifest: SWITCHYARD_DEV_ROLLBACK_IMAGE=<repository:tag@sha256:digest>.
+## The manifest keeps its pin, so this is a live rollback, not a source change.
 switchyard-dev-rollback:
-	@[ -n "$(SWITCHYARD_DEV_ROLLBACK_TAG)" ] || { echo "set SWITCHYARD_DEV_ROLLBACK_TAG=<validated tag>" >&2; exit 1; }
+	@[ -n "$(SWITCHYARD_DEV_ROLLBACK_IMAGE)" ] || { echo "set SWITCHYARD_DEV_ROLLBACK_IMAGE=<image:tag@sha256:digest>" >&2; exit 1; }
+	@case "$(SWITCHYARD_DEV_ROLLBACK_IMAGE)" in *@sha256:*) ;; *) echo "rollback image must include @sha256:<digest>" >&2; exit 1;; esac
+	@echo "Rolling back $(SWITCHYARD_DEV_DEPLOYMENT) to $(SWITCHYARD_DEV_ROLLBACK_IMAGE)"
 	$(KUBECTL) -n $(NAMESPACE) set image deployment/$(SWITCHYARD_DEV_DEPLOYMENT) \
-		switchyard=$(SWITCHYARD_DEV_IMAGE):$(SWITCHYARD_DEV_ROLLBACK_TAG)
+		switchyard=$(SWITCHYARD_DEV_ROLLBACK_IMAGE)
 	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_DEV_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
 
 ## Remove the dev router objects. The registered model rows are separate so
@@ -716,6 +723,7 @@ SWITCHYARD_PROD_DIR := deploy/prod/switchyard
 SWITCHYARD_PROD_MANIFESTS := $(SWITCHYARD_PROD_DIR)/configmap.yaml $(SWITCHYARD_PROD_DIR)/deployment.yaml $(SWITCHYARD_PROD_DIR)/networkpolicy.yaml
 SWITCHYARD_PROD_DEPLOYMENT := switchyard-prod
 SWITCHYARD_PROD_IMAGE := $(REGISTRY)/$(REPO_PATH)/switchyard
+SWITCHYARD_PROD_TAG ?= $(shell sed -n 's/.*switchyard:\([^@ ]*\)@.*/\1/p' $(SWITCHYARD_PROD_DIR)/deployment.yaml)
 SWITCHYARD_PROD_KEY_SECRET := switchyard-prod-systemone-key
 
 .PHONY: switchyard-prod-config switchyard-prod-secret switchyard-prod-deploy \
@@ -726,7 +734,7 @@ SWITCHYARD_PROD_KEY_SECRET := switchyard-prod-systemone-key
 switchyard-prod-config:
 	podman run --rm --pull=never -e SWITCHYARD_PROD_SYSTEMONE_KEY=dry-run \
 		-v $(CURDIR)/$(SWITCHYARD_PROD_DIR)/switchyard.toml:/etc/switchyard/switchyard.toml:ro,Z \
-		$(SWITCHYARD_PROD_IMAGE):$(SWITCHYARD_DEV_TAG) \
+		$(SWITCHYARD_PROD_IMAGE):$(SWITCHYARD_PROD_TAG) \
 		--config /etc/switchyard/switchyard.toml --dry-run
 
 ## Create or update the prod classifier credential Secret. The key is read from
@@ -748,13 +756,15 @@ switchyard-prod-deploy: switchyard-prod-config prod-apply-guard
 	$(KUBECTL) -n $(NAMESPACE) rollout restart deployment/$(SWITCHYARD_PROD_DEPLOYMENT)
 	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_PROD_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
 
-## Roll back the prod router to a previously validated image tag without editing
-## the manifest: SWITCHYARD_PROD_ROLLBACK_TAG=<tag>. The manifest keeps its pin,
-## so this is a live rollback, not a source change.
+## Roll back the prod router to a previously validated image without editing
+## the manifest: SWITCHYARD_PROD_ROLLBACK_IMAGE=<repository:tag@sha256:digest>.
+## The manifest keeps its pin, so this is a live rollback, not a source change.
 switchyard-prod-rollback: prod-apply-guard
-	@[ -n "$(SWITCHYARD_PROD_ROLLBACK_TAG)" ] || { echo "set SWITCHYARD_PROD_ROLLBACK_TAG=<validated tag>" >&2; exit 1; }
+	@[ -n "$(SWITCHYARD_PROD_ROLLBACK_IMAGE)" ] || { echo "set SWITCHYARD_PROD_ROLLBACK_IMAGE=<image:tag@sha256:digest>" >&2; exit 1; }
+	@case "$(SWITCHYARD_PROD_ROLLBACK_IMAGE)" in *@sha256:*) ;; *) echo "rollback image must include @sha256:<digest>" >&2; exit 1;; esac
+	@echo "Rolling back $(SWITCHYARD_PROD_DEPLOYMENT) to $(SWITCHYARD_PROD_ROLLBACK_IMAGE)"
 	$(KUBECTL) -n $(NAMESPACE) set image deployment/$(SWITCHYARD_PROD_DEPLOYMENT) \
-		switchyard=$(SWITCHYARD_PROD_IMAGE):$(SWITCHYARD_PROD_ROLLBACK_TAG)
+		switchyard=$(SWITCHYARD_PROD_ROLLBACK_IMAGE)
 	$(KUBECTL) -n $(NAMESPACE) rollout status deployment/$(SWITCHYARD_PROD_DEPLOYMENT) --timeout=$(ROLLOUT_TIMEOUT)
 
 ## Remove the prod router objects. The registered model row is separate so the

@@ -466,6 +466,53 @@ async def test_metadata_agent_lineage_and_turn_id_are_forwarded(hook: Switchyard
     assert headers["user-agent"] == "claude-code/1.0"
 
 
+@pytest.mark.asyncio
+async def test_malformed_metadata_identifiers_and_control_header_values_are_dropped(
+    hook: SwitchyardForwardAuth,
+):
+    kwargs = _kwargs(
+        headers={
+            "authorization": "Bearer caller-token",
+            "x-litellm-session-id": "header-session",
+            "user-agent": "claude\x01agent",
+        }
+    )
+    kwargs["metadata"] = {
+        "model_group": _ROUTE_GROUP,
+        "session_id": "metadata-session",
+        "agent_id": "child\nagent",
+        "litellm_session_id_inferred": True,
+        "_session_identity_model_group": _ROUTE_GROUP,
+        "_session_identity_scope": "key:key-hash",
+        "user_api_key_hash": "key-hash",
+    }
+    out = await hook.async_pre_call_deployment_hook(kwargs, "acompletion")
+
+    headers = out["extra_headers"]
+    assert headers["x-switchyard-session-id"] == "header-session"
+    assert "x-switchyard-agent-id" not in headers
+    assert "user-agent" not in headers
+
+
+@pytest.mark.asyncio
+async def test_metadata_session_identifier_control_characters_are_not_forwarded(
+    hook: SwitchyardForwardAuth,
+):
+    kwargs = _kwargs(headers={"authorization": "Bearer caller-token"})
+    kwargs["metadata"] = {
+        "model_group": _ROUTE_GROUP,
+        "session_id": "metadata\nsession",
+        "litellm_session_id_inferred": True,
+        "_session_identity_model_group": _ROUTE_GROUP,
+        "_session_identity_scope": "key:key-hash",
+        "user_api_key_hash": "key-hash",
+    }
+    out = await hook.async_pre_call_deployment_hook(kwargs, "acompletion")
+
+    assert "x-switchyard-session-id" not in out["extra_headers"]
+    assert "x-litellm-session-id" not in out["extra_headers"]
+
+
 class _FakeCache:
     def __init__(self, values: dict[str, object]) -> None:
         self._values = values

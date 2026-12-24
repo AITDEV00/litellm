@@ -46,6 +46,7 @@ class FakeGateway:
         self.rows: list[dict] = list(rows or [])
         self.calls: list[tuple[str, str]] = []
         self._next_id = 0
+        self.fail_creates = False
         self.fail_deletes = False
 
     def transport(self, _base: str, _key: str, path: str, *, method: str, body: dict | None) -> dict:
@@ -54,6 +55,8 @@ class FakeGateway:
             return {"data": list(self.rows)}
         if path == "/model/new":
             assert body is not None
+            if self.fail_creates:
+                raise urllib.error.HTTPError("/model/new", 500, "gateway refused", hdrs=None, fp=None)
             self._next_id += 1
             model_id = f"id-{self._next_id}"
             self.rows.append(
@@ -76,7 +79,8 @@ class FakeGateway:
         return reg.GatewayAdmin(base="http://gateway.test", key="master", send=self.transport)
 
     def names(self) -> list[str]:
-        return sorted(row["model_name"] for row in self.rows if row["model_name"] not in reg.CASCADE_LEAVES)
+        leaf_ids = {target.model_id for target in reg._route_targets()}
+        return sorted(row["model_name"] for row in self.rows if row["model_name"] not in leaf_ids)
 
     def row_for(self, name: str) -> dict:
         matches = [row for row in self.rows if row["model_name"] == name]
@@ -94,12 +98,11 @@ def _model(name: str) -> reg.SwitchyardModel:
 
 
 def _leaf_rows() -> list[dict]:
-    """The three cascade leaves with the fields the aggregate derives from.
+    """The configured cascade leaves with the fields the aggregate derives from.
 
-    Limits and mode agree exactly, the two vision leaves declare images,
-    GLM does not, and every leaf advertises tools and reasoning effort.
-    Nothing here pins a vendor number: the values are synthetic agreement,
-    not copied limits.
+    Limits and mode agree exactly, vision mirrors the dev TOML, and every leaf
+    advertises tools and reasoning effort. Nothing here pins a vendor number:
+    the values are synthetic agreement, not copied limits.
     """
 
     def leaf(name: str, vision: bool) -> dict:
@@ -125,10 +128,15 @@ def _leaf_rows() -> list[dict]:
         }
 
     return [
-        leaf("deepseek-ai/DeepSeek-V4.1-Flash", True),
-        leaf("zai-org/GLM-5.3", False),
-        leaf("moonshotai/Kimi-K3.1-Pro", True),
+        leaf(target.model_id, target.supports_images)
+        for target in reg._route_targets()
     ]
+
+
+def _vision_leaves() -> frozenset[str]:
+    return frozenset(
+        target.model_id for target in reg._route_targets() if target.supports_images
+    )
 
 
 def _gateway(rows: list[dict] | None = None) -> FakeGateway:
@@ -259,15 +267,25 @@ def test_an_id_less_matching_row_is_an_error_not_a_silent_skip() -> None:
 
 
 def test_a_failed_deletion_fails_the_run() -> None:
-    """A delete the gateway refuses must surface, not leave a stale row behind a success code."""
+    """A failed cleanup must surface after the replacement was already created."""
     gateway = _gateway([_stale_row("http://old", "stale-1")])
     gateway.fail_deletes = True
 
     assert reg.sync_model(gateway.admin(), _model(_AUTO), replace=True) == 1
 
-    # The stale row is still there: nothing was reported removed that was not.
+    rows = [row for row in gateway.rows if row["model_name"] == _AUTO]
+    assert {row["model_info"]["id"] for row in rows} == {"stale-1", "id-1"}
+    assert gateway.create_count() == 1
+
+
+def test_a_failed_replacement_creation_keeps_the_existing_registration() -> None:
+    gateway = _gateway([_stale_row("http://old", "stale-1")])
+    gateway.fail_creates = True
+
+    assert reg.sync_model(gateway.admin(), _model(_AUTO), replace=True) == 1
+
     assert gateway.row_for(_AUTO)["model_info"]["id"] == "stale-1"
-    assert gateway.create_count() == 0
+    assert gateway.create_count() == 1
 
 
 def test_delete_removes_the_group() -> None:
@@ -415,6 +433,23 @@ def test_a_missing_leaf_refuses_registration() -> None:
         reg._leaf_facts(rows)
 
 
+def test_a_missing_specialist_leaf_refuses_registration() -> None:
+    rows = [row for row in _leaf_rows() if row["model_name"] != "Qwen/Qwen4-35B-A3B"]
+
+    with pytest.raises(reg.AggregateConflict, match="Qwen/Qwen4-35B-A3B"):
+        reg._leaf_facts(rows)
+
+
+def test_route_targets_follow_the_dev_toml_tiers() -> None:
+    expected = [
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "zai-org/GLM-5.3",
+        "moonshotai/Kimi-K3.1-Pro",
+        "Qwen/Qwen4-35B-A3B",
+    ]
+    assert [target.model_id for target in reg._route_targets()] == expected
+
+
 def test_a_leaf_without_reasoning_effort_refuses_registration() -> None:
     rows = _leaf_rows()
     params = rows[2]["model_info"]["supported_openai_params"]
@@ -427,7 +462,7 @@ def test_a_leaf_without_reasoning_effort_refuses_registration() -> None:
 def test_vision_is_stamped_false_when_no_eligible_leaf_accepts_images() -> None:
     rows = _leaf_rows()
     for row in rows:
-        if row["model_name"] in reg.VISION_ELIGIBLE_LEAVES:
+        if row["model_name"] in _vision_leaves():
             row["model_info"]["supports_vision"] = False
 
     assert reg._leaf_facts(rows)["supports_vision"] is False
@@ -457,7 +492,7 @@ def test_a_changed_leaf_reroutes_the_stamp() -> None:
     # images anymore, so the next registration must flip the parent to false
     # rather than keep advertising a capability routing cannot serve.
     for row in gateway.rows:
-        if row["model_name"] in reg.VISION_ELIGIBLE_LEAVES:
+        if row["model_name"] in _vision_leaves():
             row["model_info"]["supports_vision"] = False
 
     assert reg.sync_model(admin, _model(_AUTO), replace=True) == 0
