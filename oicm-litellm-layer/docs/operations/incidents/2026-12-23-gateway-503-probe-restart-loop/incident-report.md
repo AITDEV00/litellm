@@ -322,6 +322,18 @@ Dev proof from clean worktree commit `733e96b048f`:
 
 Prod was not touched: no prod image rebuild, manifest pin change, or cluster operation was run in this pass.
 
+## 8.4 Prod image build and prod migration proof (2026-12-24)
+
+The gateway image for prod was rebuilt from clean worktree commit `df364e4c09e`:
+
+- Built image config digest `sha256:c7c562d2d712413a6f8959d237a75621925a4e65f4422c266c8e6c12c507a5a4`, pushed to `litellm-src:jya0-v1.108.33-prod`, and pinned in `deploy/overlays/prod/gateway/deployment.yaml` at registry manifest digest `sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`; `deploy/README.md` was updated with the same pin. No prod cluster apply or rollout was run.
+
+The four pending prod migrations were proved against the production database as role `litellm` inside a transaction that was rolled back:
+
+- Read-only prod preflight found the latest applied migration was `20261122000000_add_background_response_creator`, no `202612*` migration rows, no `LiteLLM_SpendUpdateLedger` table, all seven spend views present and owned by `litellm` with compatible columns, and `Last30dModelsBySpend` still using the old definition.
+- Inside `BEGIN`/`ROLLBACK` on prod, all four migrations (`20261223120000_spend_view_model_rollup`, `20261224090000_add_spend_update_ledger`, `20261224130000_spend_view_model_rollup_replace`, `20261224131000_add_spend_update_ledger_committed_at_index`) ran without error. Within that transaction, `LiteLLM_SpendUpdateLedger` and its committed-at index existed, all seven views were owned by `current_user`, `Last30dModelsBySpend` read `LiteLLM_DailyModelUsage`, and `DailyTagSpend` had its four-column contract. The rollback left prod unchanged: ledger table absent, no `202612*` history rows, and `Last30dModelsBySpend` still on the old definition.
+- A disposable `postgres:16-alpine` run of the real-Postgres spend-view, ownership-repair, ledger, and default-grant suites passed `49 passed` after fixing the ledger prune test to execute its server-side prepared statement with a literal text timestamp.
+
 ## 9. Key references
 
 - Gateway manifests: `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml`, `deploy/overlays/{dev,prod}/gateway/{deployment.yaml,config.yaml}`, `deploy/base/gateway/config/litellm-config.yaml`, `deploy/prod/litellm-postgres-cluster.yaml`.
