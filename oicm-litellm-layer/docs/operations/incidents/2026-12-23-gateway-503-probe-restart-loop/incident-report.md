@@ -224,7 +224,7 @@ The open questions in section 6 were resolved by the user:
 
 ### Still open
 
-- Reconcile `LiteLLM_DailyUserSpend` and `LiteLLM_DailyTeamSpend` completeness before switching Keys or Teams views. Drain legacy list leftovers at the same keys before enabling Redis streams on a live environment.
+- Reconcile `LiteLLM_DailyUserSpend` and `LiteLLM_DailyTeamSpend` completeness before switching Keys or Teams views. Legacy list draining is covered by the distinct `:stream` keys and dual drain in commit `5a7dec02d68`.
 - Streaming accumulator and outbound JSON changes remain measurement-gated. The one-million concurrent stream data plane remains a separate custom workstream.
 - Dev image was built and rolled out at 2026-12-24T07:52Z; 24-hour dev observation and the audit fixes remain. Prod rollout is deferred per the dev-only instruction; only the prod channel image tag was published.
 
@@ -246,6 +246,31 @@ The code-smell and test-solidity audit (report retained in the session workspace
 - Failure-spend counter stalls (`Spend counters for failure spend rows took over 1.0s`) and streaming/outbound JSON allocation work remain unchanged.
 
 Next steps: implement the audit fixes, build a new image, validate on dev under realistic worker count and load, observe for 24 hours, then request explicit prod approval. A separate prod channel image build may be prepared without touching the prod cluster or prod manifest pins.
+
+## 8.1 Spend buffer blockers fixed and dev re-validation (2026-12-24)
+
+Commit `5a7dec02d68` fixes the Redis compatibility and spend ACK/idempotency blockers from the audit and updates the dev gateway to four workers:
+
+- Stream buffers now use distinct `<base-key>:stream` keys for every XADD/XREADGROUP/XACK/XAUTOCLAIM/replace operation. When streams are active, drains also pop legacy base list keys and merge both payloads, so old list-writing pods and new stream-writing pods can coexist during a rolling deploy.
+- XACK failures are no longer swallowed. Committed stream entry IDs are recorded in a durable per-stream Redis set (`<stream-key>:committed`, 1 hour TTL) before XACK, and the local committed set filters redelivery; a failed XACK raises, remains retryable, and a new consumer reclaiming the entry skips DB re-application until it can ACK. Restore failures propagate instead of being logged and ignored, and pending stream entries are only cleared after successful replacement.
+- The writer removes each committed category from `uncommitted` before ACK, so an ACK failure cannot requeue committed spend. Contended team-member rows are the only rows restored when their forced requeue fails; the table is marked committed only after requeue succeeds. Model-performance rollup failures now raise, restore the drained rollup transactions on DB failure, and never ACK a failed write.
+- Dev gateway manifest and live Deployment now run `--num_workers 4` (previously 1) to match prod worker shape. The live dev Deployment was patched only for the worker argument; its `litellm-hooks-dev` volume reference was preserved instead of applying the rendered overlay's shared `litellm-hooks` reference.
+
+Validation run:
+
+- `pytest -q tests/unit/proxy/db/db_transaction_queue/test_redis_update_buffer.py tests/unit/proxy/db/test_db_spend_update_writer.py`: `272 passed`.
+- `pytest -q oicm-litellm-layer/tests/deploy`: `194 passed`.
+- Clean-worktree image built from `5a7dec02d68` and pushed to `litellm_stability-perf-research-dev`; dev pod image digest `sha256:ed624fda32da276a615bcd6ce0c0a0e92f0d7895a996264def8ce1df6be5e2b4`.
+- Dev pod `litellm-proxy-dev-694768cf89-zgbk4` is `2/2 Running`, 0 container restarts, and four Granian worker processes (`--num_workers 4`) are running.
+- Final clean `make smoke-fast BASE=http://localhost:14001` run: `35 passed, 57 deselected`.
+- Dev Redis DB1 has only distinct `:stream` keys for the spend buffers, all with `pending 0`; recent dev Postgres rows confirm spend is being written. One transient `WRONGTYPE` at 08:44:31Z came from pre-fix dev stream keys still present at the base names when the new pod started; those dev-only keys were deleted immediately and no spend-buffer errors have appeared since.
+- Full `make smoke` run: `88 passed, 3 failed`; the failures were the known cached chat response missing `x-switchyard-decision-id` and two omnivoice voice-profile 500s from running smoke-fast and full smoke concurrently against the same omnivoice deployment (router cooldown after a 404). A sequential voice rerun passed the voice-profile cases; final smoke-fast passed 35/35.
+
+Residual notes before prod approval:
+
+- No prod cluster changes were made. Prod still runs the old image and must be explicitly approved before applying any prod manifests.
+- A process crash between the successful DB commit and the committed-marker write remains a narrow at-least-once window; the marker closes the XACK-failure and post-marker reclaim windows. Fully closing that window needs a Postgres batch ledger/idempotency key on the additive spend tables.
+- The pre-existing MCP loopback startup errors and omnivoice cooldown behavior are unrelated to the spend buffer changes and remain follow-ups.
 
 ## 9. Key references
 
