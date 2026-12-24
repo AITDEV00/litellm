@@ -1,6 +1,6 @@
 # 2026-12-23 gateway 503 outage, probe restart loop, and stability plan
 
-**Status:** OPEN — immediate probe fix applied to dev and prod; stability code and manifest changes are implemented locally on branch `litellm_stability-perf-research` and have not yet been built, rolled out, or pushed. See section 8.
+**Status:** OPEN — immediate probe fix applied to dev and prod; stability code is merged and refactored on branch `litellm_stability-perf-research` and validated on dev with the rebuilt image; prod image rebuild and rollout remain pending explicit approval. See sections 8.2 and 8.3.
 **Trust labels:** Dated deployment observation (2026-12-23) + Plan (historical sections 3 to 5, superseded by section 8).
 **Scope:** `adeo-litellm` gateway (`litellm-proxy`, 2 replicas, Granian 4 workers each) and its Postgres (`adeo-litellm-postgres-1`).
 **Constraint:** keep `litellm-proxy` at 2 replicas (both currently pinned to `adeo-gpu-03` by the Submariner/Cilium nodeSelector).
@@ -298,6 +298,29 @@ Still open before any prod rollout:
 - Streaming accumulator and outbound JSON allocation work remains measurement-gated; the one-million concurrent stream data plane remains a separate custom workstream.
 - `LiteLLM_DailyUserSpend` and `LiteLLM_DailyTeamSpend` completeness still must be reconciled before switching Keys or Teams views.
 - Ledger coverage excludes contended team-member partial commits, budget-window writes, and model-performance rollups; those retain their existing retry/restore behavior.
+
+## 8.3 Upstream comparison, refactor cleanup, and dev proof (2026-12-24)
+
+The stability delta was compared against upstream `v1.108.33` and `v1.108.34` and then cleaned up in commit `733e96b048f` to reduce fork-only code, dead helpers, duplicate logic, and future merge conflicts:
+
+- Spend and Redis: centralized the replay-safety predicate and table-driven daily category commits in the writer; replaced the single-table ledger mapping with explicit batch-table coverage; collapsed single-key drain paths into `_drain_key_payloads`; merged legacy list restore paths into `_rpush_legacy_payloads`; removed dead `_merge_stream_entries`; removed the single-stream replace method and the unreachable XACK error branch; kept `async_replace_stream_entries_across_streams` as the sole restore path with its circuit-breaker guard; and shared stream-outcome absorption.
+- Runtime and deploy: added the shared MCP OpenAPI deferral helper and malformed loopback URL handling; deduplicated shutdown drain status recording and session store construction; unified stream-tracer env integer parsing and inline memory monitor block count; removed the `utils.py` awaitable shim; centralized deploy apply inventory key and leak helpers; corrected the stale Postgres cluster inventory name; removed literal master/salt values and stale raw apply instructions from deploy docs; deleted the redundant `check_rendered_spend_view_sql.py` wrapper; and reverted upstream-overlap edits in `ui_sso.py`, the vertex test, and rollback package provenance files.
+
+Local validation after the refactor:
+
+- Targeted regression suites: `2449 passed`.
+- Deploy parity suites: `258 passed`.
+- Ruff checks on edited source and scripts passed; remaining findings are pre-existing in reverted upstream test files.
+
+Dev proof from clean worktree commit `733e96b048f`:
+
+- Built image `0668f64bf0a512ea8e035262ddfb7b82f8f8431bae99310c7455cc4cd8067fdc`, pushed to `litellm-src:litellm_stability-perf-research-dev`, and rolled out with `kubectl rollout restart deployment/litellm-proxy-dev`.
+- Pod `litellm-proxy-dev-6c5c47c647-b7mgl` is `2/2 Running`, 0 restarts, image digest `sha256:599161cbfffeb26423b3bf734044a2ba905c5e9618b3be2d96dce1aa17efa4e6`.
+- `/health/liveliness`, `/health/readiness`, and `/` return 200 through the svc port-forward; metrics port 4001 `/metrics/` returns 200 with per-worker `pid` series; startup logs report `230 migrations found in prisma/migrations` and `No pending migrations to apply`.
+- A real `deepseek-ai/DeepSeek-V4.1-Flash` completion through the dev port-forward returned HTTP 200 with content `dev proof ok`; spend, ledger, prune, and migration log scans showed no errors.
+- Contract smoke without a scoped key: `29 passed`, 6 failures all from `KEY not set`. With a temporary all-model scoped `llm_api` key (deleted after the run): `33 passed`, 2 failures on `/v1/voices/profiles` after an earlier negative voice test put the omnivoice deployment in its known 30-second cooldown (`RouterRateLimitError: No deployments available for selected model`), not from the refactor.
+
+Prod was not touched: no prod image rebuild, manifest pin change, or cluster operation was run in this pass.
 
 ## 9. Key references
 
