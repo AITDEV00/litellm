@@ -23,7 +23,7 @@ _PRUNE_SQL: Final[LiteralString] = (
     'DELETE FROM "LiteLLM_SpendUpdateLedger" '
     'WHERE ("batch_id", "category") IN ('
     'SELECT "batch_id", "category" FROM "LiteLLM_SpendUpdateLedger" '
-    'WHERE "committed_at" < $1 '
+    'WHERE "committed_at" < $1::timestamptz '
     'ORDER BY "committed_at" LIMIT $2 FOR UPDATE SKIP LOCKED'
     ")"
 )

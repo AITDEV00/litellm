@@ -18,6 +18,7 @@ on:
       - scripts/check_rendered_spend_view_sql.py
       - tests/unit/proxy/db/test_view_definitions.py
       - tests/unit/proxy/db/test_spend_view_ownership_repair.py
+      - tests/unit/proxy/db/test_spend_update_ledger.py
       - tests/unit/proxy/db/test_cleanup_spend_view_default_grants.py
       - .github/workflows/test-spend-view-postgres.yml
       - pyproject.toml
@@ -107,4 +108,5 @@ jobs:
           uv run --no-sync pytest -q \
             tests/unit/proxy/db/test_view_definitions.py \
             tests/unit/proxy/db/test_spend_view_ownership_repair.py \
+            tests/unit/proxy/db/test_spend_update_ledger.py \
             tests/unit/proxy/db/test_cleanup_spend_view_default_grants.py
