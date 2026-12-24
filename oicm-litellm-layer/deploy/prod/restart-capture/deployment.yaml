@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: litellm-restart-capture
+  namespace: adeo-litellm
+  labels:
+    app: litellm-restart-capture
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: litellm-restart-capture
+  template:
+    metadata:
+      labels:
+        app: litellm-restart-capture
+    spec:
+      serviceAccountName: litellm-restart-capture
+      containers:
+        - name: watcher
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6
+          imagePullPolicy: Always
+          command:
+            - python3
+            - /scripts/restart_capture.py
+          env:
+            - name: CAPTURE_NAMESPACE
+              value: adeo-litellm
+            - name: CAPTURE_LABEL_SELECTOR
+              value: app=litellm-proxy
+            - name: CAPTURE_DEPLOYMENT
+              value: litellm-proxy
+            - name: PROMETHEUS_URL
+              value: http://kube-prometheus-stack-prometheus.kube-prometheus-stack:9090
+            - name: RESTART_CAPTURE_BUCKET
+              value: litellm-restart-capture
+            - name: RESTART_CAPTURE_PREFIX
+              value: gateway-restart-capture
+            - name: CAPTURE_POLL_SECONDS
+              value: "5"
+            - name: CAPTURE_PROM_LOOKBACK_SECONDS
+              value: "1800"
+            - name: CAPTURE_LOG_TAIL_LINES
+              value: "10000"
+            - name: RUSTFS_ENDPOINT_URL
+              value: http://rustfs.adeo-litellm.svc.cluster.local:9000
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-rustfs-credentials
+                  key: access-key
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-rustfs-credentials
+                  key: secret-key
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+      volumes:
+        - name: scripts
+          configMap:
+            name: litellm-restart-capture-script
