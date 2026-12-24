@@ -213,7 +213,7 @@ SUM(spend) AS total_spend
 FROM "LiteLLM_SpendLogs" s
 GROUP BY individual_request_tag, DATE(s."startTime");
     END;
-    -- Last30dTopEndUsersSpend: replace in place when absent or already owned by current_user
+    -- Last30dTopEndUsersSpend: replace in place, dropping and recreating only when the column shape is incompatible
     view_name := 'Last30dTopEndUsersSpend';
     SELECT pg_get_userbyid(c.relowner), c.relkind
       INTO object_owner, object_kind
@@ -231,6 +231,7 @@ GROUP BY individual_request_tag, DATE(s."startTime");
             'Run the operator repair workflow (oicm-litellm-layer/docs/operations/runbooks/spend-view-legacy-repair.md) as the database superuser, then re-run migrations',
             view_name, object_owner, current_role;
     END IF;
+    BEGIN
 CREATE OR REPLACE VIEW "Last30dTopEndUsersSpend" AS
 SELECT end_user, COUNT(*) AS total_events, SUM(spend) AS total_spend
 FROM "LiteLLM_SpendLogs"
@@ -239,5 +240,16 @@ AND "startTime" >= CURRENT_DATE - INTERVAL '30 days'
 GROUP BY end_user
 ORDER BY total_spend DESC
 LIMIT 100;
+    EXCEPTION WHEN invalid_table_definition THEN
+        DROP VIEW "Last30dTopEndUsersSpend";
+CREATE OR REPLACE VIEW "Last30dTopEndUsersSpend" AS
+SELECT end_user, COUNT(*) AS total_events, SUM(spend) AS total_spend
+FROM "LiteLLM_SpendLogs"
+WHERE end_user <> '' AND end_user <> user
+AND "startTime" >= CURRENT_DATE - INTERVAL '30 days'
+GROUP BY end_user
+ORDER BY total_spend DESC
+LIMIT 100;
+    END;
 END
 $$;

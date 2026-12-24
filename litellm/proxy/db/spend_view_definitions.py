@@ -54,9 +54,10 @@ class SpendViewDefinition(NamedTuple):
     ``allow_replace`` marks views whose column list is stable, so an existing
     same-owner copy can be corrected with ``CREATE OR REPLACE VIEW``. Views
     whose historical column list differs (``DailyTagSpend`` grew
-    ``spend_date``/``log_count`` when the tag endpoint contract changed) cannot
-    be replaced in place, because Postgres rejects ``CREATE OR REPLACE VIEW``
-    that adds columns; those must be dropped and recreated, and only inside the
+    ``spend_date``/``log_count`` when the tag endpoint contract changed, and
+    ``Last30dTopEndUsersSpend`` gained ``total_events``) cannot be replaced in
+    place, because Postgres rejects ``CREATE OR REPLACE VIEW`` that adds or
+    renames columns; those must be dropped and recreated, and only inside the
     guarded ownership check.
     """
 
@@ -187,7 +188,7 @@ _DEFS: Final = (
     SpendViewDefinition(
         name="Last30dTopEndUsersSpend",
         ddl=_LAST30D_TOP_END_USERS_SPEND,
-        allow_replace=True,
+        allow_replace=False,
     ),
 )
 

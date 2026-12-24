@@ -353,6 +353,34 @@ class TestLegacySameOwnerUpgrade:
         finally:
             self._clear_spend_sources(clean_schema)
 
+    def test_legacy_two_column_end_users_view_drops_and_recreates(self, clean_schema):
+        """The historical two-column Last30dTopEndUsersSpend cannot be replaced in place:
+        the new contract adds total_events and renames the old second column. The guarded
+        block must drop and recreate it, then preserve the converged view on rerun."""
+        clean_schema.execute(
+            """
+            CREATE VIEW "Last30dTopEndUsersSpend" AS
+            SELECT end_user, SUM(spend) AS total_spend
+            FROM "LiteLLM_SpendLogs"
+            WHERE end_user <> '' AND end_user <> "user"
+            GROUP BY end_user
+            """
+        )
+        legacy_oid: int = _view_oid(clean_schema, "Last30dTopEndUsersSpend")
+        _apply_migration(clean_schema)
+        columns = clean_schema.execute(
+            """
+            SELECT column_name FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'Last30dTopEndUsersSpend'
+            ORDER BY ordinal_position
+            """
+        ).fetchall()
+        assert [c[0] for c in columns] == ["end_user", "total_events", "total_spend"]
+        converged_oid: int = _view_oid(clean_schema, "Last30dTopEndUsersSpend")
+        assert converged_oid != legacy_oid, "an incompatible shape must be dropped and recreated"
+        _apply_migration(clean_schema)
+        assert _view_oid(clean_schema, "Last30dTopEndUsersSpend") == converged_oid
+
     def test_incompatible_shape_drops_and_recreates_then_compatible_rerun_preserves_acl(self, clean_schema):
         """The legacy tag shape cannot be replaced in place, so the guarded block drops
         and recreates it once. The converged view is then replaced in place on rerun,

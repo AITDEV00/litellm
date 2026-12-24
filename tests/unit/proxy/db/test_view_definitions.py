@@ -56,11 +56,12 @@ def test_unknown_view_name_raises_instead_of_inventing_ddl():
         spend_view_ddl("LiteLLM_VerificationTokenView")
 
 
-def test_daily_tag_spend_is_the_only_drop_recreate_view():
-    """The tag view's column contract changed, so it may need a drop/recreate when
-    its legacy shape is incompatible; every other view has a stable column list."""
+def test_daily_tag_and_end_users_views_are_the_only_drop_recreate_views():
+    """Both the tag and end-user views changed their historical column contract, so
+    they may need a drop/recreate when the legacy shape is incompatible; every
+    other view has a stable column list."""
     drop_recreate = {name for name in SPEND_VIEW_NAMES if not SPEND_VIEW_DDL[name].allow_replace}
-    assert drop_recreate == {"DailyTagSpend"}
+    assert drop_recreate == {"DailyTagSpend", "Last30dTopEndUsersSpend"}
 
 
 def test_migration_file_matches_the_authoritative_definitions():
