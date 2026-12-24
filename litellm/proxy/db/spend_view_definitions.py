@@ -159,7 +159,7 @@ GROUP BY individual_request_tag, DATE(s."startTime");
 """
 
 _LAST30D_TOP_END_USERS_SPEND: Final = """
-CREATE VIEW "Last30dTopEndUsersSpend" AS
+CREATE OR REPLACE VIEW "Last30dTopEndUsersSpend" AS
 SELECT end_user, COUNT(*) AS total_events, SUM(spend) AS total_spend
 FROM "LiteLLM_SpendLogs"
 WHERE end_user <> '' AND end_user <> user

@@ -1,10 +1,12 @@
 # Deploy folder: what is here, and the state it describes
 
-State of the **jya0-v1.108.33** release (2026-12-21), rolled out to dev and
-prod. This file records what the manifests say, how they are applied, and the
-parts that are not obvious from reading them. When live and these files
-disagree, live wins and one of them is wrong; find out which before changing
-anything.
+State described by these manifests: the 2026-12-21 baseline (broker, sidecar,
+controller) plus the litellm_stability-perf-research gateway prepared and pinned
+for both environments. The dev cluster runs the stability branch; prod still runs
+its previous image until an explicitly approved prod rollout. This file records
+what the manifests say, how they are applied, and the parts that are not obvious
+from reading them. When live and these files disagree, live wins and one of them
+is wrong; find out which before changing anything.
 
 ## Layout
 
@@ -54,8 +56,10 @@ endpoint in every environment.
 Prometheus scrapes the dedicated metrics listener on container and Service port
 `4001` (`name: metrics`), configured by `PROMETHEUS_METRICS_PORT=4001`; both
 ServiceMonitors use `port: metrics`, `path: /metrics/` and `scrapeTimeout: 20s`.
-Port 4001 is cluster-internal and unauthenticated. It must stay off ingress;
-do not add it to any Ingress backend or expose it outside the cluster.
+The main-port `/metrics` keeps `require_auth_for_metrics_endpoint: true` and is
+not the scrape target. Port 4001 is cluster-internal and unauthenticated. It must
+stay off ingress; do not add it to any Ingress backend or expose it outside the
+cluster.
 
 ### What the prod overlay manages (21 objects)
 
@@ -112,7 +116,7 @@ Verify what is running rather than trusting these lines:
 
 ```bash
 kubectl -n adeo-litellm get deploy -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[*].image}{"\n"}{end}'
-skopeo inspect --tls-verify=false docker://registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-mcp-broker:jya0-v1.108.5-prod
+skopeo inspect --tls-verify=false docker://registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:litellm_stability-perf-research-prod
 ```
 
 ## The broker and the gateway must share one database
@@ -247,7 +251,9 @@ across the overlay before assuming your edit is live.
 `Secret/litellm-db-credentials` and `Secret/litellm-drain-token` are committed
 in plaintext under
 `deploy/base/gateway/secrets/`, and `Secret/litellm-redis-password` under
-`deploy/base/shared/`. `Secret/litellm-mcp-source-broker` carries generated
+`deploy/base/shared/`. `Secret/litellm-drain-token-dev` mirrors the prod shape
+from `deploy/overlays/dev/gateway/drain-token.yaml`. `Secret/litellm-mcp-source-broker`
+carries generated
 values the same way. `Secret/litellm-rustfs-credentials` is declared inside
 `deploy/base/rustfs/rustfs.yaml` and in `deploy/prod/litellm-redis.yaml`. All of
 that is a known, accepted debt for this private repo, not a pattern to extend. A
@@ -257,6 +263,29 @@ old one.
 The master key (`sk-05132025`) is the Proxy Admin credential every client uses.
 Rotating it invalidates existing clients and every script that reads
 `Secret/litellm-master-key`, so it is a planned action, not a drive-by fix.
+
+### Drain token policy and rotation
+
+The drain token is accepted as committed plaintext for this private repo. It
+only guards the cluster-local `/health/drain` endpoint used by the gateway pod's
+own `preStop` hook; it is not a proxy admin credential and does not authorize
+model, admin, or metrics routes. Do not reuse it elsewhere or extend the
+plaintext exception to new secrets. If the platform offers external secret
+injection, prefer it; this repo does not define a separate secret store.
+
+Rotation is an operator action, not part of a release:
+
+1. Generate a new random token with `openssl rand -hex 32`.
+2. Update `stringData.drain-token` in the owning manifest: `deploy/base/gateway/secrets/litellm-drain-token.yaml`
+   for prod, or `deploy/overlays/dev/gateway/drain-token.yaml` for dev. Keep the
+   two values distinct.
+3. Apply the environment overlay (`kubectl apply -k deploy/overlays/prod` or
+   `deploy/overlays/dev`). Running pods keep the old env value until they restart.
+4. Roll the deployment so pods pick up the new `DRAIN_ENDPOINT_TOKEN`:
+   `kubectl -n adeo-litellm rollout restart deployment/litellm-proxy` (prod) or
+   `deployment/litellm-proxy-dev` (dev), then wait for `rollout status`.
+5. Confirm the new pod rejects the old token and drains with the new one, then
+   commit the manifest change. On suspected leakage rotate both environments.
 
 ## Two databases in one Postgres cluster
 
@@ -311,7 +340,10 @@ The older packages are immutable history, not current shell commands:
 Dev uses `nameSuffix: -dev`, nests the gateway in its own kustomization, and
 floats images by tag. Its `config.yaml` repeats settings the base also declares
 because a strategic merge replaces the whole `config.yaml` string; that repetition
-is deliberate, not redundant.
+is deliberate. `tests/deploy/test_prod_config_patch.py`,
+`tests/deploy/test_dev_prod_parity.py`, and
+`tests/deploy/test_deploy_config_sanity.py` fail when base, dev, or prod config
+drifts without a declared delta.
 
 Dev and prod are compared automatically by
 `tests/deploy/test_dev_prod_parity.py`, which asserts the same object set modulo
@@ -328,12 +360,19 @@ Dev's PodDisruptionBudget uses `maxUnavailable: 1` instead of the base
 `minAvailable: 1`. Prod keeps `minAvailable: 1`.
 
 The CNPG cluster manifests in `deploy/prod/litellm-postgres-cluster.yaml` and
-`deploy/dev/litellm-postgres-dev-cluster.yaml` mirror reload-safe parameter
-tuning (`work_mem`, `effective_cache_size`, `maintenance_work_mem`,
-`autovacuum_work_mem`, parallel workers, idle-in-transaction timeout, lock and
-slow-statement logging, WAL/checkpoint sizing). They are outside the overlay and
-prod uses `primaryUpdateMethod: restart`, so changing any postmaster-context
-parameter still restarts the primary.
+`deploy/dev/litellm-postgres-dev-cluster.yaml` carry only reload-safe tuning:
+`work_mem`, `effective_cache_size`, `maintenance_work_mem`,
+`autovacuum_work_mem`, `max_parallel_workers_per_gather`,
+`idle_in_transaction_session_timeout`, lock and slow-statement logging, and
+WAL/checkpoint sizing. `max_parallel_workers` is postmaster-context and stays
+absent from both manifests; `max_parallel_workers_per_gather` is the reloadable
+one. Dev values are sized for its 1 CPU / 2Gi limit (90Gi data, 5Gi WAL); prod is
+8Gi / 1 CPU. These manifests are outside the overlay. Prod uses
+`primaryUpdateMethod: restart`, is single-instance, and has no CNPG backup
+recorded, so CPU-limit, memory, connection, postmaster, or other static changes
+wait for a planned restart and backup window. After any reload-only change,
+verify the cluster reports no pending restart (`pending_restart=false`) before
+calling it done.
 
 ## Known gaps
 

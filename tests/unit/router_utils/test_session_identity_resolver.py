@@ -235,11 +235,12 @@ async def test_inferred_id_creates_affinity_pin_end_to_end(dual_cache):
 
 
 @pytest.mark.asyncio
-async def test_explicit_id_shadow_taught_and_recovered(dual_cache, monkeypatch):
+async def test_explicit_id_shadow_taught_by_default_and_recovered(dual_cache, monkeypatch):
     """A client that sends an explicit session id gets its history taught under
-    that id (opt-in); a later request that drops the id recovers the SAME id via history."""
-    monkeypatch.setenv("SESSION_IDENTITY_SHADOW_TEACH", "1")
+    that id by default; a later request that drops the id recovers the SAME id."""
+    monkeypatch.delenv("SESSION_IDENTITY_SHADOW_TEACH", raising=False)
     resolver = _resolver(dual_cache)
+    assert resolver.config.shadow_teach is True
     out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "ABC"}})
     assert out1["metadata"]["session_id"] == "ABC"  # explicit id passes through
 
@@ -250,6 +251,71 @@ async def test_explicit_id_shadow_taught_and_recovered(dual_cache, monkeypatch):
     ]
     out2 = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})
     assert out2["metadata"]["session_id"] == "ABC"
+
+
+@pytest.mark.asyncio
+async def test_header_session_id_shadow_taught_and_recovered(dual_cache):
+    """A header session id also shadows its history by default, so dropping the
+    header later recovers the same id from lineage."""
+    resolver = _resolver(dual_cache)
+    out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "x-litellm-session-id": "header-ABC"})
+    assert "metadata" not in out1
+
+    grown = _big_messages() + [
+        {"role": "assistant", "content": "answer " * 120},
+        {"role": "user", "content": "next " * 120},
+    ]
+    out2 = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})
+    assert out2["metadata"]["session_id"] == "header-ABC"
+
+
+@pytest.mark.asyncio
+async def test_oversize_explicit_id_is_not_shadow_taught(dual_cache):
+    """An explicit id above the size cap is not written into lineage, so a later
+    id-less request cannot recover it (and keys do not store huge id copies)."""
+    resolver = _resolver(dual_cache)
+    huge = "x" * 5000
+    out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": huge}})
+    assert out1["metadata"]["session_id"] == huge
+
+    grown = _big_messages() + [
+        {"role": "assistant", "content": "answer " * 120},
+        {"role": "user", "content": "next " * 120},
+    ]
+    out2 = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})
+    assert out2["metadata"]["session_id"] != huge
+    assert out2["metadata"]["_session_identity_source"] == "synthesized"
+
+
+@pytest.mark.asyncio
+async def test_explicit_shadow_teach_store_failure_is_isolated(dual_cache, monkeypatch):
+    """A failing shadow-teach write must never block or alter an explicit-id request."""
+    resolver = _resolver(dual_cache)
+
+    async def _failing_teach_authoritative(*args, **kwargs):
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(resolver._store, "teach_authoritative", _failing_teach_authoritative)
+    data = {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "ABC"}}
+    out = await _hook(resolver, data)
+    assert out is data
+    assert out["metadata"] == {"session_id": "ABC"}
+
+
+@pytest.mark.asyncio
+async def test_explicit_shadow_teach_preparation_failure_is_isolated(dual_cache, monkeypatch):
+    """A failure while projecting or hashing the shadow-teach payload is isolated."""
+    from litellm.router_utils.session_identity import resolver as resolver_module
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("projection failed")
+
+    monkeypatch.setattr(resolver_module, "project_request", _boom)
+    resolver = _resolver(dual_cache)
+    data = {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "ABC"}}
+    out = await _hook(resolver, data)
+    assert out is data
+    assert out["metadata"] == {"session_id": "ABC"}
 
 
 @pytest.mark.asyncio
@@ -296,7 +362,7 @@ async def test_explicit_metadata_id_short_circuits_projection_and_chain(dual_cac
 
     monkeypatch.setattr(resolver_module, "project_request", _boom)
     monkeypatch.setattr(resolver_module, "build_chain", _boom)
-    resolver = _resolver(dual_cache)
+    resolver = _resolver(dual_cache, shadow_teach=False)
     data = {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "client-owned"}}
     out = await _hook(resolver, data)
     assert out is data
@@ -314,7 +380,7 @@ async def test_header_session_id_short_circuits_without_mutating_metadata(dual_c
 
     monkeypatch.setattr(resolver_module, "project_request", _boom)
     monkeypatch.setattr(resolver_module, "build_chain", _boom)
-    resolver = _resolver(dual_cache)
+    resolver = _resolver(dual_cache, shadow_teach=False)
 
     normalized = {"model": MODEL, "messages": _big_messages(), "litellm_session_id": "from-header"}
     out = await _hook(resolver, normalized)
@@ -328,11 +394,12 @@ async def test_header_session_id_short_circuits_without_mutating_metadata(dual_c
 
 
 @pytest.mark.asyncio
-async def test_explicit_id_shadow_teach_is_off_by_default(dual_cache, monkeypatch):
-    """Without SESSION_IDENTITY_SHADOW_TEACH, an explicit id is not taught, so a
-    later id-less request does not recover it."""
-    monkeypatch.delenv("SESSION_IDENTITY_SHADOW_TEACH", raising=False)
+async def test_explicit_id_shadow_teach_can_be_disabled_by_env(dual_cache, monkeypatch):
+    """SESSION_IDENTITY_SHADOW_TEACH=false opts out: an explicit id is not
+    taught, so a later id-less request does not recover it."""
+    monkeypatch.setenv("SESSION_IDENTITY_SHADOW_TEACH", "false")
     resolver = _resolver(dual_cache)
+    assert resolver.config.shadow_teach is False
     await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "ABC"}})
     grown = _big_messages() + [
         {"role": "assistant", "content": "answer " * 120},

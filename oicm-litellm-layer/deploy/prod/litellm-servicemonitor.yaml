@@ -12,12 +12,6 @@ spec:
       scrapeTimeout: 20s
       path: /metrics/
       port: metrics
-      # Port 4001 is the dedicated, cluster-internal metrics listener; the
-      # bearer token is kept for the main-port /metrics endpoint and is ignored
-      # by the dedicated metrics process.
-      bearerTokenSecret:
-        name: litellm-master-key
-        key: master-key
   namespaceSelector:
     matchNames:
       - adeo-litellm

@@ -8,7 +8,9 @@ This is a Proxy
 
 import asyncio
 import datetime
+import errno
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -92,7 +94,12 @@ from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import ( 
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
 )
-from litellm.proxy._experimental.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
+from litellm.proxy._experimental.mcp_server.catalog import (
+    _configuration_identity,
+    _DiscoveryCache,
+    _DiscoveryKey,
+    is_collector_job_role,
+)
 from litellm.proxy._experimental.mcp_server.contracts import OperationContext
 from litellm.proxy._experimental.mcp_server.elicitation_handler import (
     MCP_ELICITATION_AVAILABLE,
@@ -1042,6 +1049,29 @@ async def _mcp_server_reachability(
     except Exception as exc:
         return "unhealthy", f"Reachability check failed ({type(exc).__name__})"
     return "reachable", None
+
+
+def _is_loopback_http_url(spec_path: str) -> bool:
+    parsed: Final = urlparse(spec_path)
+    hostname: Final = parsed.hostname
+    if parsed.scheme not in ("http", "https") or hostname is None:
+        return False
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _loopback_listener_not_ready(spec_path: str, error: BaseException) -> bool:
+    if not _is_loopback_http_url(spec_path):
+        return False
+    return any(
+        isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+        or (isinstance(exc, OSError) and exc.errno == errno.ECONNREFUSED)
+        for exc in iter_exception_tree(error)
+    )
 
 
 async def _openapi_spec_health(
@@ -2596,6 +2626,9 @@ class MCPServerManager:
             mcp_servers_config: Dictionary of MCP server configurations
             mcp_aliases: Optional dictionary mapping aliases to server names from litellm_settings
         """
+        if is_collector_job_role():
+            verbose_logger.debug("Skipping MCP server config registration in collector role")
+            return
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
@@ -2941,7 +2974,7 @@ class MCPServerManager:
                     exc,
                 )
 
-    async def _register_openapi_tools(self, spec_path: str, server: MCPServer, base_url: str):
+    async def _register_openapi_tools(self, spec_path: str, server: MCPServer, base_url: str) -> bool:
         """
         Register tools from an OpenAPI specification for a given server.
 
@@ -3086,8 +3119,15 @@ class MCPServerManager:
                     verbose_logger.debug("Registered OpenAPI tool: %s for server %s", prefixed_tool_name, server.name)
 
             verbose_logger.info("Successfully registered %s OpenAPI tools for server %s", registered_count, server.name)
+            return True
 
         except Exception as e:
+            if _loopback_listener_not_ready(spec_path, e):
+                verbose_logger.debug(
+                    "OpenAPI spec for server %s is not reachable on loopback yet; deferring tool registration",
+                    server.name,
+                )
+                return False
             verbose_logger.error("Failed to register OpenAPI tools for server %s: %s", server.name, e)
             raise e
 
@@ -3527,17 +3567,19 @@ class MCPServerManager:
             )
         return new_server
 
-    async def maybe_register_openapi_tools(self, server: MCPServer, *, initialize_mapping: bool = True):
+    async def maybe_register_openapi_tools(self, server: MCPServer, *, initialize_mapping: bool = True) -> bool:
         """Register OpenAPI tools if the server has a spec_path configured."""
-        if server.spec_path:
-            verbose_logger.info("Loading OpenAPI spec from %s for server %s", server.spec_path, server.name)
-            await self._register_openapi_tools(
-                spec_path=server.spec_path,
-                server=server,
-                base_url=server.url or "",
-            )
-            if initialize_mapping:
-                self.initialize_tool_name_to_mcp_server_name_mapping()
+        if not server.spec_path:
+            return True
+        verbose_logger.info("Loading OpenAPI spec from %s for server %s", server.spec_path, server.name)
+        registered: Final = await self._register_openapi_tools(
+            spec_path=server.spec_path,
+            server=server,
+            base_url=server.url or "",
+        )
+        if initialize_mapping:
+            self.initialize_tool_name_to_mcp_server_name_mapping()
+        return registered
 
     async def add_server(self, mcp_server: LiteLLM_MCPServerTable):
         # The runtime registry is the allowlist for tool calls and health

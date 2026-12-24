@@ -8,7 +8,6 @@ Module responsible for
 import asyncio
 import copy
 import dataclasses
-import inspect
 import json
 import os
 import random
@@ -18,6 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapp
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from itertools import count
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -105,6 +105,12 @@ from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_writ
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
+from litellm.proxy.db.spend_update_ledger import (
+    claim_spend_update,
+    daily_spend_ledger_key,
+    main_table_ledger_key,
+    spend_update_batch_id,
+)
 from litellm.proxy.route_llm_request import ROUTE_ENDPOINT_MAPPING
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
@@ -426,16 +432,27 @@ async def _settle_interrupted_commits(commits: set[asyncio.Task[None]]) -> None:
         await asyncio.wait(tuple(commits))
 
 
-async def _ack_spend_buffer_entries(
-    redis_update_buffer: RedisUpdateBuffer,
-    *redis_keys: str,
-) -> None:
-    ack: Final = getattr(redis_update_buffer, "ack_spend_buffer_entries", None)
-    if not callable(ack):
-        return
-    outcome: Final = ack(*redis_keys)
-    if inspect.isawaitable(outcome):
-        _ = await outcome
+def _ledger_batch_id(redis_update_buffer: RedisUpdateBuffer, redis_key: str) -> str | None:
+    return spend_update_batch_id(redis_update_buffer.pending_stream_entry_ids(redis_key))
+
+
+def _log_redis_db_spend_summary(transactions: DBSpendUpdateTransactions) -> None:
+    verbose_proxy_logger.info(
+        "Spend tracking - committing spend updates from Redis to DB: "
+        "keys=%d, users=%d, teams=%d, orgs=%d, end_users=%d, team_members=%d, org_members=%d, "
+        "projects=%d, tags=%d, agents=%d, model_access_groups=%d",
+        len(transactions.get("key_list_transactions") or ()),
+        len(transactions.get("user_list_transactions") or ()),
+        len(transactions.get("team_list_transactions") or ()),
+        len(transactions.get("org_list_transactions") or ()),
+        len(transactions.get("end_user_list_transactions") or ()),
+        len(transactions.get("team_member_list_transactions") or ()),
+        len(transactions.get("org_member_list_transactions") or ()),
+        len(transactions.get("project_list_transactions") or ()),
+        len(transactions.get("tag_list_transactions") or ()),
+        len(transactions.get("agent_list_transactions") or ()),
+        len(transactions.get("model_access_group_list_transactions") or ()),
+    )
 
 
 async def _restore_tag_spend_the_commit_left_behind(
@@ -448,7 +465,7 @@ async def _restore_tag_spend_the_commit_left_behind(
         return
     if commit_task.exception() is None:
         try:
-            await _ack_spend_buffer_entries(redis_update_buffer, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
+            await redis_update_buffer.ack_spend_buffer_entries(REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
         except Exception as ack_error:
             spend_log_error(
                 "Spend tracking - failed to acknowledge committed daily tag spend stream entries. "
@@ -558,6 +575,52 @@ def _build_team_member_spend_batch(spend_by_member_key: Mapping[str, float]) -> 
 async def _try_lock_team(transaction: _SpendTransaction, team_id: str) -> bool:
     rows: Final = await transaction.query_raw(_TEAM_ADVISORY_TRY_LOCK_SQL, team_id)
     return bool(rows) and rows[0].get("locked") is True
+
+
+async def _write_entity_spend_rows(
+    transaction: _SpendTransaction,
+    table_accessor: Callable[[_SpendBatch], BatchTable],
+    where_field: str,
+    transactions: Mapping[str, float],
+) -> None:
+    async with transaction.batch_() as batcher:
+        table: Final = table_accessor(batcher)
+        for entity_id, response_cost in sorted(transactions.items()):
+            table.update_many(where={where_field: entity_id}, data={"spend": {"increment": response_cost}})
+
+
+async def _write_key_spend_rows(transaction: _SpendTransaction, transactions: Mapping[str, float]) -> None:
+    async with transaction.batch_() as batcher:
+        for token, response_cost in sorted(transactions.items()):
+            spend_increment: _SpendIncrement = {"increment": response_cost}
+            batcher.litellm_verificationtoken.update_many(
+                where={"token": token},
+                data={
+                    "spend": spend_increment,
+                    "total_spend": spend_increment,
+                    "last_active": datetime.now(timezone.utc),
+                },
+            )
+
+
+async def _write_org_member_spend_rows(transaction: _SpendTransaction, transactions: Mapping[str, float]) -> None:
+    async with transaction.batch_() as batcher:
+        for key, response_cost in sorted(transactions.items()):
+            _, quoted_org_id, _, quoted_user_id = key.split("::")
+            batcher.litellm_organizationmembership.update_many(
+                where={"organization_id": unquote(quoted_org_id), "user_id": unquote(quoted_user_id)},
+                data={"spend": {"increment": response_cost}},
+            )
+
+
+async def _claim_daily_spend_batch(
+    transaction: _SpendTransaction,
+    ledger_batch_id: str | None,
+    entity_type: str,
+    batch_index: int,
+) -> bool:
+    ledger_key: Final = daily_spend_ledger_key(ledger_batch_id, entity_type, batch_index)
+    return ledger_key is None or await claim_spend_update(transaction, ledger_key)
 
 
 async def _write_team_member_spend(transaction: _SpendTransaction, batch: _TeamMemberSpendBatch) -> tuple[str, ...]:
@@ -1949,6 +2012,29 @@ class DBSpendUpdateWriter:
             uncommitted: dict[str, Any] = {}  # mutable-ok: tracks popped categories still needing commit
             committed_spend_tables: Final[list[_SpendTableName]] = []  # mutable-ok: filled as each table lands
 
+            async def commit_category(
+                category: str,
+                redis_key: str,
+                commit: Callable[[], Awaitable[None]],
+                on_failure: Callable[[Exception], Awaitable[None]] | None = None,
+            ) -> None:
+                try:
+                    await commit()
+                except Exception as e:
+                    if on_failure is not None:
+                        await on_failure(e)
+                    raise
+                uncommitted.pop(category, None)
+                await self.redis_update_buffer.ack_spend_buffer_entries(redis_key)
+
+            async def commit_daily(
+                category: str,
+                redis_key: str,
+                commit: Callable[[str | None], Awaitable[None]],
+            ) -> None:
+                batch_id: Final = _ledger_batch_id(self.redis_update_buffer, redis_key)
+                await commit_category(category, redis_key, lambda: commit(batch_id))
+
             try:
                 (
                     db_spend_update_transactions,
@@ -1971,32 +2057,10 @@ class DBSpendUpdateWriter:
                 }
 
                 if db_spend_update_transactions is not None:
-                    verbose_proxy_logger.info(
-                        "Spend tracking - committing spend updates from Redis to DB: "
-                        "keys=%d, users=%d, teams=%d, orgs=%d, end_users=%d, team_members=%d, org_members=%d, "
-                        "projects=%d, tags=%d, agents=%d, model_access_groups=%d",
-                        len(db_spend_update_transactions.get("key_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("user_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("team_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("org_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("end_user_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("team_member_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("org_member_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("project_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("tag_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("agent_list_transactions") or ()),
-                        len(db_spend_update_transactions.get("model_access_group_list_transactions") or ()),
-                    )
-                    try:
-                        await self._commit_spend_updates_to_db(
-                            prisma_client=prisma_client,
-                            n_retry_times=n_retry_times,
-                            proxy_logging_obj=proxy_logging_obj,
-                            db_spend_update_transactions=db_spend_update_transactions,
-                            on_table_committed=committed_spend_tables.append,
-                            on_team_member_spend_contended=self._restore_team_member_spend_to_redis,
-                        )
-                    except Exception as e:
+                    _log_redis_db_spend_summary(db_spend_update_transactions)
+                    db_spend_batch_id: Final = _ledger_batch_id(self.redis_update_buffer, REDIS_UPDATE_BUFFER_KEY)
+
+                    async def db_spend_failed(e: Exception) -> None:
                         remaining_base: Final = _spend_tables_left_to_send(
                             db_spend_update_transactions, committed_spend_tables, e
                         )
@@ -2007,94 +2071,114 @@ class DBSpendUpdateWriter:
                         )
                         if remaining_transactions is None:
                             uncommitted.pop("db_spend_update_transactions", None)
-                            await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_UPDATE_BUFFER_KEY)
+                            await self.redis_update_buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
                         else:
                             uncommitted["db_spend_update_transactions"] = remaining_transactions
-                        raise
-                    uncommitted.pop("db_spend_update_transactions", None)
-                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_UPDATE_BUFFER_KEY)
-                uncommitted.pop("db_spend_update_transactions", None)
+
+                    await commit_category(
+                        "db_spend_update_transactions",
+                        REDIS_UPDATE_BUFFER_KEY,
+                        lambda: self._commit_spend_updates_to_db(
+                            prisma_client=prisma_client,
+                            n_retry_times=n_retry_times,
+                            proxy_logging_obj=proxy_logging_obj,
+                            db_spend_update_transactions=db_spend_update_transactions,
+                            on_table_committed=committed_spend_tables.append,
+                            on_team_member_spend_contended=self._restore_team_member_spend_to_redis,
+                            ledger_batch_id=db_spend_batch_id,
+                        ),
+                        on_failure=db_spend_failed,
+                    )
 
                 if daily_spend_update_transactions is not None:
-                    await DBSpendUpdateWriter.update_daily_user_spend(
-                        n_retry_times=n_retry_times,
-                        prisma_client=prisma_client,
-                        proxy_logging_obj=proxy_logging_obj,
-                        daily_spend_transactions=daily_spend_update_transactions,
+                    await commit_daily(
+                        "daily_spend_update_transactions",
+                        REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,
+                        lambda batch_id: DBSpendUpdateWriter.update_daily_user_spend(
+                            n_retry_times=n_retry_times,
+                            prisma_client=prisma_client,
+                            proxy_logging_obj=proxy_logging_obj,
+                            daily_spend_transactions=daily_spend_update_transactions,
+                            ledger_batch_id=batch_id,
+                        ),
                     )
-                    uncommitted.pop("daily_spend_update_transactions", None)
-                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY)
-                uncommitted.pop("daily_spend_update_transactions", None)
 
                 if daily_team_spend_update_transactions is not None:
-                    await DBSpendUpdateWriter.update_daily_team_spend(
-                        n_retry_times=n_retry_times,
-                        prisma_client=prisma_client,
-                        proxy_logging_obj=proxy_logging_obj,
-                        daily_spend_transactions=daily_team_spend_update_transactions,
+                    await commit_daily(
+                        "daily_team_spend_update_transactions",
+                        REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY,
+                        lambda batch_id: DBSpendUpdateWriter.update_daily_team_spend(
+                            n_retry_times=n_retry_times,
+                            prisma_client=prisma_client,
+                            proxy_logging_obj=proxy_logging_obj,
+                            daily_spend_transactions=daily_team_spend_update_transactions,
+                            ledger_batch_id=batch_id,
+                        ),
                     )
-                    uncommitted.pop("daily_team_spend_update_transactions", None)
-                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY)
-                uncommitted.pop("daily_team_spend_update_transactions", None)
 
                 if daily_org_spend_update_transactions is not None:
-                    await DBSpendUpdateWriter.update_daily_org_spend(
-                        n_retry_times=n_retry_times,
-                        prisma_client=prisma_client,
-                        proxy_logging_obj=proxy_logging_obj,
-                        daily_spend_transactions=daily_org_spend_update_transactions,
+                    await commit_daily(
+                        "daily_org_spend_update_transactions",
+                        REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY,
+                        lambda batch_id: DBSpendUpdateWriter.update_daily_org_spend(
+                            n_retry_times=n_retry_times,
+                            prisma_client=prisma_client,
+                            proxy_logging_obj=proxy_logging_obj,
+                            daily_spend_transactions=daily_org_spend_update_transactions,
+                            ledger_batch_id=batch_id,
+                        ),
                     )
-                    uncommitted.pop("daily_org_spend_update_transactions", None)
-                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY)
-                uncommitted.pop("daily_org_spend_update_transactions", None)
 
                 if daily_end_user_spend_update_transactions is not None:
-                    await DBSpendUpdateWriter.update_daily_end_user_spend(
-                        n_retry_times=n_retry_times,
-                        prisma_client=prisma_client,
-                        proxy_logging_obj=proxy_logging_obj,
-                        daily_spend_transactions=daily_end_user_spend_update_transactions,
+                    await commit_daily(
+                        "daily_end_user_spend_update_transactions",
+                        REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY,
+                        lambda batch_id: DBSpendUpdateWriter.update_daily_end_user_spend(
+                            n_retry_times=n_retry_times,
+                            prisma_client=prisma_client,
+                            proxy_logging_obj=proxy_logging_obj,
+                            daily_spend_transactions=daily_end_user_spend_update_transactions,
+                            ledger_batch_id=batch_id,
+                        ),
                     )
-                    uncommitted.pop("daily_end_user_spend_update_transactions", None)
-                    await _ack_spend_buffer_entries(
-                        self.redis_update_buffer, REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY
-                    )
-                uncommitted.pop("daily_end_user_spend_update_transactions", None)
 
                 if daily_agent_spend_update_transactions is not None:
-                    await DBSpendUpdateWriter.update_daily_agent_spend(
-                        n_retry_times=n_retry_times,
-                        prisma_client=prisma_client,
-                        proxy_logging_obj=proxy_logging_obj,
-                        daily_spend_transactions=daily_agent_spend_update_transactions,
+                    await commit_daily(
+                        "daily_agent_spend_update_transactions",
+                        REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY,
+                        lambda batch_id: DBSpendUpdateWriter.update_daily_agent_spend(
+                            n_retry_times=n_retry_times,
+                            prisma_client=prisma_client,
+                            proxy_logging_obj=proxy_logging_obj,
+                            daily_spend_transactions=daily_agent_spend_update_transactions,
+                            ledger_batch_id=batch_id,
+                        ),
                     )
-                    uncommitted.pop("daily_agent_spend_update_transactions", None)
-                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY)
-                uncommitted.pop("daily_agent_spend_update_transactions", None)
+
                 if window_spend_update_transactions is not None:
-                    try:
-                        await DBSpendUpdateWriter._commit_window_spend_updates(
+
+                    async def window_spend_failed(e: Exception) -> None:
+                        if db_write_failure_is_requeue_safe(e):
+                            return
+                        uncommitted.pop("window_spend_update_transactions", None)
+                        await self.redis_update_buffer.ack_spend_buffer_entries(REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY)
+                        spend_log_error(
+                            "Spend tracking - dropped %d budget window increments: the failed statement may have "
+                            "applied or the database refused the data, so re-sending it is not safe. Error: %s",
+                            len(window_spend_update_transactions),
+                            str(e),
+                            exc=e,
+                        )
+
+                    await commit_category(
+                        "window_spend_update_transactions",
+                        REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY,
+                        lambda: DBSpendUpdateWriter._commit_window_spend_updates(
                             prisma_client=prisma_client,
                             window_spend_transactions=window_spend_update_transactions,
-                        )
-                    except Exception as e:
-                        if not db_write_failure_is_requeue_safe(e):
-                            uncommitted.pop("window_spend_update_transactions", None)
-                            await _ack_spend_buffer_entries(
-                                self.redis_update_buffer,
-                                REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY,
-                            )
-                            spend_log_error(
-                                "Spend tracking - dropped %d budget window increments: the failed statement may have "
-                                "applied or the database refused the data, so re-sending it is not safe. Error: %s",
-                                len(window_spend_update_transactions),
-                                str(e),
-                                exc=e,
-                            )
-                        raise
-                    uncommitted.pop("window_spend_update_transactions", None)
-                    await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY)
-                uncommitted.pop("window_spend_update_transactions", None)
+                        ),
+                        on_failure=window_spend_failed,
+                    )
             except Exception as e:
                 spend_log_error(
                     "Spend tracking - failed to commit spend updates from Redis to DB. "
@@ -2425,8 +2509,8 @@ class DBSpendUpdateWriter:
                             model_performance_rollup_transactions=rollup_transactions,
                         )
                         raise
-                    await _ack_spend_buffer_entries(
-                        self.redis_update_buffer, REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY
+                    await self.redis_update_buffer.ack_spend_buffer_entries(
+                        REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY
                     )
             except Exception as e:
                 spend_log_error(
@@ -2457,6 +2541,7 @@ class DBSpendUpdateWriter:
         )
         if not daily_tag_spend_update_transactions:
             return
+        tag_batch_id: Final = _ledger_batch_id(self.redis_update_buffer, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
 
         commit_started: Final = asyncio.Event()
         commit_task: Final = _start_daily_spend_commit(
@@ -2466,11 +2551,12 @@ class DBSpendUpdateWriter:
                 prisma_client=prisma_client,
                 proxy_logging_obj=proxy_logging_obj,
                 daily_spend_transactions=daily_tag_spend_update_transactions,
+                ledger_batch_id=tag_batch_id,
             ),
         )
         try:
             await asyncio.shield(commit_task)
-            await _ack_spend_buffer_entries(self.redis_update_buffer, REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
+            await self.redis_update_buffer.ack_spend_buffer_entries(REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY)
         except BaseException:  # noqa: BLE001  # a cancel must restore the drained rows before its rollback returns
             if commit_task.done() and not commit_task.cancelled() and commit_task.exception() is None:
                 await _restore_tag_spend_the_commit_left_behind(
@@ -2563,6 +2649,35 @@ class DBSpendUpdateWriter:
                 )
         raise RuntimeError("team member spend retry loop exited without committing")
 
+    async def _run_spend_table_commit(
+        self,
+        *,
+        prisma_client: PrismaClient,
+        n_retry_times: int,
+        proxy_logging_obj: ProxyLogging,
+        table_name: str,
+        ledger_batch_id: str | None,
+        write: Callable[[_SpendTransaction], Awaitable[None]],
+    ) -> None:
+        ledger_key: Final = main_table_ledger_key(ledger_batch_id, table_name)
+        for i in range(n_retry_times + 1):
+            start_time = time.time()
+            try:
+                async with _spend_update_tx(prisma_client, table_name) as transaction:
+                    if ledger_key is not None and not await claim_spend_update(transaction, ledger_key):
+                        return
+                    await write(transaction)
+                return
+            except Exception as e:
+                await self.handle_spend_update_failure(
+                    e=e,
+                    attempt=i,
+                    n_retry_times=n_retry_times,
+                    start_time=start_time,
+                    proxy_logging_obj=proxy_logging_obj,
+                )
+        raise RuntimeError(f"{table_name} spend commit retry loop exited without committing")
+
     async def _commit_spend_updates_to_db(
         self,
         prisma_client: PrismaClient,
@@ -2571,6 +2686,7 @@ class DBSpendUpdateWriter:
         db_spend_update_transactions: DBSpendUpdateTransactions,
         on_table_committed: Callable[[_SpendTableName], None] | None = None,
         on_team_member_spend_contended: Callable[[Mapping[str, float]], Awaitable[None]] | None = None,
+        ledger_batch_id: str | None = None,
     ):
         """
         Commits all the spend `UPDATE` transactions to the Database
@@ -2578,113 +2694,79 @@ class DBSpendUpdateWriter:
         """
         from litellm.proxy.utils import ProxyUpdateSpend
 
+        def mark_committed(table: _SpendTableName) -> None:
+            if on_table_committed is not None:
+                on_table_committed(table)
+
         ### UPDATE USER TABLE ###
         user_list_transactions: Final = db_spend_update_transactions["user_list_transactions"]
         verbose_proxy_logger.debug("User Spend transactions: %s", user_list_transactions)
-        if user_list_transactions is not None and len(user_list_transactions.keys()) > 0:
-            for i in range(n_retry_times + 1):
-                start_time = time.time()
-                try:
-                    async with _spend_update_tx(prisma_client, "LiteLLM_UserTable") as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by ID for consistent lock ordering across pods to prevent deadlocks.
-                            # batch_() issues statements sequentially within the tx, so iteration
-                            # order = lock acquisition order.
-                            for user_id, response_cost in sorted(user_list_transactions.items()):
-                                batcher.litellm_usertable.update_many(
-                                    where={"user_id": user_id},
-                                    data={"spend": {"increment": response_cost}},
-                                )
-                    break
-                except Exception as e:
-                    await self.handle_spend_update_failure(
-                        e=e,
-                        attempt=i,
-                        n_retry_times=n_retry_times,
-                        start_time=start_time,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
-        if on_table_committed is not None:
-            on_table_committed("user_list_transactions")
+        if user_list_transactions:
+            await self._run_spend_table_commit(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                table_name="LiteLLM_UserTable",
+                ledger_batch_id=ledger_batch_id,
+                write=lambda transaction: _write_entity_spend_rows(
+                    transaction,
+                    lambda batcher: batcher.litellm_usertable,
+                    "user_id",
+                    user_list_transactions,
+                ),
+            )
+        mark_committed("user_list_transactions")
 
         ### UPDATE END-USER TABLE ###
         end_user_list_transactions: Final = db_spend_update_transactions["end_user_list_transactions"]
         verbose_proxy_logger.debug("End-User Spend transactions: %s", end_user_list_transactions)
-        if end_user_list_transactions is not None and len(end_user_list_transactions.keys()) > 0:
+        if end_user_list_transactions:
             await ProxyUpdateSpend.update_end_user_spend(
                 n_retry_times=n_retry_times,
                 prisma_client=prisma_client,
                 proxy_logging_obj=proxy_logging_obj,
                 end_user_list_transactions=end_user_list_transactions,
+                ledger_batch_id=ledger_batch_id,
             )
-        if on_table_committed is not None:
-            on_table_committed("end_user_list_transactions")
+        mark_committed("end_user_list_transactions")
+
         ### UPDATE KEY TABLE ###
         key_list_transactions: Final = db_spend_update_transactions["key_list_transactions"]
         verbose_proxy_logger.debug("KEY Spend transactions: %s", key_list_transactions)
-        if key_list_transactions is not None and len(key_list_transactions.keys()) > 0:
-            for i in range(n_retry_times + 1):
-                start_time = time.time()
-                try:
-                    async with _spend_update_tx(prisma_client, "LiteLLM_VerificationToken") as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by token for consistent lock ordering across pods to prevent deadlocks.
-                            for token, response_cost in sorted(key_list_transactions.items()):
-                                spend_increment: _SpendIncrement = {"increment": response_cost}
-                                batcher.litellm_verificationtoken.update_many(  # 'update_many' prevents error from being raised if no row exists
-                                    where={"token": token},
-                                    data={
-                                        "spend": spend_increment,
-                                        "total_spend": spend_increment,
-                                        "last_active": datetime.now(timezone.utc),
-                                    },
-                                )
-                    break
-                except Exception as e:
-                    await self.handle_spend_update_failure(
-                        e=e,
-                        attempt=i,
-                        n_retry_times=n_retry_times,
-                        start_time=start_time,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
-        if on_table_committed is not None:
-            on_table_committed("key_list_transactions")
+        if key_list_transactions:
+            await self._run_spend_table_commit(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                table_name="LiteLLM_VerificationToken",
+                ledger_batch_id=ledger_batch_id,
+                write=lambda transaction: _write_key_spend_rows(transaction, key_list_transactions),
+            )
+        mark_committed("key_list_transactions")
 
         ### UPDATE TEAM TABLE ###
         team_list_transactions: Final = db_spend_update_transactions["team_list_transactions"]
         verbose_proxy_logger.debug("Team Spend transactions: %s", team_list_transactions)
-        if team_list_transactions is not None and len(team_list_transactions.keys()) > 0:
-            for i in range(n_retry_times + 1):
-                start_time = time.time()
-                try:
-                    async with _spend_update_tx(prisma_client, "LiteLLM_TeamTable") as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by team_id for consistent lock ordering across pods to prevent deadlocks.
-                            for team_id, response_cost in sorted(team_list_transactions.items()):
-                                verbose_proxy_logger.debug(
-                                    "Updating spend for team id=%s by %s", team_id, response_cost
-                                )
-                                batcher.litellm_teamtable.update_many(  # 'update_many' prevents error from being raised if no row exists
-                                    where={"team_id": team_id},
-                                    data={"spend": {"increment": response_cost}},
-                                )
-                    break
-                except Exception as e:
-                    await self.handle_spend_update_failure(
-                        e=e,
-                        attempt=i,
-                        n_retry_times=n_retry_times,
-                        start_time=start_time,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
-        if on_table_committed is not None:
-            on_table_committed("team_list_transactions")
+        if team_list_transactions:
+            await self._run_spend_table_commit(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                table_name="LiteLLM_TeamTable",
+                ledger_batch_id=ledger_batch_id,
+                write=lambda transaction: _write_entity_spend_rows(
+                    transaction,
+                    lambda batcher: batcher.litellm_teamtable,
+                    "team_id",
+                    team_list_transactions,
+                ),
+            )
+        mark_committed("team_list_transactions")
 
         ### UPDATE TEAM Membership TABLE with spend ###
         team_member_list_transactions: Final = db_spend_update_transactions["team_member_list_transactions"]
         verbose_proxy_logger.debug("Team Membership Spend transactions: %s", team_member_list_transactions)
-        if team_member_list_transactions is not None and len(team_member_list_transactions.keys()) > 0:
+        if team_member_list_transactions:
             team_member_batch: Final = _build_team_member_spend_batch(team_member_list_transactions)
             contended_keys: Final = await self._write_team_member_spend_with_retries(
                 prisma_client=prisma_client,
@@ -2717,11 +2799,8 @@ class DBSpendUpdateWriter:
                 except Exception as requeue_error:
                     raise _TeamMemberSpendRequeueFailed(requeue_error, contended_spend) from requeue_error
 
-            if on_table_committed is not None:
-                on_table_committed("team_member_list_transactions")
+            mark_committed("team_member_list_transactions")
 
-            # Invalidate cache for updated team memberships
-            # This ensures budget checks read fresh spend data from the database
             if updated_memberships and proxy_logging_obj is not None:  # pyright: ignore[reportUnnecessaryComparison]  # retained None guard
                 user_api_key_cache: Final = proxy_logging_obj.call_details.get("user_api_key_cache")
                 if user_api_key_cache is not None:
@@ -2732,67 +2811,44 @@ class DBSpendUpdateWriter:
                             verbose_proxy_logger.debug(
                                 "Invalidated team membership cache for user_id=%s, team_id=%s", user_id, team_id
                             )
-        elif on_table_committed is not None:
-            on_table_committed("team_member_list_transactions")
+        else:
+            mark_committed("team_member_list_transactions")
 
         ### UPDATE ORG TABLE ###
         org_list_transactions: Final = db_spend_update_transactions["org_list_transactions"]
         verbose_proxy_logger.debug("Org Spend transactions: %s", org_list_transactions)
-        if org_list_transactions is not None and len(org_list_transactions.keys()) > 0:
-            for i in range(n_retry_times + 1):
-                start_time = time.time()
-                try:
-                    async with _spend_update_tx(prisma_client, "LiteLLM_OrganizationTable") as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by org_id for consistent lock ordering across pods to prevent deadlocks.
-                            for org_id, response_cost in sorted(org_list_transactions.items()):
-                                batcher.litellm_organizationtable.update_many(  # 'update_many' prevents error from being raised if no row exists
-                                    where={"organization_id": org_id},
-                                    data={"spend": {"increment": response_cost}},
-                                )
-                    break
-                except Exception as e:
-                    await self.handle_spend_update_failure(
-                        e=e,
-                        attempt=i,
-                        n_retry_times=n_retry_times,
-                        start_time=start_time,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
-        if on_table_committed is not None:
-            on_table_committed("org_list_transactions")
+        if org_list_transactions:
+            await self._run_spend_table_commit(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                table_name="LiteLLM_OrganizationTable",
+                ledger_batch_id=ledger_batch_id,
+                write=lambda transaction: _write_entity_spend_rows(
+                    transaction,
+                    lambda batcher: batcher.litellm_organizationtable,
+                    "organization_id",
+                    org_list_transactions,
+                ),
+            )
+        mark_committed("org_list_transactions")
 
         org_member_list_transactions: Final = db_spend_update_transactions.get("org_member_list_transactions")
         verbose_proxy_logger.debug("Org Membership Spend transactions: %s", org_member_list_transactions)
-        if org_member_list_transactions is not None and len(org_member_list_transactions.keys()) > 0:
-            for i in range(n_retry_times + 1):
-                start_time = time.time()
-                try:
-                    async with (
-                        _spend_update_tx(prisma_client, "LiteLLM_OrganizationMembership") as transaction,
-                        transaction.batch_() as batcher,
-                    ):
-                        for key, response_cost in sorted(org_member_list_transactions.items()):
-                            _, quoted_org_id, _, quoted_user_id = key.split("::")
-                            batcher.litellm_organizationmembership.update_many(
-                                where={"organization_id": unquote(quoted_org_id), "user_id": unquote(quoted_user_id)},
-                                data={"spend": {"increment": response_cost}},
-                            )
-                    break
-                except Exception as e:
-                    await self.handle_spend_update_failure(
-                        e=e,
-                        attempt=i,
-                        n_retry_times=n_retry_times,
-                        start_time=start_time,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
-        if on_table_committed is not None:
-            on_table_committed("org_member_list_transactions")
+        if org_member_list_transactions:
+            await self._run_spend_table_commit(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                table_name="LiteLLM_OrganizationMembership",
+                ledger_batch_id=ledger_batch_id,
+                write=lambda transaction: _write_org_member_spend_rows(transaction, org_member_list_transactions),
+            )
+        mark_committed("org_member_list_transactions")
 
         ### UPDATE PROJECT TABLE ###
         project_list_transactions: Final = db_spend_update_transactions.get("project_list_transactions")
-        await DBSpendUpdateWriter._update_entity_spend_in_db(
+        await self._update_entity_spend_in_db(
             entity_name="Project",
             transactions=project_list_transactions,
             table_accessor="litellm_projecttable",
@@ -2800,9 +2856,9 @@ class DBSpendUpdateWriter:
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
+            ledger_batch_id=ledger_batch_id,
         )
-        if on_table_committed is not None:
-            on_table_committed("project_list_transactions")
+        mark_committed("project_list_transactions")
         await DBSpendUpdateWriter._invalidate_project_caches(
             project_ids=tuple(project_list_transactions or ()),
             proxy_logging_obj=proxy_logging_obj,
@@ -2810,7 +2866,7 @@ class DBSpendUpdateWriter:
 
         ### UPDATE TAG TABLE ###
         tag_list_transactions: Final = db_spend_update_transactions["tag_list_transactions"]
-        await DBSpendUpdateWriter._update_entity_spend_in_db(
+        await self._update_entity_spend_in_db(
             entity_name="Tag",
             transactions=tag_list_transactions,
             table_accessor="litellm_tagtable",
@@ -2818,15 +2874,15 @@ class DBSpendUpdateWriter:
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
+            ledger_batch_id=ledger_batch_id,
         )
-        if on_table_committed is not None:
-            on_table_committed("tag_list_transactions")
+        mark_committed("tag_list_transactions")
 
         ### UPDATE MODEL ACCESS GROUP TABLE ###
         model_access_group_list_transactions: Final = db_spend_update_transactions.get(
             "model_access_group_list_transactions"
         )
-        await DBSpendUpdateWriter._update_entity_spend_in_db(
+        await self._update_entity_spend_in_db(
             entity_name="Model access group",
             transactions=model_access_group_list_transactions,
             table_accessor="litellm_modelaccessgroupbudgettable",
@@ -2834,13 +2890,13 @@ class DBSpendUpdateWriter:
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
+            ledger_batch_id=ledger_batch_id,
         )
-        if on_table_committed is not None:
-            on_table_committed("model_access_group_list_transactions")
+        mark_committed("model_access_group_list_transactions")
 
         ### UPDATE AGENT TABLE ###
         agent_list_transactions: Final = db_spend_update_transactions["agent_list_transactions"]
-        await DBSpendUpdateWriter._update_entity_spend_in_db(
+        await self._update_entity_spend_in_db(
             entity_name="Agent",
             transactions=agent_list_transactions,
             table_accessor="litellm_agentstable",
@@ -2848,9 +2904,9 @@ class DBSpendUpdateWriter:
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
+            ledger_batch_id=ledger_batch_id,
         )
-        if on_table_committed is not None:
-            on_table_committed("agent_list_transactions")
+        mark_committed("agent_list_transactions")
 
     @staticmethod
     @with_service_target(AUTH_OBJECTS_TARGET)
@@ -2863,8 +2919,8 @@ class DBSpendUpdateWriter:
         for project_id in project_ids:
             await user_api_key_cache.async_delete_cache(key=project_cache_key(project_id))
 
-    @staticmethod
     async def _update_entity_spend_in_db(
+        self,
         entity_name: str,
         transactions: dict[str, float] | None,
         table_accessor: _EntitySpendTable,
@@ -2872,6 +2928,7 @@ class DBSpendUpdateWriter:
         n_retry_times: int,
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
+        ledger_batch_id: str | None = None,
     ):
         """
         Helper function to update spend for any entity type (team, org, tag, etc).
@@ -2884,36 +2941,24 @@ class DBSpendUpdateWriter:
             n_retry_times: Number of retries on failure
             prisma_client: Prisma client instance
             proxy_logging_obj: Proxy logging object
+            ledger_batch_id: Batch id claimed alongside the increment for crash-replay deduplication
         """
         verbose_proxy_logger.debug("%s Spend transactions: %s", entity_name, transactions)
-        if transactions is not None and len(transactions.keys()) > 0:
-            for i in range(n_retry_times + 1):
-                start_time = time.time()
-                try:
-                    async with _spend_update_tx(prisma_client, _ENTITY_SPEND_MODELS[table_accessor]) as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by entity_id for consistent lock ordering across pods to prevent deadlocks.
-                            for entity_id, response_cost in sorted(transactions.items()):
-                                verbose_proxy_logger.debug(
-                                    "Updating spend for %s %s=%s by %s",
-                                    entity_name,
-                                    where_field,
-                                    entity_id,
-                                    response_cost,
-                                )
-                                _entity_spend_table(batcher, table_accessor).update_many(
-                                    where={where_field: entity_id},
-                                    data={"spend": {"increment": response_cost}},
-                                )
-                    break
-                except Exception as e:
-                    await DBSpendUpdateWriter.handle_spend_update_failure(
-                        e=e,
-                        attempt=i,
-                        n_retry_times=n_retry_times,
-                        start_time=start_time,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
+        if not transactions:
+            return
+        await self._run_spend_table_commit(
+            prisma_client=prisma_client,
+            n_retry_times=n_retry_times,
+            proxy_logging_obj=proxy_logging_obj,
+            table_name=_ENTITY_SPEND_MODELS[table_accessor],
+            ledger_batch_id=ledger_batch_id,
+            write=lambda transaction: _write_entity_spend_rows(
+                transaction,
+                lambda batcher: _entity_spend_table(batcher, table_accessor),
+                where_field,
+                transactions,
+            ),
+        )
 
     # fmt: off
 
@@ -2926,6 +2971,7 @@ class DBSpendUpdateWriter:
         daily_spend_transactions: dict[str, DailyUserSpendTransaction],
         entity_type: Literal["user"],
         entity_id_field: str,
+        ledger_batch_id: str | None = None,
     ) -> None: 
         ...
 
@@ -2938,6 +2984,7 @@ class DBSpendUpdateWriter:
         daily_spend_transactions: dict[str, DailyTeamSpendTransaction],
         entity_type: Literal["team"],
         entity_id_field: str,
+        ledger_batch_id: str | None = None,
     ) -> None:
         ...
 
@@ -2950,6 +2997,7 @@ class DBSpendUpdateWriter:
         daily_spend_transactions: dict[str, DailyOrganizationSpendTransaction],
         entity_type: Literal["org"],
         entity_id_field: str,
+        ledger_batch_id: str | None = None,
     ) -> None:
         ...
 
@@ -2962,6 +3010,7 @@ class DBSpendUpdateWriter:
         daily_spend_transactions: dict[str, DailyEndUserSpendTransaction],
         entity_type: Literal["end_user"],
         entity_id_field: str,
+        ledger_batch_id: str | None = None,
     ) -> None:
         ...
 
@@ -2974,6 +3023,7 @@ class DBSpendUpdateWriter:
         daily_spend_transactions: dict[str, DailyAgentSpendTransaction],
         entity_type: Literal["agent"],
         entity_id_field: str,
+        ledger_batch_id: str | None = None,
     ) -> None:
         ...
 
@@ -2986,6 +3036,7 @@ class DBSpendUpdateWriter:
         daily_spend_transactions: dict[str, DailyTagSpendTransaction],
         entity_type: Literal["tag"],
         entity_id_field: str,
+        ledger_batch_id: str | None = None,
     ) -> None: 
         ...
     # fmt: on
@@ -3003,6 +3054,7 @@ class DBSpendUpdateWriter:
         | dict[str, DailyAgentSpendTransaction],
         entity_type: Literal["user", "team", "org", "tag", "end_user", "agent"],
         entity_id_field: str,
+        ledger_batch_id: str | None = None,
     ) -> None:
         """
         Generic function to update daily spend for any entity type (user, team, org, tag, end_user, agent)
@@ -3016,7 +3068,9 @@ class DBSpendUpdateWriter:
         start_time: Final = time.time()
 
         try:
-            while daily_spend_transactions:
+            for batch_index in count():
+                if not daily_spend_transactions:
+                    break
                 for i in range(n_retry_times + 1):
                     try:
                         # Sort the transactions to minimize the probability of deadlocks by reducing the chance of concurrent
@@ -3058,8 +3112,11 @@ class DBSpendUpdateWriter:
                             )
                             sql, params = build_bulk_upsert(table=table, batch=merged_batch)
                             async with _spend_update_tx(prisma_client, table.name, "upsert_daily_spend") as transaction:
-                                await transaction.execute_raw(sql, *params)
-                                _mark_daily_spend_commit_started()
+                                if await _claim_daily_spend_batch(
+                                    transaction, ledger_batch_id, entity_type, batch_index
+                                ):
+                                    await transaction.execute_raw(sql, *params)
+                                    _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:
                             if db_write_failure_is_requeue_safe(batch_error):
@@ -3132,6 +3189,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         daily_spend_transactions: dict[str, DailyUserSpendTransaction],
+        ledger_batch_id: str | None = None,
     ):
         """
         Batch job to update LiteLLM_DailyUserSpend table using in-memory daily_spend_transactions
@@ -3143,6 +3201,7 @@ class DBSpendUpdateWriter:
             daily_spend_transactions=daily_spend_transactions,
             entity_type="user",
             entity_id_field="user_id",
+            ledger_batch_id=ledger_batch_id,
         )
 
     @staticmethod
@@ -3151,6 +3210,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         daily_spend_transactions: dict[str, DailyTeamSpendTransaction],
+        ledger_batch_id: str | None = None,
     ):
         """
         Batch job to update LiteLLM_DailyTeamSpend table using in-memory daily_spend_transactions
@@ -3162,6 +3222,7 @@ class DBSpendUpdateWriter:
             daily_spend_transactions=daily_spend_transactions,
             entity_type="team",
             entity_id_field="team_id",
+            ledger_batch_id=ledger_batch_id,
         )
 
     @staticmethod
@@ -3170,6 +3231,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         daily_spend_transactions: dict[str, DailyOrganizationSpendTransaction],
+        ledger_batch_id: str | None = None,
     ):
         """
         Batch job to update LiteLLM_DailyOrganizationSpend table using in-memory daily_spend_transactions
@@ -3181,6 +3243,7 @@ class DBSpendUpdateWriter:
             daily_spend_transactions=daily_spend_transactions,
             entity_type="org",
             entity_id_field="organization_id",
+            ledger_batch_id=ledger_batch_id,
         )
 
     @staticmethod
@@ -3189,6 +3252,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         daily_spend_transactions: dict[str, DailyEndUserSpendTransaction],
+        ledger_batch_id: str | None = None,
     ):
         """
         Batch job to update LiteLLM_DailyEndUserSpend table using in-memory daily_spend_transactions
@@ -3200,6 +3264,7 @@ class DBSpendUpdateWriter:
             daily_spend_transactions=daily_spend_transactions,
             entity_type="end_user",
             entity_id_field="end_user_id",
+            ledger_batch_id=ledger_batch_id,
         )
 
     @staticmethod
@@ -3208,6 +3273,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         daily_spend_transactions: dict[str, DailyAgentSpendTransaction],
+        ledger_batch_id: str | None = None,
     ):
         """
         Batch job to update LiteLLM_DailyAgentSpend table using in-memory daily_spend_transactions
@@ -3219,6 +3285,7 @@ class DBSpendUpdateWriter:
             daily_spend_transactions=daily_spend_transactions,
             entity_type="agent",
             entity_id_field="agent_id",
+            ledger_batch_id=ledger_batch_id,
         )
 
     @staticmethod
@@ -3227,6 +3294,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         daily_spend_transactions: dict[str, DailyTagSpendTransaction],
+        ledger_batch_id: str | None = None,
     ):
         """
         Batch job to update LiteLLM_DailyTagSpend table using in-memory daily_spend_transactions
@@ -3238,6 +3306,7 @@ class DBSpendUpdateWriter:
             daily_spend_transactions=daily_spend_transactions,
             entity_type="tag",
             entity_id_field="tag",
+            ledger_batch_id=ledger_batch_id,
         )
 
     @staticmethod

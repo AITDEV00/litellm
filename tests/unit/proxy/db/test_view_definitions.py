@@ -82,6 +82,35 @@ def test_migration_renders_every_view_and_no_others():
     assert 'CREATE VIEW "LiteLLM_VerificationTokenView"' not in rendered
 
 
+def test_every_replaceable_view_declares_create_or_replace_view():
+    """Any view marked allow_replace must be replaceable in place on a database
+    where an earlier migration already created the same-owner copy."""
+    for name in SPEND_VIEW_NAMES:
+        definition: SpendViewDefinition = SPEND_VIEW_DDL[name]
+        if not definition.allow_replace:
+            continue
+        assert definition.ddl.strip().startswith(f'CREATE OR REPLACE VIEW "{name}"'), (
+            f"{name} is marked allow_replace but its DDL cannot replace an existing view"
+        )
+
+
+def test_migration_runs_replace_ddl_for_existing_same_owner_views():
+    """The guarded block must not stop at the ownership check: an existing
+    same-owner view has object_kind='v' and object_owner=current_user, so the
+    guarded ELSE branch is the only place its DDL runs."""
+    rendered: str = render_migration_sql()
+    for name in SPEND_VIEW_NAMES:
+        definition: SpendViewDefinition = SPEND_VIEW_DDL[name]
+        if not definition.allow_replace:
+            continue
+        ddl: str = definition.ddl.strip()
+        block: str = rendered.split(f"    -- {name}: ", 1)[1]
+        block = block.split("\n    -- ", 1)[0]
+        assert f"    ELSE\n{ddl}\n    END IF;" in block, (
+            f"{name} has no guarded ELSE branch running its replacement DDL"
+        )
+
+
 def test_migration_refuses_instead_of_borrowing_ownership():
     """The guarded block must fail-closed on foreign owners and non-view objects.
 

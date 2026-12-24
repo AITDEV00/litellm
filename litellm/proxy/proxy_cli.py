@@ -8,6 +8,7 @@ import subprocess
 import sys
 import urllib.parse as urlparse
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -61,6 +62,26 @@ from enum import Enum
 class LiteLLMDatabaseConnectionPool(Enum):
     database_connection_pool_limit = 10
     database_connection_pool_timeout = 60
+
+
+GRANIAN_MIN_BACKLOG: Final = 128
+GRANIAN_MIN_BACKPRESSURE: Final = 1
+
+
+@dataclass(frozen=True, slots=True)
+class GranianOptions:
+    runtime_threads: int | None = None
+    workers_lifetime: int | None = None
+    backlog: int | None = None
+    backpressure: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.backlog is not None and self.backlog < GRANIAN_MIN_BACKLOG:
+            raise ValueError(f"Granian backlog must be at least {GRANIAN_MIN_BACKLOG}, got {self.backlog}")
+        if self.backpressure is not None and self.backpressure < GRANIAN_MIN_BACKPRESSURE:
+            raise ValueError(
+                f"Granian backpressure must be at least {GRANIAN_MIN_BACKPRESSURE}, got {self.backpressure}"
+            )
 
 
 def _build_db_connection_url_params(
@@ -516,10 +537,7 @@ class ProxyInitializationHelpers:
         ssl_keyfile_path: str | None,
         max_requests_before_restart: int | None,
         ciphers: str | None,
-        granian_runtime_threads: int | None = None,
-        granian_workers_lifetime: int | None = None,
-        granian_backlog: int | None = None,
-        granian_backpressure: int | None = None,
+        granian_options: GranianOptions | None = None,
     ) -> None:
         """
         Run the proxy with Granian (Rust-backed ASGI server, HTTP/1 + HTTP/2).
@@ -530,6 +548,7 @@ class ProxyInitializationHelpers:
         from granian import Granian
         from granian.constants import Interfaces
 
+        options: Final = GranianOptions() if granian_options is None else granian_options
         print(f"\033[1;32mLiteLLM Proxy: Starting server on {host}:{port} using Granian\033[0m\n")
         if max_requests_before_restart is not None:
             print(
@@ -539,33 +558,33 @@ class ProxyInitializationHelpers:
         if ciphers is not None:
             print("\033[1;33mLiteLLM: --ciphers is not applied when using --run_granian.\033[0m\n")
 
-        kwargs: Final[dict[str, object]] = {
+        if (ssl_certfile_path is None) != (ssl_keyfile_path is None):
+            raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
+        ssl_kwargs: Final[Mapping[str, object]] = (
+            {"ssl_cert": Path(ssl_certfile_path), "ssl_key": Path(ssl_keyfile_path)}
+            if ssl_certfile_path is not None and ssl_keyfile_path is not None
+            else {}
+        )
+        if ssl_kwargs:
+            print(
+                f"\033[1;32mLiteLLM Proxy: Using SSL with certfile: {ssl_certfile_path} and keyfile: {ssl_keyfile_path}\033[0m\n"
+            )
+
+        granian_kwargs: Final[Mapping[str, object]] = {
             "target": "litellm.proxy.proxy_server:app",
             "address": host,
             "port": port,
             "workers": max(1, num_workers),
             "interface": Interfaces.ASGI,
             "websockets": True,
+            **({"runtime_threads": options.runtime_threads} if options.runtime_threads is not None else {}),
+            **({"workers_lifetime": options.workers_lifetime} if options.workers_lifetime is not None else {}),
+            **({"backlog": options.backlog} if options.backlog is not None else {}),
+            **({"backpressure": options.backpressure} if options.backpressure is not None else {}),
+            **ssl_kwargs,
         }
-        if granian_runtime_threads is not None:
-            kwargs["runtime_threads"] = granian_runtime_threads
-        if granian_workers_lifetime is not None:
-            kwargs["workers_lifetime"] = granian_workers_lifetime
-        if granian_backlog is not None:
-            kwargs["backlog"] = granian_backlog
-        if granian_backpressure is not None:
-            kwargs["backpressure"] = granian_backpressure
-        if ssl_certfile_path is not None and ssl_keyfile_path is not None:
-            print(
-                f"\033[1;32mLiteLLM Proxy: Using SSL with certfile: {ssl_certfile_path} and keyfile: {ssl_keyfile_path}\033[0m\n"
-            )
-            kwargs["ssl_cert"] = Path(ssl_certfile_path)
-            kwargs["ssl_key"] = Path(ssl_keyfile_path)
-        elif ssl_certfile_path is not None or ssl_keyfile_path is not None:
-            raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
-
         start_query_engine_reaper()
-        Granian(**kwargs).serve()
+        Granian(**granian_kwargs).serve()
 
     _init_granian_server = init_granian_server
 
@@ -815,22 +834,23 @@ class ProxyInitializationHelpers:
 @click.option(
     "--granian_backlog",
     default=None,
-    type=click.IntRange(min=0),
+    type=click.IntRange(min=GRANIAN_MIN_BACKLOG),
     help=(
-        "Only with --run_granian: maximum number of connections to hold in the "
-        "listen backlog (Granian --backlog / GRANIAN_BACKLOG). Omit to use "
-        "Granian's default (1024; Granian clamps values below 128)."
+        "Only with --run_granian: maximum number of connections accepted in the "
+        "listen backlog (Granian --backlog / GRANIAN_BACKLOG). Minimum 128 "
+        "(Granian clamps lower values). Omit to use Granian's default (1024)."
     ),
     envvar="GRANIAN_BACKLOG",
 )
 @click.option(
     "--granian_backpressure",
     default=None,
-    type=click.IntRange(min=0),
+    type=click.IntRange(min=GRANIAN_MIN_BACKPRESSURE),
     help=(
-        "Only with --run_granian: maximum number of connections accepted per "
-        "worker before backpressure (Granian --backpressure / GRANIAN_BACKPRESSURE). "
-        "Omit to use Granian's default (backlog // workers)."
+        "Only with --run_granian: maximum number of requests processed concurrently "
+        "per worker before backpressure (Granian --backpressure / GRANIAN_BACKPRESSURE). "
+        "Minimum 1; Granian treats 0 as unset. Omit to use Granian's default "
+        "(backlog // workers)."
     ),
     envvar="GRANIAN_BACKPRESSURE",
 )
@@ -1201,7 +1221,12 @@ def run_server(
         run_setup_wizard()
         return
 
-    args: Final = locals()
+    granian_options: Final = GranianOptions(
+        runtime_threads=granian_threads,
+        workers_lifetime=granian_workers_lifetime,
+        backlog=granian_backlog,
+        backpressure=granian_backpressure,
+    )
     try:
         from litellm.proxy.proxy_server import (
             KeyManagementSettings,
@@ -1254,7 +1279,7 @@ def run_server(
         )
         if run_granian:
             try:
-                import granian  # noqa: F401
+                importlib.import_module("granian")
             except ImportError as e:
                 raise ImportError(
                     "granian must be installed to use --run_granian. "
@@ -1719,10 +1744,7 @@ def run_server(
                 ssl_keyfile_path=ssl_keyfile_path,
                 max_requests_before_restart=max_requests_before_restart,
                 ciphers=ciphers,
-                granian_runtime_threads=granian_threads,
-                granian_workers_lifetime=granian_workers_lifetime,
-                granian_backlog=granian_backlog,
-                granian_backpressure=granian_backpressure,
+                granian_options=granian_options,
             )
 
 

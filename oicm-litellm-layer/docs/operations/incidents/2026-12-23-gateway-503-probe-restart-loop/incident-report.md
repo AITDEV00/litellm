@@ -272,6 +272,33 @@ Residual notes before prod approval:
 - A process crash between the successful DB commit and the committed-marker write remains a narrow at-least-once window; the marker closes the XACK-failure and post-marker reclaim windows. Fully closing that window needs a Postgres batch ledger/idempotency key on the additive spend tables.
 - The pre-existing MCP loopback startup errors and omnivoice cooldown behavior are unrelated to the spend buffer changes and remain follow-ups.
 
+## 8.2 Residual audit fixes completed (2026-12-24)
+
+All code-smell and test-solidity audit items were addressed in the working tree:
+
+- Spend views (S1): the rendered migration now emits an `ELSE` branch that runs the replacement DDL for same-owner existing views, `Last30dTopEndUsersSpend` uses `CREATE OR REPLACE VIEW`, and real-Postgres tests cover the old-view upgrade and rerun paths.
+- Redis streams (S2, S3, S4, S5, S15, S16, S17, S18, S19, S20, S27): the buffer now pipelines drain metadata, pending reads, claims, and new reads across all seven keys; caches successful consumer-group creation; reports pending plus lag backlog instead of `XLEN`; never applies `MAXLEN` to pending entries; acknowledges deleted stream IDs and handles unknown negative lag; classifies unsupported stream commands with `XAUTOCLAIM` fallback; and validates raw Redis responses once at the RedisCache boundary.
+- Spend ledger (crash idempotency): added schema-only migration `20261224090000_add_spend_update_ledger` and `spend_update_ledger.py`. The main spend tables including end-user rows and daily spend batches claim `(batch_id, category)` in the same transaction as the additive write, so a redelivered unchanged batch skips already-committed tables/rows. This closes the previous DB-commit-to-committed-marker crash window for those paths. Team-member contended partial commits, budget-window writes, and model-performance rollups remain outside the ledger and keep their existing restore-or-requeue semantics.
+- Session identity (S9, S10, S24): raw Redis MGET and write pipelines run under the RedisCache circuit breaker; lineage keys and records are versioned with format and chunk size with legacy dual-read; `shadow_teach` moved into `SessionIdentityConfig` with parsed env support and preserved baseline default.
+- Gateway lifecycle and deploy (S6, S7, S8, S11, S12, S13, S14, S25, S26, S28, S29): preStop writes a shared drain marker and waits for per-worker status files within the termination grace budget; the dev collector env is reduced to its data-plane subset and probes read `LITELLM_COLLECTOR_ADDRESS`; dev drain token uses a distinct `litellm-drain-token-dev` identity; metrics port 4001 is limited by a NetworkPolicy to the monitoring namespace and ServiceMonitors drop the unused bearer token; Postgres manifests keep only reload-safe tuning with resource-fit and postmaster guards; release inventory derives rendered overlay checks and matches ServiceMonitor names; deploy tests share helpers and exercise the real preStop hook against a stub server. Prod manifests are prepared but no prod cluster operation was run.
+- Runtime cleanup and failure spend (S21, S22, S23, MCP follow-up): stream tracer defines the zero-gap sentinel and serializes from the dataclass without removing foreign loguru handlers; MemoryMonitor owns task state by identity and passes RSS through one sample; Granian options are validated in a frozen object; collector skips MCP catalog work and loopback OpenAPI startup failures defer; failure spend counters run off the request path without the 1.0s stall warning.
+
+Validation on the working tree:
+
+- `pytest -q tests/unit/proxy/db/test_db_spend_update_writer.py tests/unit/proxy/db/db_transaction_queue/test_redis_update_buffer.py tests/unit/caching/test_redis_cache.py`: `384 passed`.
+- `pytest -q tests/unit/router_utils/test_session_identity_cross_pod.py tests/unit/router_utils/test_session_identity_resolver.py tests/unit/router_utils/test_session_identity_lineage.py tests/unit/router_utils/test_session_identity_fuzz.py`: `60 passed`.
+- `pytest -q tests/unit/litellm_core_utils/test_stream_tracer.py tests/unit/proxy/test_memory_monitor.py tests/unit/proxy/test_proxy_cli.py tests/unit/proxy/shutdown/test_graceful_shutdown_manager.py tests/unit/proxy/health_endpoints/test_graceful_shutdown_endpoints.py`: `233 passed`.
+- `pytest -q tests/unit/proxy/hooks/test_proxy_track_cost_callback.py tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py`: `1643 passed`.
+- `pytest -q oicm-litellm-layer/tests/deploy`: `217 passed`.
+- Spend-view unit tests: `12 passed, 29 skipped` locally without Postgres; the disposable-Postgres run during the same pass reported `44 passed` and `14 passed` for the ownership/repair suites.
+
+Still open before any prod rollout:
+
+- No prod cluster changes were made. The prod image and manifests need a clean rebuild from this tree, dev re-validation under realistic load, and explicit prod approval before applying.
+- Streaming accumulator and outbound JSON allocation work remains measurement-gated; the one-million concurrent stream data plane remains a separate custom workstream.
+- `LiteLLM_DailyUserSpend` and `LiteLLM_DailyTeamSpend` completeness still must be reconciled before switching Keys or Teams views.
+- Ledger coverage excludes contended team-member partial commits, budget-window writes, and model-performance rollups; those retain their existing retry/restore behavior.
+
 ## 9. Key references
 
 - Gateway manifests: `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml`, `deploy/overlays/{dev,prod}/gateway/{deployment.yaml,config.yaml}`, `deploy/base/gateway/config/litellm-config.yaml`, `deploy/prod/litellm-postgres-cluster.yaml`.

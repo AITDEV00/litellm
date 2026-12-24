@@ -1,8 +1,11 @@
+# Dev overlay patch only; never apply this file directly. It uses the distinct
+# dev name so a direct apply cannot replace the prod Secret, and kustomize
+# matches it to the base token through the target in kustomization.yaml.
 ---
 apiVersion: v1
 kind: Secret
 metadata:
-  name: litellm-drain-token
+  name: litellm-drain-token-dev
   namespace: adeo-litellm
 type: Opaque
 stringData:

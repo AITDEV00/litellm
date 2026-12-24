@@ -2930,7 +2930,7 @@ _LIVE_COUNTERS: Final = {
 }
 
 
-async def _fail_request(logger: ProxyDBLogger, failure: Mapping[str, object]) -> None:
+async def _fail_request(logger: ProxyDBLogger, failure: Mapping[str, object], *, settle_counters: bool = True) -> None:
     await logger.async_post_call_failure_hook(
         request_data={
             "model": "gpt-4.1",
@@ -2949,6 +2949,9 @@ async def _fail_request(logger: ProxyDBLogger, failure: Mapping[str, object]) ->
             project_id="project-1",
         ),
     )
+    if settle_counters:
+        while pending := tuple(logger._pending_increments):  # pyright: ignore[reportPrivateUsage]  # deterministic drain of background failure counters
+            await asyncio.gather(*pending)
 
 
 async def _counter_values(counters: DualCache) -> dict[str, float]:
@@ -3119,8 +3122,9 @@ async def test_a_failing_spend_counter_store_is_still_sent_every_failure_spend_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_a_slow_spend_counter_store_lets_the_failure_out_and_raises_the_counters_once_it_answers():
+async def test_a_slow_spend_counter_store_does_not_stall_the_failure_and_still_raises_the_counters(
+    caplog: pytest.LogCaptureFixture,
+):
     store_answers: Final = asyncio.Event()
     raised_cost: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
 
@@ -3128,19 +3132,29 @@ async def test_a_slow_spend_counter_store_lets_the_failure_out_and_raises_the_co
         await store_answers.wait()
         raised_cost.set_result(counter_args["response_cost"])
 
-    logger: Final = ProxyDBLogger(spend_counters=lambda: slow_counter_store, failure_counter_wait_seconds=0)
-
-    await _fail_request(
-        logger,
-        {
-            "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
-            "response_cost": 0.125,
-        },
+    writer: Final = SimpleNamespace(update_database=AsyncMock(return_value=True))
+    logger: Final = ProxyDBLogger(
+        spend_counters=lambda: slow_counter_store,
+        spend_writer=lambda: cast(DBSpendUpdateWriter, writer),
     )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        await asyncio.wait_for(
+            _fail_request(
+                logger,
+                {
+                    "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+                    "response_cost": 0.125,
+                },
+                settle_counters=False,
+            ),
+            timeout=0.75,
+        )
     assert not raised_cost.done()
+    assert "took over" not in caplog.text
 
     store_answers.set()
-    assert await raised_cost == 0.125
+    assert await asyncio.wait_for(raised_cost, timeout=5.0) == 0.125
 
 
 @pytest.mark.asyncio

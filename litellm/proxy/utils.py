@@ -8702,7 +8702,11 @@ class ProxyUpdateSpend:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         end_user_list_transactions: dict[str, float],
+        ledger_batch_id: str | None = None,
     ):
+        from litellm.proxy.db.spend_update_ledger import claim_spend_update, main_table_ledger_key
+
+        ledger_key: Final = main_table_ledger_key(ledger_batch_id, "LiteLLM_EndUserTable")
         for i in range(n_retry_times + 1):
             start_time = time.time()
             try:
@@ -8710,6 +8714,8 @@ class ProxyUpdateSpend:
                     db_span("update_end_user_spend", "LiteLLM_EndUserTable"),
                     prisma_client.db.tx(timeout=timedelta(seconds=60)) as transaction,
                 ):
+                    if ledger_key is not None and not await claim_spend_update(transaction, ledger_key):
+                        break
                     batcher: _EndUserSpendBatch
                     async with transaction.batch_() as batcher:
                         # Sort by end_user_id for consistent lock ordering across pods to prevent deadlocks.

@@ -138,6 +138,10 @@ spec:
                   key: drain-token
             - name: GRACEFUL_SHUTDOWN_TIMEOUT
               value: "80"
+            - name: LITELLM_TERMINATION_GRACE_PERIOD_SECONDS
+              value: "120"
+            - name: LITELLM_DRAIN_STATE_DIR
+              value: "/tmp/litellm-drain"
             - name: UI_LOGO_PATH
               value: /app/assets/adeo-ai-gateway.jpg
             - name: LITELLM_FAVICON_URL
@@ -211,25 +215,74 @@ spec:
                     import threading
                     import time
                     import urllib.request
+                    from pathlib import Path
 
-                    time.sleep(5)
+                    def positive_float(name, default):
+                        raw = os.environ.get(name)
+                        if raw is None:
+                            return default
+                        try:
+                            value = float(raw)
+                        except (TypeError, ValueError):
+                            return default
+                        return value if value > 0 else default
+
+                    def configured_workers():
+                        raw = os.environ.get("LITELLM_WORKER_COUNT")
+                        if raw:
+                            try:
+                                value = int(raw)
+                                if value > 0:
+                                    return value
+                            except ValueError:
+                                pass
+                        try:
+                            args = [
+                                part.decode(errors="ignore")
+                                for part in Path("/proc/1/cmdline").read_bytes().split(b"\0")
+                                if part
+                            ]
+                            index = args.index("--num_workers")
+                            value = int(args[index + 1])
+                            if value > 0:
+                                return value
+                        except (OSError, ValueError, IndexError):
+                            pass
+                        return 1
+
+                    grace = positive_float("LITELLM_TERMINATION_GRACE_PERIOD_SECONDS", 120.0)
+                    graceful = positive_float("GRACEFUL_SHUTDOWN_TIMEOUT", 80.0)
+                    reserve = max(1.0, min(grace * 0.2, 15.0))
+                    budget = max(0.1, min(graceful + 5.0, grace - reserve))
+                    workers = configured_workers()
+                    attempts = max(1, workers * 4)
+                    state_dir = Path(os.environ.get("LITELLM_DRAIN_STATE_DIR", "/tmp/litellm-drain"))
+                    state_dir.mkdir(parents=True, exist_ok=True)
+                    deadline = time.monotonic() + budget
+                    (state_dir / "drain-requested").write_text(str(time.time()))
                     token = os.environ.get("DRAIN_ENDPOINT_TOKEN", "")
+                    url = os.environ.get("DRAIN_ENDPOINT_URL", "http://127.0.0.1:4000/health/drain")
 
                     def drain():
                         try:
-                            request = urllib.request.Request(
-                                "http://127.0.0.1:4000/health/drain",
-                                headers={"X-Drain-Token": token},
-                            )
-                            urllib.request.urlopen(request, timeout=10).read()
+                            request = urllib.request.Request(url, headers={"X-Drain-Token": token})
+                            urllib.request.urlopen(request, timeout=budget).read()
                         except Exception:
                             pass
 
-                    threads = [threading.Thread(target=drain, daemon=True) for _ in range(16)]
+                    threads = [threading.Thread(target=drain, daemon=True) for _ in range(attempts)]
                     for thread in threads:
                         thread.start()
+                    while time.monotonic() < deadline:
+                        if len(list(state_dir.glob("worker-*.done"))) >= workers:
+                            break
+                        time.sleep(0.2)
+                    join_deadline = min(deadline, time.monotonic() + 1.0)
                     for thread in threads:
-                        thread.join(timeout=15)
+                        remaining = join_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        thread.join(timeout=remaining)
           volumeMounts:
             - name: config
               mountPath: /app/config.yaml
@@ -240,6 +293,8 @@ spec:
             - name: logo
               mountPath: /app/assets
               readOnly: true
+            - name: drain-state
+              mountPath: /tmp/litellm-drain
           # Probes must tolerate event-loop stalls >1s. Under streaming load a
           # 1s probe timeout caused a liveness-kill loop and 503 outages
           # (2026-12-23). 5s x 5 failures gives ~75s of tolerance before restart.
@@ -281,3 +336,6 @@ spec:
         - name: logo
           configMap:
             name: litellm-logo
+        - name: drain-state
+          emptyDir:
+            sizeLimit: 1Mi

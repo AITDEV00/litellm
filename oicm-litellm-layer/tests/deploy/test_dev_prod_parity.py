@@ -18,13 +18,13 @@ from __future__ import annotations
 
 import base64
 import re
-import subprocess
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlparse
 
 import pytest
 import yaml
+from tests.deploy.helpers import by_key, render_overlay
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _OVERLAYS: Final = _LAYER_ROOT / "deploy" / "overlays"
@@ -170,31 +170,19 @@ _EXPECTED_TOP_LEVEL_CONFIG_DIFFS: Final = frozenset(
 )
 
 
-def _render(overlay: str) -> list[dict]:
+def _render(overlay: str) -> dict[str, dict]:
     """Render one overlay the way the Makefile applies it."""
-    result = subprocess.run(
-        ["kubectl", "kustomize", str(_OVERLAYS / overlay)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        pytest.fail(f"kubectl kustomize {overlay} failed:\n{result.stderr}")
-    return [d for d in yaml.safe_load_all(result.stdout) if isinstance(d, dict)]
-
-
-def _by_key(docs: list[dict]) -> dict[str, dict]:
-    return {f"{d['kind']}/{d['metadata']['name']}": d for d in docs}
+    return by_key(render_overlay(overlay))
 
 
 @pytest.fixture(scope="module")
 def prod() -> dict[str, dict]:
-    return _by_key(_render("prod"))
+    return _render("prod")
 
 
 @pytest.fixture(scope="module")
 def dev() -> dict[str, dict]:
-    return _by_key(_render("dev"))
+    return _render("dev")
 
 
 def _container(doc: dict) -> dict:
@@ -375,9 +363,7 @@ def test_deployment_image_and_probe_shape_match(prod: dict[str, dict], dev: dict
         f"dev image must run the -dev channel tag, got {dev_tag!r}. "
         "The bare branch tag is not a channel; publishing it must stay impossible."
     )
-    dev_mounts = [
-        mount for mount in dev_container.get("volumeMounts", []) if mount.get("name") != "collector-socket"
-    ]
+    dev_mounts = [mount for mount in dev_container.get("volumeMounts", []) if mount.get("name") != "collector-socket"]
     assert prod_container.get("volumeMounts") == dev_mounts, (
         "the two Deployments must mount the same volumes at the same paths bar the dev-only collector socket"
     )
@@ -612,9 +598,7 @@ def test_dev_and_prod_database_urls_target_different_hosts(prod: dict[str, dict]
 
 
 def _container_named(doc: dict, name: str) -> dict:
-    return next(
-        container for container in doc["spec"]["template"]["spec"]["containers"] if container["name"] == name
-    )
+    return next(container for container in doc["spec"]["template"]["spec"]["containers"] if container["name"] == name)
 
 
 def _env_sources_for(doc: dict, container_name: str) -> dict[str, object]:
@@ -647,14 +631,45 @@ def test_collector_sidecar_is_dev_only(prod: dict[str, dict], dev: dict[str, dic
     assert dev_collector["image"] == dev_gateway["image"]
 
 
+_COLLECTOR_DATA_PLANE_ENV: Final = frozenset(
+    {
+        "LITELLM_MASTER_KEY",
+        "LITELLM_SALT_KEY",
+        "DATABASE_HOST",
+        "DATABASE_USERNAME",
+        "DATABASE_PASSWORD",
+        "DATABASE_NAME",
+        "LITELLM_PGBOUNCER_ENABLED",
+        "REDIS_HOST",
+        "REDIS_PORT",
+        "REDIS_DB",
+        "REDIS_PASSWORD",
+        "REDIS_CONNECTION_POOL_TIMEOUT",
+        "STORE_MODEL_IN_DB",
+        "LITELLM_COLLECTOR_ENABLED",
+        "LITELLM_COLLECTOR_ADDRESS",
+        "LITELLM_COLLECTOR_BUFFER_SIZE",
+        "LITELLM_COLLECTOR_ON_UNAVAILABLE",
+        "LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS",
+        "MALLOC_ARENA_MAX",
+        "MALLOC_TRIM_THRESHOLD_",
+        "MALLOC_MMAP_THRESHOLD_",
+    }
+)
+_COLLECTOR_ONLY_ENV: Final = frozenset({"CONFIG_FILE_PATH", "LITELLM_JOB_ROLE"})
+
+
 def test_dev_collector_env_matches_gateway_env(dev: dict[str, dict]) -> None:
     """The dev collector must never see a different DB, Redis, or secret source than the dev gateway."""
     deployment = dev["Deployment/litellm-proxy-dev"]
     gateway = _env_sources_for(deployment, "litellm")
     collector = _env_sources_for(deployment, "collector")
-    assert set(collector) - set(gateway) == {"CONFIG_FILE_PATH", "LITELLM_JOB_ROLE"}
-    assert set(gateway) - set(collector) == set()
-    for key, source in gateway.items():
-        assert collector[key] == source, (
-            f"collector {key} differs from the gateway's source: {collector[key]} != {source}"
-        )
+    assert set(collector) - set(gateway) == _COLLECTOR_ONLY_ENV
+    assert _COLLECTOR_DATA_PLANE_ENV <= set(collector), "collector is missing required data-plane env"
+    assert _COLLECTOR_DATA_PLANE_ENV <= set(gateway), "gateway is missing shared data-plane env"
+    for key, source in collector.items():
+        if key in _COLLECTOR_ONLY_ENV:
+            continue
+        assert gateway[key] == source, f"collector {key} differs from the gateway's source: {source} != {gateway[key]}"
+    assert "DRAIN_ENDPOINT_TOKEN" not in collector
+    assert "PROXY_BASE_URL" not in collector

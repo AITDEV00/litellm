@@ -19,12 +19,14 @@ granularity of ``InFlightRequestsMiddleware``.
 """
 
 import asyncio
+import json
 import os
 import signal
 import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from pathlib import Path
 from types import FrameType
 from typing import Final
 
@@ -37,6 +39,9 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
 DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Final = 30.0
 _DRAIN_POLL_INTERVAL: Final = 0.1
 _DRAIN_LOG_INTERVAL: Final = 5.0
+DRAIN_STATE_DIR_ENV: Final = "LITELLM_DRAIN_STATE_DIR"
+DRAIN_REQUEST_FILENAME: Final = "drain-requested"
+DRAIN_MARKER_POLL_INTERVAL: Final = 0.25
 
 
 class GracefulShutdownManager:
@@ -49,11 +54,27 @@ class GracefulShutdownManager:
     _shutdown_started_at: float | None = None
     _drain_performed: bool = False
     _sigterm_handler: Callable[[int, FrameType | None], None] | None = None
+    _drain_watch_task: asyncio.Task[None] | None = None
+
+    @classmethod
+    def drain_state_dir(cls) -> Path | None:
+        raw: Final = os.getenv(DRAIN_STATE_DIR_ENV)
+        if not raw:
+            return None
+        return Path(raw)
+
+    @classmethod
+    def drain_request_file(cls) -> Path | None:
+        state_dir: Final = cls.drain_state_dir()
+        return None if state_dir is None else state_dir / DRAIN_REQUEST_FILENAME
 
     @classmethod
     def is_shutting_down(cls) -> bool:
         """Whether this worker has begun graceful shutdown."""
-        return cls._is_shutting_down
+        if cls._is_shutting_down:
+            return True
+        request_file: Final = cls.drain_request_file()
+        return request_file is not None and request_file.exists()
 
     @classmethod
     def get_timeout(cls) -> float:
@@ -121,6 +142,50 @@ class GracefulShutdownManager:
             cls._sigterm_handler = None
 
     @classmethod
+    def start_drain_watcher(cls) -> asyncio.Task[None] | None:
+        state_dir: Final = cls.drain_state_dir()
+        if state_dir is None:
+            return None
+        existing: Final = cls._drain_watch_task
+        if existing is not None and not existing.done():
+            return existing
+        task: Final[asyncio.Task[None]] = asyncio.create_task(cls._watch_drain_request(state_dir))
+        cls._drain_watch_task = task
+        return task
+
+    @classmethod
+    async def _watch_drain_request(cls, state_dir: Path) -> None:
+        request_file: Final = state_dir / DRAIN_REQUEST_FILENAME
+        while not request_file.exists():
+            await asyncio.sleep(DRAIN_MARKER_POLL_INTERVAL)
+        cls.start_shutdown()
+        await cls.wait_for_drain()
+
+    @classmethod
+    def _write_worker_status(cls, *, drained_requests: int, timed_out: bool, elapsed_seconds: float) -> None:
+        state_dir: Final = cls.drain_state_dir()
+        if state_dir is None:
+            return
+        pid: Final = os.getpid()
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            target_file: Final = state_dir / f"worker-{pid}.done"
+            temp_file: Final = state_dir / f".worker-{pid}.tmp"
+            temp_file.write_text(
+                json.dumps(
+                    {
+                        "pid": pid,
+                        "drained_requests": drained_requests,
+                        "timed_out": timed_out,
+                        "elapsed_seconds": round(elapsed_seconds, 3),
+                    }
+                )
+            )
+            temp_file.replace(target_file)
+        except OSError as error:
+            verbose_proxy_logger.warning("could not write drain status for pid %s: %s", pid, error)
+
+    @classmethod
     async def wait_for_drain(
         cls,
         timeout: float | None = None,
@@ -168,18 +233,29 @@ class GracefulShutdownManager:
         last_log = start
 
         if timeout <= 0:
-            return max(0, initial - target)
+            drained_immediately: Final[int] = max(0, initial - target)
+            cls._write_worker_status(
+                drained_requests=drained_immediately,
+                timed_out=initial > target,
+                elapsed_seconds=time.monotonic() - start,
+            )
+            return drained_immediately
 
         while True:
             current = count_fn()
             if current <= target:
-                drained = max(0, initial - current)
+                drained_now: Final[int] = max(0, initial - current)
                 verbose_proxy_logger.info(
                     "graceful_shutdown_complete drained_requests=%s elapsed_s=%.2f",
-                    drained,
+                    drained_now,
                     time.monotonic() - start,
                 )
-                return drained
+                cls._write_worker_status(
+                    drained_requests=drained_now,
+                    timed_out=False,
+                    elapsed_seconds=time.monotonic() - start,
+                )
+                return drained_now
 
             elapsed = time.monotonic() - start
             if elapsed >= timeout:
@@ -190,7 +266,13 @@ class GracefulShutdownManager:
                     elapsed,
                     timeout,
                 )
-                return max(0, initial - current)
+                drained_on_timeout: Final[int] = max(0, initial - current)
+                cls._write_worker_status(
+                    drained_requests=drained_on_timeout,
+                    timed_out=True,
+                    elapsed_seconds=elapsed,
+                )
+                return drained_on_timeout
 
             now = time.monotonic()
             if now - last_log >= log_interval:
@@ -206,6 +288,10 @@ class GracefulShutdownManager:
     @classmethod
     def reset(cls) -> None:
         """Reset state. Intended for use in tests."""
+        task: Final = cls._drain_watch_task
+        cls._drain_watch_task = None
+        if task is not None and not task.done():
+            task.cancel()
         cls._is_shutting_down = False
         cls._shutdown_started_at = None
         cls._drain_performed = False

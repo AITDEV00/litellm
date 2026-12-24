@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import time
 from collections import UserDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, MutableMapping, Sequence
@@ -109,6 +110,13 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
     )
 
 
+def is_collector_job_role() -> bool:
+    """True when this process runs as the sidecar collector, which serves no HTTP or MCP traffic."""
+    from litellm.proxy.spend_tracking.spend_event_producer import COLLECTOR_JOB_ROLE
+
+    return os.environ.get("LITELLM_JOB_ROLE") == COLLECTOR_JOB_ROLE
+
+
 class CatalogSnapshots:
     def __init__(self, manager: MCPServerManager) -> None:
         self.manager = manager
@@ -147,6 +155,8 @@ class CatalogSnapshots:
 
         from litellm.proxy.proxy_server import prisma_client
 
+        if is_collector_job_role():
+            return _snapshot(self.manager, self._database_identity)
         if prisma_client is None:
             return _snapshot(self.manager, self._database_identity)
         from litellm.proxy.proxy_server import should_load_db_object
@@ -272,6 +282,9 @@ class CatalogSnapshots:
         from litellm.proxy._experimental.mcp_server.db import get_mcp_catalog_revision
         from litellm.proxy.proxy_server import prisma_client
 
+        if is_collector_job_role():
+            verbose_logger.debug("Skipping MCP catalog reload in collector role")
+            return
         revision: Final = await get_mcp_catalog_revision(prisma_client) if prisma_client is not None else None
         async with self._refresh_lock:
             await self._publish_refresh(revision)

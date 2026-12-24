@@ -23,8 +23,8 @@ import logging
 import os
 import sys
 import threading
-import time
 import tracemalloc
+from functools import lru_cache
 from typing import Final
 
 # The proxy logger is NOTSET unless --detailed_debug is passed, which makes
@@ -66,9 +66,17 @@ def _current_rss_mb() -> float | None:
     try:
         with open("/proc/self/statm", encoding="ascii") as statm:
             resident_pages: Final = int(statm.read().split()[1])
-    except Exception:  # noqa: BLE001 - a sampling problem must never fail the proxy
+        return resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+    except (OSError, ValueError, IndexError):
         return None
-    return resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+
+
+@lru_cache(maxsize=1)
+def _warn_prometheus_registry_drift() -> None:
+    monitor_logger.warning(
+        "%s prometheus_client registry internals changed; prom_metrics unavailable",
+        _MONITOR_LOG_PREFIX,
+    )
 
 
 def _prometheus_metric_count() -> int | None:
@@ -80,16 +88,21 @@ def _prometheus_metric_count() -> int | None:
     try:
         from prometheus_client import REGISTRY
 
-        return len(REGISTRY._names_to_collectors)  # pyright: ignore[reportPrivateUsage]  # prometheus_client exposes no public family-count API
-    except Exception:  # noqa: BLE001 - a sampling problem must never fail the proxy
+        names_to_collectors: Final = REGISTRY._names_to_collectors  # pyright: ignore[reportPrivateUsage]  # prometheus_client exposes no public family-count API
+    except ImportError:
         return None
-
-
-def _allocated_block_count() -> int | None:
+    except AttributeError:
+        _warn_prometheus_registry_drift()
+        return None
     try:
-        return sys.getallocatedblocks()
-    except Exception:  # noqa: BLE001 - a sampling problem must never fail the proxy
+        return len(names_to_collectors)
+    except TypeError:
+        _warn_prometheus_registry_drift()
         return None
+
+
+def _allocated_block_count() -> int:
+    return sys.getallocatedblocks()
 
 
 def _gc_summary() -> str:
@@ -99,15 +112,15 @@ def _gc_summary() -> str:
     try:
         collections: Final = ",".join(str(gen.get("collections", 0)) for gen in gc.get_stats())
         counts: Final = ",".join(str(count) for count in gc.get_count())
-    except Exception:  # noqa: BLE001 - a sampling problem must never fail the proxy
+    except (AttributeError, RuntimeError, TypeError, ValueError):
         return "gc_collections=unknown gc_count=unknown alloc_blocks=unknown"
     blocks: Final = _allocated_block_count()
-    return f"gc_collections={collections} gc_count={counts} alloc_blocks={blocks if blocks is not None else 'unknown'}"
+    return f"gc_collections={collections} gc_count={counts} alloc_blocks={blocks}"
 
 
-def _log_sample(extra: str = "") -> None:
+def _log_sample(extra: str = "", *, rss_mb: float | None = None) -> None:
     """Emit one structured mem_monitor line with all Tier-1 gauges."""
-    rss: Final = _current_rss_mb()
+    rss: Final = _current_rss_mb() if rss_mb is None else rss_mb
     peak_rss: Final = _peak_rss_mb()
     metrics: Final = _prometheus_metric_count()
     monitor_logger.info(
@@ -128,7 +141,7 @@ def _peak_rss_mb() -> float | None:
         import resource
 
         ru_maxrss: Final = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    except Exception:  # noqa: BLE001 - a sampling problem must never fail the proxy
+    except (ImportError, OSError, ValueError):
         return None
     return float(ru_maxrss) / 1024
 
@@ -154,9 +167,12 @@ class MemoryMonitor:
         self.sample_interval_seconds: Final = sample_interval_seconds
         self.attribution_window_seconds: Final = attribution_window_seconds
         self._last_rss_mb: float | None = None
-        self._last_sample_monotonic: float | None = None
-        self._attribution_running: bool = False
         self._attribution_task: asyncio.Task[None] | None = None
+
+    @property
+    def _attribution_running(self) -> bool:
+        task: Final = self._attribution_task
+        return task is not None and not task.done()
 
     def _should_arm_attribution(self) -> bool:
         return not self._attribution_running and get_tracemalloc_attribution_enabled()
@@ -164,19 +180,17 @@ class MemoryMonitor:
     def _start_attribution_task(self) -> None:
         if self._attribution_running:
             return
-        self._attribution_running = True
         try:
             loop: Final = asyncio.get_running_loop()
             task: Final = loop.create_task(self._run_attribution_window())
         except RuntimeError:
-            self._attribution_running = False
             return
         self._attribution_task = task
         task.add_done_callback(self._on_attribution_task_done)
 
-    def _on_attribution_task_done(self, _task: asyncio.Task[None]) -> None:
-        self._attribution_task = None
-        self._attribution_running = False
+    def _on_attribution_task_done(self, task: asyncio.Task[None]) -> None:
+        if self._attribution_task is task:
+            self._attribution_task = None
 
     async def sample(self) -> None:
         """One scheduled sample. Cheap; safe to run concurrently with traffic."""
@@ -196,9 +210,8 @@ class MemoryMonitor:
             else ""
         )
         self._last_rss_mb = rss
-        self._last_sample_monotonic = time.monotonic()
 
-        _log_sample(extra)
+        _log_sample(extra, rss_mb=rss)
 
         if arm_attribution:
             self._start_attribution_task()
@@ -212,7 +225,6 @@ class MemoryMonitor:
         """
         if not get_tracemalloc_attribution_enabled():
             return
-        self._attribution_running = True
         # Only the starter may stop it. Another component may already have
         # tracing on for its own reasons, and stopping that would blind it
         # for the rest of the process.
@@ -254,15 +266,14 @@ class MemoryMonitor:
                 traced[0] / (1024 * 1024),
                 traced[1] / (1024 * 1024),
             )
-        except Exception as e:  # noqa: BLE001 - the monitor must never crash the proxy
+        except Exception as e:  # noqa: BLE001 - attribution failures must be reported without failing sampling
             monitor_logger.warning("%s attribution window failed: %s", _MONITOR_LOG_PREFIX, e)
         finally:
             if started_tracing:
                 try:
                     tracemalloc.stop()
-                except Exception as stop_err:  # noqa: BLE001 - releasing the tracer must never crash the proxy
+                except RuntimeError as stop_err:
                     monitor_logger.warning("%s tracemalloc.stop() failed: %s", _MONITOR_LOG_PREFIX, stop_err)
-            self._attribution_running = False
 
 
 def get_sample_interval_seconds() -> int:

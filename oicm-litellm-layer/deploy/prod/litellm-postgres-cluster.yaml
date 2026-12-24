@@ -1,12 +1,11 @@
 # Mirror of the live CNPG cluster (originally deployed via Helm release `oicm`,
-# then patched out-of-band: data storage 50Gi -> 100Gi on 2026-09-08 after the
-# data volume filled and the primary crash-looped). Keep this file in sync with
-# `kubectl get cluster adeo-litellm-postgres -n adeo-litellm` — a helm upgrade of release
-# `oicm` with stale values would revert spec.storage.size back to 50Gi.
+# later patched out-of-band: instances reduced to 1 and storage expanded to
+# 200Gi after the data volume filled). Keep this file in sync with
+# `kubectl get cluster adeo-litellm-postgres -n adeo-litellm`; a helm upgrade of
+# release `oicm` with stale values would revert spec.storage.size.
 #
-# Filled-disk postmortem: LiteLLM_SpendLogs grew to 48 GB in 75 days with no
-# retention configured. Consider adding maximum_spend_logs_retention_period to
-# general_settings in litellm-proxy.yaml before this refills the volume.
+# This file carries reload-safe parameter tuning. Postmaster-context or static
+# parameters wait for a planned restart and backup window.
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -62,7 +61,7 @@ spec:
       logging_collector: "on"
       maintenance_work_mem: 512MB
       max_connections: "200"
-      # max_parallel_workers is postmaster-context; defer to the planned restart window.
+      # max_parallel_workers is postmaster-context and waits for the restart/backup window.
       max_parallel_workers_per_gather: "2"
       max_replication_slots: "32"
       max_wal_size: 4GB

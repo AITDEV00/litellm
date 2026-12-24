@@ -1,14 +1,7 @@
-# The dev gateway's config values: the complete dev/prod delta from
-# deploy/base/gateway/config/litellm-config.yaml.
-#
-# This is a strategic-merge patch on the BASE name (`litellm-config`), applied
-# before `nameSuffix: -dev` renames it. It must carry the namespace, or its
-# resource ID is `[noNs]` and it matches nothing.
-#
-# `data.config.yaml` is a single string value, so a strategic merge replaces the
-# whole block: this file holds the COMPLETE dev config, not just the changed
-# keys. tests/deploy/test_dev_prod_parity.py renders both overlays and fails if
-# dev and prod diverge in any way this file does not declare.
+# Dev gateway config overlay: the base litellm-config plus the KEDA callback and
+# JWT-auth block. The namespace must match the base name before nameSuffix
+# renames it. A strategic merge replaces the whole data.config.yaml string, so
+# base changes must be mirrored here; parity tests fail on drift.
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -33,24 +26,10 @@ data:
         - dynamic_rate_limiter_v3_htb
         - litellm_hooks.priority_bridge.priority_bridge
         - prometheus
-        # Infers/stamps metadata.session_id for no-client-id traffic so
-        # session_affinity can pin a conversation to one replica (prefix KV reuse).
-        # The loader needs an instance, not a class: proxy_handler_instance is a
-        # module-level singleton whose cache binds per-request. Enabled via
-        # SESSION_IDENTITY_ENABLED=true on the dev pod.
         - litellm.router_utils.session_identity.resolver.proxy_handler_instance
-        # KEDA autoscaling signal: per-model concurrent-request gauge, labeled
-        # by OICM uuid, exposed on /metrics for the ScaledObject queries.
-        # Dev-only until proven; the base config stays without it.
+        # Dev-only KEDA concurrency gauge for the ScaledObject queries.
         - litellm_hooks.keda_metrics.keda_metrics
-        # Restores the caller's own gateway bearer onto `adeo/auto` requests so
-        # Switchyard can replay it on the child model call, and restates the
-        # body content type on the outbound header map it rebuilds. The base
-        # carries it too; this full-file data patch must restate it or dev
-        # loses the hook and every cascade call 415s on the router.
         - litellm_hooks.switchyard_forward_auth.switchyard_forward_auth
-      # Require auth on the main-port /metrics endpoint. Prometheus scrapes the
-      # dedicated listener on port 4001 instead, which has no virtual-key auth.
       require_auth_for_metrics_endpoint: true
       priority_reservation:
         prior1: 0.50
@@ -65,26 +44,12 @@ data:
           priority: 100
         prior3:
           priority: 200
-      # EXEMPT METHOD: prior1 is fully exempt from priority enforcement (cap = 100% model RPM).
-      # prior2 and prior3 fall into a shared default_pool at default_priority.
-      # Use key-level rpm_limit on individual API keys to separate prior2/prior3.
-      # priority_reservation:
-      #   prior1: 1.0
-      # priority_reservation_settings:
-      #   saturation_threshold: 0.75
-      #   default_priority: 0.50
     router_settings:
       routing_strategy: usage-based-routing-v2
-      # Sticky sessions: a conversation keeps landing on the replica that served
-      # its earlier turns so vLLM/SGLang prefix KV cache is reused instead of
-      # re-prefilled on a second replica. Idle TTL, refreshed on every request.
       optional_pre_call_checks:
         - enforce_model_rate_limits
         - session_affinity
       deployment_affinity_ttl_seconds: 86400
-      # ---- Retry budget per exception class (preemptive, post-OOM hardening).
-      # AuthenticationError / BadRequest / ContentPolicyViolation almost never
-      # self-heal, so don't waste a retry; transient network/5xx do.
       retry_policy:
         InternalServerErrorRetries: 3
         ServiceUnavailableErrorRetries: 3
@@ -93,64 +58,25 @@ data:
         AuthenticationErrorRetries: 0
         BadRequestErrorRetries: 0
         ContentPolicyViolationErrorRetries: 0
-      # Floor for the exponential backoff in _calculate_retry_after; the actual
-      # sleep is max(this, INITIAL_RETRY_DELAY * 2**n) plus jitter.
       retry_after: 0.5
-      # Per-request and per-stream-chunk upper bounds so a stalled stream
-      # fails loud instead of hanging on the outer HTTP timeout. Non-streaming
-      # requests on big reasoning models can legitimately take several minutes.
-      # stream_timeout must exceed the LONGEST legitimate silence from sglang
-      # (which buffers tokens under load and emits them late), not just the
-      # average chunk gap. 300s covers Kimi-K3 deep-thinking batches.
       timeout: 600
       stream_timeout: 300
-      # Deployment health hysteresis: trip to cooldown after 3 fails, sleep 30s
-      # before retrying that deployment (default is 1 fail / 1s).
       allowed_fails: 3
       cooldown_time: 30
-      # Fallbacks intentionally omitted for now; to be configured separately.
     general_settings:
       user_url_allowed_hosts:
         - 127.0.0.1:4000
       use_redis_transaction_buffer: true
-      # Native PG partitioning: upstream creates daily partitions and drops
-      # them at retention. 999d means upstream never drops; the janitor
-      # CronJob owns actual retention (pressure-based, 60d floor).
       use_spend_logs_partitioning: true
       maximum_spend_logs_retention_period: "999d"
       maximum_spend_logs_retention_interval: "1h"
-      # Cancel the in-flight upstream LLM call when the client disconnects
-      # mid-request, so SGLang/vLLM abort the generation instead of burning
-      # GPU tokens into a dead pipe. Same value as prod (the base config
-      # owns it; this file repeats it because a strategic merge replaces the
-      # whole config.yaml string). Verified on dev: socket closed t+3s into a
-      # 4000-token generation, SGLang decode loop stopped at ~1500/4000 tokens
-      # within 1s. Streaming already aborts via the generator's disconnect
-      # handling; this flag covers the non-streaming path.
       cancel_on_disconnect: true
       max_request_size_mb: 16
       proxy_batch_write_at: 30
       enable_drain_endpoint: true
-      # Decouple gateway availability from Postgres (2026-09-08 incident:
-      # flush-retry CPU churn starved the event loop until liveness timed
-      # out and pods restarted). With this on: auth falls back to cached
-      # identity instead of 503 on cache misses, and the pod starts even
-      # when the DB is down. Spend-log queueing stays bounded (64MB,
-      # drop-oldest) so RAM cannot grow unboundedly while the DB is down.
       allow_requests_on_db_unavailable: true
-      # Accept a Microsoft Entra JWT as the bearer on data-plane routes, so a
-      # service that already holds the user's Microsoft token can call LiteLLM
-      # with it directly (no second login, no shared secret). Enterprise only;
-      # /health/license must report a license.
-      #
-      # JWT_AUDIENCE and JWT_ISSUER are NOT optional. With both unset,
-      # _build_decode_kwargs only checks signature and expiry, so any token
-      # minted by any app sharing Entra's signing keys would be accepted.
-      #
-      # The issuer is the literal `iss` the token carries. Entra emits the
-      # v1 form (sts.windows.net/...) on app-only tokens and the v2 form
-      # (login.microsoftonline.com/<tid>/v2.0) on delegated ones, and PyJWT
-      # matches `iss` exactly, so pin whichever form your callers present.
+      # Enterprise Entra JWT bearer auth (same shape as prod). JWT_AUDIENCE and
+      # JWT_ISSUER are required; pin the exact `iss` form (v1 or v2).
       enable_jwt_auth: true
       litellm_jwtauth:
         user_id_jwt_field: "oid"

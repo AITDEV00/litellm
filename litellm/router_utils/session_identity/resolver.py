@@ -22,8 +22,9 @@ here adds one Redis pipeline before routing but makes turn 1's lineage visible
 to turn 2. The success callback is therefore unnecessary and removed.
 
 Explicit/header ids short-circuit before request projection and chain building
-so the common case does no hashing work. Opt-in shadow teaching of their
-history is gated behind ``SESSION_IDENTITY_SHADOW_TEACH`` (default off).
+so the common case does no hashing work. Shadow teaching of their history is
+controlled by ``SessionIdentityConfig.shadow_teach`` (from
+``SESSION_IDENTITY_SHADOW_TEACH``, default on to preserve baseline id recovery).
 
 The hook never mutates ``data``: it returns a new dict carrying the updated
 metadata bucket (copy-on-write). Covers only the OpenAI chat surface
@@ -31,7 +32,6 @@ metadata bucket (copy-on-write). Covers only the OpenAI chat surface
 """
 
 import logging
-import os
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, cast
 
@@ -40,7 +40,9 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.router_utils.session_identity.config import SessionIdentityConfig
 from litellm.router_utils.session_identity.lineage import (
+    LEGACY_LINEAGE_CHUNK_SIZE_BYTES,
     IdentityResolution,
+    LineageMatch,
     build_chain,
     declared_id,
     scoped_declared_session_id,
@@ -69,16 +71,6 @@ _GENERATED_KEYS: Final = frozenset({"session_id", SESSION_ID_GENERATED_METADATA_
 # explicit/header ids larger than this are not shadow-taught into lineage
 _MAX_TEACH_ID_LEN: Final = 4096
 
-_SHADOW_TEACH_ENV: Final = "SESSION_IDENTITY_SHADOW_TEACH"
-_TRUTHY_VALUES: Final = frozenset({"1", "true", "yes", "on"})
-
-
-def _shadow_teach_enabled() -> bool:
-    raw: Final = os.getenv(_SHADOW_TEACH_ENV)
-    if raw is None:
-        return False
-    return raw.strip().lower() in _TRUTHY_VALUES
-
 
 def _header_session_id(data: Mapping[str, object]) -> str | None:
     normalized: Final = data.get("litellm_session_id")
@@ -92,14 +84,24 @@ class SessionIdentityResolver(CustomLogger):
     def __init__(self, config: SessionIdentityConfig | None = None, cache: "DualCache | None" = None):
         self.config: Final = config or SessionIdentityConfig()
         self._store: SessionIdentityStore | None = (
-            SessionIdentityStore(cache=cache, ttl_seconds=self.config.ttl_seconds) if cache is not None else None
+            SessionIdentityStore(
+                cache=cache,
+                ttl_seconds=self.config.ttl_seconds,
+                chunk_size_bytes=self.config.chunk_size_bytes,
+            )
+            if cache is not None
+            else None
         )
 
     def _store_for(self, cache: "DualCache") -> SessionIdentityStore | None:
         if not self.config.enabled or cache is None:
             return None
         if self._store is None or self._store.cache is not cache:
-            self._store = SessionIdentityStore(cache=cache, ttl_seconds=self.config.ttl_seconds)
+            self._store = SessionIdentityStore(
+                cache=cache,
+                ttl_seconds=self.config.ttl_seconds,
+                chunk_size_bytes=self.config.chunk_size_bytes,
+            )
         return self._store
 
     @staticmethod
@@ -156,6 +158,27 @@ class SessionIdentityResolver(CustomLogger):
         if chain:
             await self._shadow_teach(store, chain, model_group, scope, session_id)
 
+    async def _lookup_legacy(
+        self, store: SessionIdentityStore, request: RequestView, model_group: str, scope: str, chain: tuple[bytes, ...]
+    ) -> LineageMatch | None:
+        try:
+            legacy_chain: Final = (
+                chain
+                if self.config.chunk_size_bytes == LEGACY_LINEAGE_CHUNK_SIZE_BYTES
+                else build_chain(
+                    request=request,
+                    model_group=model_group,
+                    cache_salt=self.config.cache_salt,
+                    chunk_size=LEGACY_LINEAGE_CHUNK_SIZE_BYTES,
+                )
+            )
+        except Exception as e:  # noqa: BLE001  # fail-open: compatibility read must never block a request
+            verbose_logger.warning("session_identity: legacy chain build failed: %s", e)
+            return None
+        if not legacy_chain:
+            return None
+        return await store.lookup_legacy(chain=legacy_chain, model_group=model_group, scope=scope)
+
     async def _resolve(
         self, store: SessionIdentityStore, request: RequestView, chain: tuple[bytes, ...], model_group: str, scope: str
     ) -> IdentityResolution | None:
@@ -170,6 +193,11 @@ class SessionIdentityResolver(CustomLogger):
         if not chain:
             return None
         match: Final = await store.lookup(chain=chain, model_group=model_group, scope=scope)
+        if match is None:
+            legacy_match: Final = await self._lookup_legacy(store, request, model_group, scope, chain)
+            if legacy_match is not None and legacy_match.is_continuation():
+                # matched depth is in legacy-chain units; teach the full current chain
+                return IdentityResolution(session_id=legacy_match.session_id, matched_depth=0, source="history")
         if match is not None and match.is_continuation():
             return IdentityResolution(session_id=match.session_id, matched_depth=match.matched_depth, source="history")
         return IdentityResolution(
@@ -228,7 +256,7 @@ class SessionIdentityResolver(CustomLogger):
 
         explicit_id: Final = existing if isinstance(existing, str) and existing and not generated else header_id
         if isinstance(explicit_id, str) and explicit_id:
-            if _shadow_teach_enabled():
+            if self.config.shadow_teach:
                 await self._shadow_teach_explicit(
                     store=store, data=request_data, session_id=explicit_id, user_api_key_dict=user_api_key_dict
                 )

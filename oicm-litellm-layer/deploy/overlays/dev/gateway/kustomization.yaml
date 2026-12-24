@@ -35,7 +35,11 @@ patches:
   # ConfigMap: the config values that genuinely differ on dev.
   - path: config.yaml
   # Secret: dev uses its own drain token, never the prod value.
-  - path: drain-token.yaml
+  - target:
+      kind: Secret
+      name: litellm-drain-token
+      namespace: adeo-litellm
+    path: drain-token.yaml
   # PDB: one dev replica cannot drain with minAvailable: 1.
   - path: pdb.yaml
   # Drop the base DB Secret from dev entirely. `nameSuffix` would otherwise

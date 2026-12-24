@@ -28,7 +28,14 @@ from redis.exceptions import RedisError
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm.caching import RedisCache
+from litellm.caching.redis_cache import (
+    RedisCache,
+    RedisStreamClaimRequest,
+    RedisStreamErrorKind,
+    RedisStreamReadRequest,
+    RedisStreamReadResult,
+    classify_redis_stream_error,
+)
 from litellm.constants import (
     LITELLM_SPEND_BUFFER_USE_REDIS_STREAMS_ENV,
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
@@ -96,8 +103,14 @@ _DURABLE_STREAM_METHODS: Final = (
     "async_xadd_pipeline",
     "async_ensure_stream_consumer_group",
     "async_xreadgroup",
+    "async_xreadgroup_pipeline",
     "async_xack",
     "async_xautoclaim",
+    "async_xautoclaim_pipeline",
+    "async_xclaim",
+    "async_xclaim_pipeline",
+    "async_xpending_ids",
+    "async_get_stream_drain_metadata",
     "async_replace_stream_entries",
     "async_mark_stream_entries_committed",
     "async_get_stream_committed_entries",
@@ -210,6 +223,21 @@ def _legacy_list_payloads(popped: object) -> tuple[str, ...]:
     return (str(popped),)
 
 
+def _merge_stream_entries(
+    existing: tuple[RedisStreamEntry, ...],
+    incoming: tuple[RedisStreamEntry, ...],
+) -> tuple[RedisStreamEntry, ...]:
+    by_id: Final = MappingProxyType({entry.entry_id: entry for entry in (*existing, *incoming)})
+    return tuple(by_id.values())
+
+
+def _merge_deleted_stream_ids(
+    existing: tuple[str, ...],
+    incoming: tuple[str, ...],
+) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*existing, *incoming)))
+
+
 def _merged_payload_list(
     stream_entries: Sequence[RedisStreamEntry],
     legacy_entries: object,
@@ -236,6 +264,7 @@ class RedisUpdateBuffer:
         self._stream_consumer_name: Final = f"litellm-spend-buffer-{uuid.uuid4()}"
         self._pending_stream_entries: dict[str, tuple[RedisStreamEntry, ...]] = {}
         self._committed_stream_entry_ids: Mapping[str, frozenset[str]] = MappingProxyType({})
+        self._ensured_stream_groups: frozenset[str] = frozenset()
 
     @staticmethod
     def _spend_streams_flag_enabled() -> bool:
@@ -256,6 +285,23 @@ class RedisUpdateBuffer:
             and self._redis_supports_streams(self.redis_cache)
         )
 
+    def pending_stream_entry_ids(self, redis_key: str) -> tuple[str, ...]:
+        return tuple(entry.entry_id for entry in self._pending_stream_entries.get(redis_key, ()))
+
+    async def _ensure_stream_consumer_groups(self, stream_keys: Sequence[str], group: str) -> None:
+        cache: Final = self.redis_cache
+        if cache is None:
+            return
+        missing: Final = tuple(key for key in stream_keys if key not in self._ensured_stream_groups)
+
+        async def _ensure_one(stream_key: str) -> str:
+            _ = await cache.async_ensure_stream_consumer_group(stream_key, group)
+            return stream_key
+
+        ensured: Final = tuple([await _ensure_one(stream_key) for stream_key in missing])
+        if ensured:
+            self._ensured_stream_groups = self._ensured_stream_groups | frozenset(ensured)
+
     def _record_pending_stream_entries(
         self,
         entries_by_key: Mapping[str, tuple[RedisStreamEntry, ...]],
@@ -267,6 +313,14 @@ class RedisUpdateBuffer:
             else:
                 updated.pop(redis_key, None)
         self._pending_stream_entries = updated
+
+    def _drop_pending_stream_entry_ids(self, redis_key: str, entry_ids: frozenset[str]) -> None:
+        if not entry_ids:
+            return
+        remaining: Final = tuple(
+            entry for entry in self._pending_stream_entries.get(redis_key, ()) if entry.entry_id not in entry_ids
+        )
+        self._record_pending_stream_entries({redis_key: remaining})
 
     def _record_drained_stream_entries(
         self,
@@ -369,75 +423,232 @@ class RedisUpdateBuffer:
                 str(e),
             )
 
+    @staticmethod
+    def _require_stream_result(
+        outcome: RedisStreamReadResult | BaseException,
+        stream_key: str,
+        operation: str,
+    ) -> RedisStreamReadResult:
+        if isinstance(outcome, BaseException):
+            verbose_proxy_logger.error(
+                "Spend tracking - %s failed for stream %s. Error: %s",
+                operation,
+                stream_key,
+                str(outcome),
+            )
+            raise outcome
+        return outcome
+
+    async def _ack_deleted_stream_entries(self, redis_key: str, deleted_entry_ids: Sequence[str]) -> None:
+        if self.redis_cache is None or len(deleted_entry_ids) == 0:
+            return
+        stream_key: Final = _stream_key(redis_key)
+        try:
+            _ = await self.redis_cache.async_xack(
+                stream_key,
+                REDIS_SPEND_UPDATE_STREAM_GROUP,
+                deleted_entry_ids,
+            )
+        except Exception as e:  # noqa: BLE001  # deleted ids stay in the PEL and are retried on the next drain
+            verbose_proxy_logger.error(
+                "Spend tracking - failed to acknowledge deleted stream entries (key=%s). Error: %s",
+                redis_key,
+                str(e),
+            )
+            return
+        self._drop_pending_stream_entry_ids(redis_key, frozenset(deleted_entry_ids))
+
+    async def _fallback_reclaim_stream_entries(
+        self,
+        request: RedisStreamClaimRequest,
+    ) -> RedisStreamReadResult:
+        if self.redis_cache is None:
+            return RedisStreamReadResult()
+        pending_ids: Final = await self.redis_cache.async_xpending_ids(request.key, request.group, request.count)
+        if len(pending_ids) == 0:
+            return RedisStreamReadResult()
+        return await self.redis_cache.async_xclaim(
+            request.key,
+            request.group,
+            request.consumer,
+            request.min_idle_ms,
+            pending_ids,
+        )
+
+    async def _drain_stream_keys(
+        self,
+        redis_keys: Sequence[str],
+        limit: int,
+    ) -> Mapping[str, tuple[RedisStreamEntry, ...]]:
+        if self.redis_cache is None or len(redis_keys) == 0:
+            return MappingProxyType({})
+        cache: Final = self.redis_cache
+        group: Final = REDIS_SPEND_UPDATE_STREAM_GROUP
+        consumer: Final = self._stream_consumer_name
+        max_count: Final = max(1, limit)
+        stream_keys: Final = tuple(_stream_key(key) for key in redis_keys)
+        redis_key_by_stream: Final = MappingProxyType({_stream_key(key): key for key in redis_keys})
+        await self._ensure_stream_consumer_groups(stream_keys, group)
+
+        metadata_results: Final = await cache.async_get_stream_drain_metadata(stream_keys, group)
+        if len(metadata_results) != len(stream_keys):
+            raise ValueError(
+                f"stream drain metadata returned {len(metadata_results)} results for {len(stream_keys)} keys"
+            )
+        pending_counts: Final[dict[str, int]] = {}  # mutable-ok: accumulator for per-stream metadata loop
+        for stream_key, metadata in zip(stream_keys, metadata_results):
+            redis_key: Final = redis_key_by_stream[stream_key]
+            if isinstance(metadata, BaseException):
+                if classify_redis_stream_error(metadata) is RedisStreamErrorKind.MISSING_GROUP:
+                    self._ensured_stream_groups = frozenset(
+                        key for key in self._ensured_stream_groups if key != stream_key
+                    )
+                    await self._ensure_stream_consumer_groups((stream_key,), group)
+                    pending_counts[redis_key] = 0
+                    continue
+                verbose_proxy_logger.error(
+                    "Spend tracking - failed to read stream drain metadata for key %s. Error: %s",
+                    redis_key,
+                    str(metadata),
+                )
+                raise metadata
+            if metadata.committed_entry_ids:
+                self._record_committed_stream_entries(redis_key, metadata.committed_entry_ids)
+            pending_counts[redis_key] = metadata.pending_count
+        for redis_key in redis_keys:
+            await self._retry_committed_stream_acks(redis_key)
+
+        ordered_by_key: Final[dict[str, dict[str, RedisStreamEntry]]] = {
+            key: {} for key in redis_keys
+        }  # mutable-ok: dedup accumulator across stream drain pipelines
+        deleted_by_key: Final[
+            dict[str, tuple[str, ...]]
+        ] = {  # mutable-ok: replaces per-key tuple as pipeline results merge
+            key: () for key in redis_keys
+        }
+
+        own_requests: Final = tuple(
+            RedisStreamReadRequest(
+                key=_stream_key(redis_key),
+                group=group,
+                consumer=consumer,
+                start_id="0",
+                count=max_count,
+            )
+            for redis_key in redis_keys
+            if pending_counts.get(redis_key, 0) > 0
+        )
+        if own_requests:
+            own_results: Final = await cache.async_xreadgroup_pipeline(own_requests)
+            if len(own_results) != len(own_requests):
+                raise ValueError(
+                    f"XREADGROUP pipeline returned {len(own_results)} results for {len(own_requests)} requests"
+                )
+            for request, outcome in zip(own_requests, own_results):
+                redis_key: Final = redis_key_by_stream[request.key]
+                result: Final = self._require_stream_result(outcome, request.key, "XREADGROUP pending")
+                for entry in result.entries:
+                    ordered_by_key[redis_key].setdefault(entry.entry_id, entry)
+                deleted_by_key[redis_key] = _merge_deleted_stream_ids(
+                    deleted_by_key[redis_key], result.deleted_entry_ids
+                )
+
+        claim_requests: Final = tuple(
+            RedisStreamClaimRequest(
+                key=_stream_key(redis_key),
+                group=group,
+                consumer=consumer,
+                min_idle_ms=REDIS_SPEND_UPDATE_STREAM_CLAIM_IDLE_MS,
+                count=max_count - len(ordered_by_key[redis_key]),
+            )
+            for redis_key in redis_keys
+            if pending_counts.get(redis_key, 0) > len(ordered_by_key[redis_key])
+            and max_count - len(ordered_by_key[redis_key]) > 0
+        )
+        if claim_requests:
+            claim_results: Final = await cache.async_xautoclaim_pipeline(claim_requests)
+            if len(claim_results) != len(claim_requests):
+                raise ValueError(
+                    f"XAUTOCLAIM pipeline returned {len(claim_results)} results for {len(claim_requests)} requests"
+                )
+            for request, outcome in zip(claim_requests, claim_results):
+                redis_key = redis_key_by_stream[request.key]
+                if isinstance(outcome, BaseException):
+                    if classify_redis_stream_error(outcome) is RedisStreamErrorKind.UNSUPPORTED_COMMAND:
+                        result = await self._fallback_reclaim_stream_entries(request)
+                    else:
+                        verbose_proxy_logger.error(
+                            "Spend tracking - XAUTOCLAIM failed for stream %s. Error: %s",
+                            request.key,
+                            str(outcome),
+                        )
+                        raise outcome
+                else:
+                    result = outcome
+                for entry in result.entries:
+                    ordered_by_key[redis_key].setdefault(entry.entry_id, entry)
+                deleted_by_key[redis_key] = _merge_deleted_stream_ids(
+                    deleted_by_key[redis_key], result.deleted_entry_ids
+                )
+
+        new_requests: Final = tuple(
+            RedisStreamReadRequest(
+                key=_stream_key(redis_key),
+                group=group,
+                consumer=consumer,
+                start_id=">",
+                count=max_count - len(ordered_by_key[redis_key]),
+            )
+            for redis_key in redis_keys
+            if max_count - len(ordered_by_key[redis_key]) > 0
+        )
+        if new_requests:
+            new_results: Final = await cache.async_xreadgroup_pipeline(new_requests)
+            if len(new_results) != len(new_requests):
+                raise ValueError(
+                    f"XREADGROUP pipeline returned {len(new_results)} results for {len(new_requests)} requests"
+                )
+            for request, outcome in zip(new_requests, new_results):
+                redis_key = redis_key_by_stream[request.key]
+                result = self._require_stream_result(outcome, request.key, "XREADGROUP new")
+                for entry in result.entries:
+                    ordered_by_key[redis_key].setdefault(entry.entry_id, entry)
+                deleted_by_key[redis_key] = _merge_deleted_stream_ids(
+                    deleted_by_key[redis_key], result.deleted_entry_ids
+                )
+
+        drained_by_key: Final[
+            dict[str, tuple[RedisStreamEntry, ...]]
+        ] = {}  # mutable-ok: accumulator built while draining each key
+        for redis_key in redis_keys:
+            deleted_ids: Final = deleted_by_key.get(redis_key, ())
+            if deleted_ids:
+                await self._ack_deleted_stream_entries(redis_key, deleted_ids)
+            committed_ids: Final = self._committed_stream_entry_ids.get(redis_key, frozenset())
+            ordered: Final = ordered_by_key[redis_key]
+            committed_in_batch: Final = tuple(entry for entry in ordered.values() if entry.entry_id in committed_ids)
+            if committed_in_batch:
+                try:
+                    await self._ack_stream_entries(redis_key, committed_in_batch)
+                except Exception as e:  # noqa: BLE001  # keep filtering committed entries until XACK succeeds
+                    verbose_proxy_logger.error(
+                        "Spend tracking - failed to acknowledge previously committed stream entries (key=%s). "
+                        "They stay filtered until acknowledged. Error: %s",
+                        redis_key,
+                        str(e),
+                    )
+            entries: Final = tuple(entry for entry in ordered.values() if entry.entry_id not in committed_ids)
+            self._record_drained_stream_entries(redis_key, entries)
+            drained_by_key[redis_key] = entries
+        return MappingProxyType(drained_by_key)
+
     async def _drain_stream_key(
         self,
         redis_key: str,
         limit: int,
     ) -> tuple[RedisStreamEntry, ...]:
-        if self.redis_cache is None:
-            return ()
-        stream_key: Final = _stream_key(redis_key)
-        group: Final = REDIS_SPEND_UPDATE_STREAM_GROUP
-        consumer: Final = self._stream_consumer_name
-        await self.redis_cache.async_ensure_stream_consumer_group(stream_key, group)
-        remote_committed: Final = await self.redis_cache.async_get_stream_committed_entries(stream_key)
-        if remote_committed:
-            self._record_committed_stream_entries(redis_key, remote_committed)
-        await self._retry_committed_stream_acks(redis_key)
-        committed_ids: Final = self._committed_stream_entry_ids.get(redis_key, frozenset())
-        max_count: Final = max(1, limit)
-        ordered: Final[dict[str, RedisStreamEntry]] = {}
-        own_pending: Final = await self.redis_cache.async_xreadgroup(
-            stream_key, group, consumer, max_count, start_id="0"
-        )
-        for entry in own_pending:
-            ordered.setdefault(entry.entry_id, entry)
-        remaining: Final = max_count - len(ordered)
-        if remaining > 0:
-            claimed: Final = await self._reclaim_stream_entries(stream_key, group, consumer, remaining)
-            for entry in claimed:
-                ordered.setdefault(entry.entry_id, entry)
-        remaining_after_claim: Final = max_count - len(ordered)
-        if remaining_after_claim > 0:
-            new_entries: Final = await self.redis_cache.async_xreadgroup(
-                stream_key, group, consumer, remaining_after_claim, start_id=">"
-            )
-            for entry in new_entries:
-                ordered.setdefault(entry.entry_id, entry)
-        committed_in_batch: Final = tuple(entry for entry in ordered.values() if entry.entry_id in committed_ids)
-        if committed_in_batch:
-            try:
-                await self._ack_stream_entries(redis_key, committed_in_batch)
-            except Exception as e:  # noqa: BLE001  # keep filtering committed entries until XACK succeeds
-                verbose_proxy_logger.error(
-                    "Spend tracking - failed to acknowledge previously committed stream entries (key=%s). "
-                    "They stay filtered until acknowledged. Error: %s",
-                    redis_key,
-                    str(e),
-                )
-        entries: Final = tuple(entry for entry in ordered.values() if entry.entry_id not in committed_ids)
-        self._record_drained_stream_entries(redis_key, entries)
-        return entries
-
-    async def _reclaim_stream_entries(
-        self,
-        stream_key: str,
-        group: str,
-        consumer: str,
-        count: int,
-    ) -> tuple[RedisStreamEntry, ...]:
-        if self.redis_cache is None:
-            return ()
-        min_idle_ms: Final = REDIS_SPEND_UPDATE_STREAM_CLAIM_IDLE_MS
-        try:
-            return await self.redis_cache.async_xautoclaim(stream_key, group, consumer, min_idle_ms, count)
-        except Exception as e:  # noqa: BLE001  # degrade and log instead of crashing the spend tick
-            from redis.exceptions import ResponseError
-
-            if not isinstance(e, ResponseError) or "unknown command" not in str(e).lower():
-                raise
-            pending_ids: Final = await self.redis_cache.async_xpending_ids(stream_key, group, count)
-            return await self.redis_cache.async_xclaim(stream_key, group, consumer, min_idle_ms, pending_ids)
+        drained: Final = await self._drain_stream_keys((redis_key,), limit)
+        return drained.get(redis_key, ())
 
     async def _restore_stream_transactions(
         self,
@@ -469,6 +680,7 @@ class RedisUpdateBuffer:
                 _ = await self.redis_cache.async_xadd_pipeline(
                     xadd_list=[RedisStreamAddOperation(key=stream_key, fields={"payload": payload})],
                     max_len=REDIS_SPEND_UPDATE_STREAM_MAXLEN,
+                    group=group,
                 )
             verbose_proxy_logger.info(
                 "Spend tracking - restored uncommitted transactions to Redis stream (key=%s).",
@@ -574,6 +786,7 @@ class RedisUpdateBuffer:
                         )
                     ],
                     max_len=REDIS_SPEND_UPDATE_STREAM_MAXLEN,
+                    group=REDIS_SPEND_UPDATE_STREAM_GROUP,
                 )
                 current_redis_buffer_size = lengths[0] if lengths else 0
             else:
@@ -758,6 +971,7 @@ class RedisUpdateBuffer:
                         for op in rpush_list
                     ],
                     max_len=REDIS_SPEND_UPDATE_STREAM_MAXLEN,
+                    group=REDIS_SPEND_UPDATE_STREAM_GROUP,
                 )
             else:
                 result_lengths = await self.redis_cache.async_rpush_pipeline(
@@ -1206,10 +1420,9 @@ class RedisUpdateBuffer:
 
         raw_results: list[list[str] | None]
         if self.durable_streams_active():
-            stream_results: Final = {
-                key: await self._drain_stream_key(key, MAX_REDIS_BUFFER_DEQUEUE_COUNT)
-                for key in _PIPELINE_SPEND_BUFFER_KEYS
-            }
+            stream_results: Final = await self._drain_stream_keys(
+                _PIPELINE_SPEND_BUFFER_KEYS, MAX_REDIS_BUFFER_DEQUEUE_COUNT
+            )
             legacy_results: Final = await self.redis_cache.async_lpop_pipeline(
                 lpop_list=[
                     RedisPipelineLpopOperation(key=key, count=MAX_REDIS_BUFFER_DEQUEUE_COUNT)

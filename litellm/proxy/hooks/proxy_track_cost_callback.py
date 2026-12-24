@@ -148,8 +148,6 @@ _CAPTURED_IDENTITY_CALL_TYPES: Final[frozenset[str]] = frozenset(
     )
 )
 
-FAILURE_SPEND_COUNTER_WAIT_SECONDS: Final = 1.0
-
 
 def _proxy_stamped_used_client_oauth_token(
     request_data: Mapping[str, object], request_route: str | None
@@ -409,14 +407,12 @@ class _ProxyDBLogger(CustomLogger):
         spend_writer: Callable[[], DBSpendUpdateWriter] = _proxy_spend_writer,
         deployment_lookup: DeploymentLookup = _proxy_deployment,
         spend_counters: Callable[[], "_IncrementSpendCounters"] = _proxy_spend_counters,
-        failure_counter_wait_seconds: float = FAILURE_SPEND_COUNTER_WAIT_SECONDS,
     ) -> None:
         super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
         self.spend_event_producer = spend_event_producer
         self._spend_writer: Final = spend_writer
         self._deployment_lookup: Final = deployment_lookup
         self._spend_counters: Final = spend_counters
-        self._failure_counter_wait_seconds: Final = failure_counter_wait_seconds
         self._pending_increments: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tasks leave when done
 
     async def async_log_success_event(
@@ -667,11 +663,9 @@ class _ProxyDBLogger(CustomLogger):
             row for row, row_charged in zip(spend_rows, charged, strict=True) if row_charged and row[0] > 0
         )
         if counted_rows and not ProxyUpdateSpend.disable_spend_updates():
-            await self._increment_failure_spend_counters(
-                user_api_key_dict, token, end_user_id, counted_rows, start_time
-            )
+            self._schedule_failure_spend_counters(user_api_key_dict, token, end_user_id, counted_rows, start_time)
 
-    async def _increment_failure_spend_counters(
+    def _schedule_failure_spend_counters(
         self,
         user_api_key_dict: UserAPIKeyAuth,
         token: str | None,
@@ -679,20 +673,19 @@ class _ProxyDBLogger(CustomLogger):
         counted_rows: Sequence[tuple[float, Mapping[str, object]]],
         start_time: datetime,
     ) -> None:
-        """The counters the success path raises for the same spend, sent before the client sees the error. A
-        counter store slower than ``failure_counter_wait_seconds`` finishes them in the background instead of
-        holding the error back. The reservation was already released, so every counter takes the full row cost."""
+        """The counters the success path raises for the same spend, sent off the request path so a slow
+        counter store never holds the error back. The reservation was already released, so every counter
+        takes the full row cost."""
         increment: Final = asyncio.create_task(
             self._raise_failure_spend_counters(user_api_key_dict, token, end_user_id, counted_rows, start_time)
         )
         self._pending_increments.add(increment)
-        increment.add_done_callback(self._pending_increments.discard)
-        finished, _ = await asyncio.wait((increment,), timeout=self._failure_counter_wait_seconds)
-        if not finished:
-            verbose_proxy_logger.warning(
-                "Spend counters for failure spend rows took over %ss, finishing them in the background",
-                self._failure_counter_wait_seconds,
-            )
+        increment.add_done_callback(self._finish_failure_spend_counters)
+
+    def _finish_failure_spend_counters(self, task: asyncio.Task[None]) -> None:
+        self._pending_increments.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            verbose_proxy_logger.error("Failed to raise spend counters for failure spend rows: %s", error)
 
     async def _raise_failure_spend_counters(
         self,

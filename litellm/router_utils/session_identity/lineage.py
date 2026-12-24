@@ -35,6 +35,9 @@ from litellm.router_utils.session_identity.views import RequestView
 _UTF8_MAX_CONTINUATION: Final = 3  # utf8.UTFMax - 1: continuation bytes a boundary may skip
 _MAX_DECLARED_ID_LEN: Final = 256
 
+LINEAGE_FORMAT_VERSION: Final = 2
+LEGACY_LINEAGE_CHUNK_SIZE_BYTES: Final = 2048
+
 _FRAME_START: Final = b"frame-start"
 _FRAME_CHUNK: Final = b"frame-chunk"
 _FRAME_END: Final = b"frame-end"

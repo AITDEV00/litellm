@@ -1,0 +1,151 @@
+"""Shared rendering and object-parsing helpers for deploy tests."""
+
+from __future__ import annotations
+
+import base64
+import subprocess
+from pathlib import Path
+from typing import Final
+
+import yaml
+
+LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
+OVERLAYS: Final = LAYER_ROOT / "deploy" / "overlays"
+
+
+def render_overlay(overlay: str) -> list[dict]:
+    result = subprocess.run(
+        ["kubectl", "kustomize", str(OVERLAYS / overlay)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"kubectl kustomize {overlay} failed:\n{result.stderr}")
+    return [document for document in yaml.safe_load_all(result.stdout) if isinstance(document, dict)]
+
+
+def by_key(documents: list[dict]) -> dict[str, dict]:
+    return {f"{document['kind']}/{document['metadata']['name']}": document for document in documents}
+
+
+def pod_spec(deployment: dict) -> dict:
+    return deployment["spec"]["template"]["spec"]
+
+
+def containers_by_name(deployment: dict) -> dict[str, dict]:
+    return {container["name"]: container for container in pod_spec(deployment)["containers"]}
+
+
+def container_by_name(deployment: dict, name: str) -> dict:
+    return containers_by_name(deployment)[name]
+
+
+def first_container(deployment: dict) -> dict:
+    return pod_spec(deployment)["containers"][0]
+
+
+def env_entries(container: dict) -> dict[str, dict]:
+    return {entry["name"]: entry for entry in container.get("env", [])}
+
+
+def env_sources(container: dict) -> dict[str, object]:
+    sources: dict[str, object] = {}
+    for entry in container.get("env", []):
+        value_from = entry.get("valueFrom") or {}
+        if "secretKeyRef" in value_from:
+            ref = value_from["secretKeyRef"]
+            sources[entry["name"]] = ("secret", ref["name"], ref["key"], bool(ref.get("optional", False)))
+        elif "configMapKeyRef" in value_from:
+            ref = value_from["configMapKeyRef"]
+            sources[entry["name"]] = ("configmap", ref["name"], ref["key"], bool(ref.get("optional", False)))
+        elif "fieldRef" in value_from:
+            ref = value_from["fieldRef"]
+            sources[entry["name"]] = ("field", ref["fieldPath"])
+        elif "value" in entry:
+            sources[entry["name"]] = ("value", entry["value"])
+        elif value_from:
+            sources[entry["name"]] = ("other", tuple(sorted(value_from)))
+        else:
+            sources[entry["name"]] = ("empty",)
+    return sources
+
+
+def secret_value(secret: dict, key: str) -> str:
+    if key in (secret.get("stringData") or {}):
+        return str(secret["stringData"][key])
+    raw = (secret.get("data") or {}).get(key)
+    return base64.b64decode(raw).decode() if raw else ""
+
+
+def _iter_label_selectors(node: object):
+    if isinstance(node, dict):
+        if "matchLabels" in node or "matchExpressions" in node:
+            yield node
+        for child in node.values():
+            yield from _iter_label_selectors(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from _iter_label_selectors(child)
+
+
+def selector_terms(document: dict) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    terms: list[tuple[str, str, tuple[str, ...]]] = []
+    spec = document.get("spec") or {}
+    selector = spec.get("selector")
+    if isinstance(selector, dict):
+        for key, value in selector.items():
+            if isinstance(value, str):
+                terms.append((key, "In", (value,)))
+    for label_selector in _iter_label_selectors(document):
+        match_labels = label_selector.get("matchLabels")
+        if isinstance(match_labels, dict):
+            for key, value in match_labels.items():
+                terms.append((str(key), "In", (str(value),)))
+        match_expressions = label_selector.get("matchExpressions")
+        if isinstance(match_expressions, list):
+            for expression in match_expressions:
+                if isinstance(expression, dict):
+                    values = tuple(str(value) for value in (expression.get("values") or ()))
+                    terms.append((str(expression.get("key")), str(expression.get("operator")), values))
+    return tuple(sorted(set(terms)))
+
+
+def selector_labels(document: dict) -> tuple[str, ...]:
+    values = {
+        value
+        for _key, operator, term_values in selector_terms(document)
+        if operator in ("In", "Equals")
+        for value in term_values
+    }
+    return tuple(sorted(values))
+
+
+def selector_targets_label(document: dict, key: str, value: str) -> bool:
+    for term_key, operator, values in selector_terms(document):
+        if term_key != key:
+            continue
+        if operator in ("In", "Equals") and value in values:
+            return True
+        if operator == "Exists":
+            return True
+    return False
+
+
+def load_yaml_documents(path: Path) -> list[dict]:
+    return [document for document in yaml.safe_load_all(path.read_text()) if isinstance(document, dict)]
+
+
+def live_ingress_documents() -> list[dict]:
+    documents: list[dict] = []
+    for path in sorted((LAYER_ROOT / "deploy").glob("**/*ingress*.yaml")):
+        if "rollback" in path.parts:
+            continue
+        documents.extend(document for document in load_yaml_documents(path) if document.get("kind") == "Ingress")
+    return documents
+
+
+def exec_command_script(probe_or_command: list[str]) -> str:
+    assert probe_or_command[0] in ("python3", "python"), probe_or_command
+    assert probe_or_command[1] == "-c", probe_or_command
+    return "\n".join(probe_or_command[2:])

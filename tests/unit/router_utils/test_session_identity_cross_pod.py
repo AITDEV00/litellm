@@ -5,6 +5,8 @@ without standing up a Redis server.
 """
 
 import asyncio
+import hashlib
+import json
 
 import fakeredis
 import fakeredis.aioredis
@@ -14,8 +16,8 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.router_utils.session_identity.config import SessionIdentityConfig
 from litellm.router_utils.session_identity.lineage import build_chain
-from litellm.router_utils.session_identity.views import project_request
 from litellm.router_utils.session_identity.resolver import SessionIdentityResolver
+from litellm.router_utils.session_identity.views import project_request
 
 MODEL = "moonshotai/Kimi-K3"
 
@@ -78,7 +80,7 @@ async def test_fresh_teach_visible_immediately_no_stale_miss(dual_cache):
     (DualCache negative-miss throttle would)."""
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
-    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
+    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600, chunk_size_bytes=512)
     chain = build_chain(
         request=project_request({"messages": _big("q"), "model": MODEL}),
         model_group=MODEL,
@@ -102,12 +104,10 @@ async def test_concurrent_requests_no_depth_exchange(dual_cache):
 
     grown = _big("c") + [{"role": "assistant", "content": "answer " * 120}, {"role": "user", "content": "next " * 120}]
 
-    async def resolve_two():
-        a = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})
-        b = await _hook(resolver, {"model": MODEL, "messages": _big("c"), "metadata": {}})
-        return a, b
-
-    out_a, out_b = await resolve_two()
+    out_a, out_b = await asyncio.gather(
+        _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}}),
+        _hook(resolver, {"model": MODEL, "messages": _big("c"), "metadata": {}}),
+    )
     # the grown conversation continues the same lineage; the identical resend
     # hits the lineage the first request taught, both recovering the same id
     assert out_a["metadata"]["session_id"] == sid
@@ -171,7 +171,7 @@ async def test_teach_authoritative_incremental_suffix(dual_cache):
     not the whole lineage each turn."""
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
-    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
+    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600, chunk_size_bytes=512)
     chain1 = build_chain(
         request=project_request({"messages": _big("t1"), "model": MODEL}),
         model_group=MODEL,
@@ -203,7 +203,7 @@ async def test_teach_authoritative_sid_switch_full_teach(dual_cache):
     lineage under the new id (it supersedes any prior lineage)."""
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
-    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
+    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600, chunk_size_bytes=512)
     chain = build_chain(
         request=project_request({"messages": _big("t2"), "model": MODEL}),
         model_group=MODEL,
@@ -234,7 +234,7 @@ async def test_redis_namespace_teach_lookup_consistent():
     rc = RedisCache(host="fake", port=6379, namespace="test-namespace")
     rc.init_async_client = lambda: fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
     cache = DualCache(redis_cache=rc)
-    store = SessionIdentityStore(cache=cache, ttl_seconds=3600)
+    store = SessionIdentityStore(cache=cache, ttl_seconds=3600, chunk_size_bytes=512)
 
     chain = build_chain(
         request=project_request({"messages": _big("ns"), "model": MODEL}),
@@ -272,7 +272,7 @@ async def test_declared_conversation_incremental_teach(dual_cache):
     appended suffix each turn, not the whole lineage (the O(n^2) fix)."""
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
-    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
+    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600, chunk_size_bytes=512)
     resolver = _resolver(dual_cache)
     resolver._store = store
 
@@ -300,7 +300,7 @@ async def test_exact_repeat_refreshes_content_and_terminal(dual_cache):
     so the content bridge a later continuation needs keeps its TTL."""
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
-    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
+    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600, chunk_size_bytes=512)
     chain = build_chain(
         request=project_request({"messages": _big("er"), "model": MODEL}),
         model_group=MODEL,
@@ -347,7 +347,7 @@ async def test_blake2b_prefix_computed_once_per_store_operation(dual_cache, monk
         return real_blake2b(*args, **kwargs)
 
     monkeypatch.setattr(store_module.hashlib, "blake2b", counting_blake2b)
-    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600)
+    store = SessionIdentityStore(cache=dual_cache, ttl_seconds=3600, chunk_size_bytes=512)
     chain = _long_chain()
     assert len(chain) > 128
 
@@ -372,7 +372,7 @@ async def test_payload_serialized_once_per_teach(monkeypatch):
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
     server = fakeredis.FakeServer()
-    store = SessionIdentityStore(cache=_make_cache(server), ttl_seconds=3600)
+    store = SessionIdentityStore(cache=_make_cache(server), ttl_seconds=3600, chunk_size_bytes=512)
     chain = _long_chain()
     assert len(chain) > 3
 
@@ -397,7 +397,7 @@ async def test_lookup_bypasses_service_logged_redis_batch_path():
 
     server = fakeredis.FakeServer()
     cache = _make_cache(server)
-    store = SessionIdentityStore(cache=cache, ttl_seconds=3600)
+    store = SessionIdentityStore(cache=cache, ttl_seconds=3600, chunk_size_bytes=512)
     chain = _long_chain()
     assert await store.teach(chain=chain, session_id="sess-raw", model_group=MODEL, scope="s")
 
@@ -421,8 +421,9 @@ async def test_lookup_falls_back_when_raw_redis_client_unavailable(raw_mode):
     from litellm.router_utils.session_identity.store import SessionIdentityStore
 
     class _ReaderOnly:
-        def __init__(self, chain_len):
+        def __init__(self, chain_len, chunk_size):
             self.chain_len = chain_len
+            self.chunk_size = chunk_size
             self.calls = 0
 
         def init_async_client(self):
@@ -435,11 +436,206 @@ async def test_lookup_falls_back_when_raw_redis_client_unavailable(raw_mode):
 
         async def async_batch_get_cache(self, keys):
             self.calls += 1
-            return {key: {"session_id": "sess-fallback", "chain_len": self.chain_len} for key in keys}
+            return {
+                key: {
+                    "session_id": "sess-fallback",
+                    "chain_len": self.chain_len,
+                    "format_version": 2,
+                    "chunk_size_bytes": self.chunk_size,
+                }
+                for key in keys
+            }
 
     chain = _long_chain()
-    reader = _ReaderOnly(len(chain))
-    store = SessionIdentityStore(cache=DualCache(redis_cache=reader), ttl_seconds=3600)
+    reader = _ReaderOnly(len(chain), 512)
+    store = SessionIdentityStore(cache=DualCache(redis_cache=reader), ttl_seconds=3600, chunk_size_bytes=512)
     hit = await store.lookup(chain=chain, model_group=MODEL, scope="s")
     assert hit is not None and hit.session_id == "sess-fallback"
     assert reader.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_open_redis_circuit_breaker_skips_raw_network_and_fails_open():
+    """S9: raw MGET and raw pipeline writes run under the RedisCache breaker.
+    When the breaker is open, lookup and teach issue zero raw client calls and
+    fail open."""
+    from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    server = fakeredis.FakeServer()
+    cache = _make_cache(server)
+    calls = []
+
+    class _NeverTouchedClient:
+        def pipeline(self, transaction=True):
+            calls.append("pipeline")
+            raise AssertionError("raw pipeline must not run while the breaker is open")
+
+        async def mget(self, keys):
+            calls.append("mget")
+            raise AssertionError("raw mget must not run while the breaker is open")
+
+    cache.redis_cache.init_async_client = lambda: _NeverTouchedClient()
+    breaker = cache.redis_cache._circuit_breaker  # pyright: ignore[reportPrivateUsage]
+    for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
+        breaker.record_failure()
+    assert breaker.is_open()
+
+    store = SessionIdentityStore(cache=cache, ttl_seconds=3600, chunk_size_bytes=512)
+    chain = build_chain(
+        request=project_request({"messages": _big("breaker"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
+    assert await store.lookup(chain=chain, model_group=MODEL, scope="s") is None
+    assert await store.teach(chain=chain, session_id="sess-open", model_group=MODEL, scope="s") is False
+    assert calls == []
+
+    resolver = _resolver(cache)
+    out = await _hook(resolver, {"model": MODEL, "messages": _big("breaker"), "metadata": {}})
+    assert "litellm_session_id_inferred" not in out["metadata"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_raw_mget_failure_feeds_redis_circuit_breaker():
+    """S9: a connectivity failure on the raw MGET counts toward the shared
+    RedisCache breaker, so the raw fast path cannot bypass failure tracking."""
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    server = fakeredis.FakeServer()
+    cache = _make_cache(server)
+
+    class _FailingClient:
+        async def mget(self, keys):
+            raise RedisConnectionError("redis down")
+
+    cache.redis_cache.init_async_client = lambda: _FailingClient()
+    store = SessionIdentityStore(cache=cache, ttl_seconds=3600, chunk_size_bytes=512)
+    chain = build_chain(
+        request=project_request({"messages": _big("fail"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=512,
+    )
+    assert await store.lookup(chain=chain, model_group=MODEL, scope="s") is None
+    breaker = cache.redis_cache._circuit_breaker  # pyright: ignore[reportPrivateUsage]
+    assert breaker._failure_count == 1  # pyright: ignore[reportPrivateUsage]
+
+
+def _legacy_prefix(model_group: str, scope: str) -> str:
+    from litellm.constants import SESSION_IDENTITY_CACHE_KEY_PREFIX
+
+    namespace = hashlib.blake2b(
+        model_group.encode() + b"\x00" + scope.encode(), digest_size=16, person=b"litellm-sid"
+    ).hexdigest()
+    return f"{SESSION_IDENTITY_CACHE_KEY_PREFIX}:{namespace}"
+
+
+@pytest.mark.asyncio
+async def test_new_16384_pod_reads_legacy_2048_lineage():
+    """S10: a pre-versioning 2048-byte pod wrote unversioned keys and records.
+    A new 16384-byte pod dual-reads that lineage so the conversation keeps its
+    session id through a rolling deploy, then teaches under the versioned key."""
+    from litellm.router_utils.session_identity.lineage import LEGACY_LINEAGE_CHUNK_SIZE_BYTES
+
+    server = fakeredis.FakeServer()
+    legacy_chain = build_chain(
+        request=project_request({"messages": _big("rollout"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=LEGACY_LINEAGE_CHUNK_SIZE_BYTES,
+    )
+    legacy_prefix = _legacy_prefix(MODEL, "key:sk-test")
+    writer = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
+    legacy_payload = json.dumps({"session_id": "sess-legacy-2048", "chain_len": len(legacy_chain)})
+    for node in legacy_chain:
+        await writer.set(f"{legacy_prefix}:{node.hex()}", legacy_payload, ex=3600)
+
+    resolver = _resolver(_make_cache(server), chunk_size_bytes=16384)
+    grown = _big("rollout") + [
+        {"role": "assistant", "content": "answer " * 120},
+        {"role": "user", "content": "follow up " * 120},
+    ]
+    out = await _hook(resolver, {"model": MODEL, "messages": grown, "metadata": {}})
+    assert out["metadata"]["session_id"] == "sess-legacy-2048"
+    assert out["metadata"]["_session_identity_source"] == "history"
+
+    new_chain = build_chain(
+        request=project_request({"messages": grown, "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=16384,
+    )
+    store = resolver._store
+    assert store is not None
+    primary = await store.lookup(chain=new_chain, model_group=MODEL, scope="key:sk-test")
+    assert primary is not None and primary.session_id == "sess-legacy-2048"
+
+
+@pytest.mark.asyncio
+async def test_mixed_chunk_configs_refuse_versioned_lineage_cleanly():
+    """S10: versioned keys separate chunk-size configs. A 2048 pod and a 16384
+    pod never misread each other's versioned lineage; the mismatch is a clean
+    miss (no wrong session id), and records carrying another chunk size or
+    format version under a versioned key are ignored."""
+    from litellm.constants import SESSION_IDENTITY_CACHE_KEY_PREFIX
+    from litellm.router_utils.session_identity.lineage import (
+        LEGACY_LINEAGE_CHUNK_SIZE_BYTES,
+        LINEAGE_FORMAT_VERSION,
+    )
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    server = fakeredis.FakeServer()
+    resolver_16384 = _resolver(_make_cache(server), chunk_size_bytes=16384)
+    out = await _hook(resolver_16384, {"model": MODEL, "messages": _big("isolated"), "metadata": {}})
+    sid = out["metadata"]["session_id"]
+
+    chain_2048 = build_chain(
+        request=project_request({"messages": _big("isolated"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=LEGACY_LINEAGE_CHUNK_SIZE_BYTES,
+    )
+    store_2048 = SessionIdentityStore(
+        cache=_make_cache(server), ttl_seconds=3600, chunk_size_bytes=LEGACY_LINEAGE_CHUNK_SIZE_BYTES
+    )
+    assert await store_2048.lookup(chain=chain_2048, model_group=MODEL, scope="key:sk-test") is None
+
+    resolver_2048 = _resolver(_make_cache(server), chunk_size_bytes=LEGACY_LINEAGE_CHUNK_SIZE_BYTES)
+    out_2048 = await _hook(resolver_2048, {"model": MODEL, "messages": _big("isolated"), "metadata": {}})
+    assert out_2048["metadata"]["session_id"] != sid
+
+    chain_16384 = build_chain(
+        request=project_request({"messages": _big("isolated"), "model": MODEL}),
+        model_group=MODEL,
+        cache_salt="",
+        chunk_size=16384,
+    )
+    namespace = hashlib.blake2b(
+        MODEL.encode() + b"\x00" + b"key:sk-test", digest_size=16, person=b"litellm-sid"
+    ).hexdigest()
+    prefix = f"{SESSION_IDENTITY_CACHE_KEY_PREFIX}:f{LINEAGE_FORMAT_VERSION}:c16384:{namespace}"
+    writer = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
+    for bad_record in (
+        {
+            "session_id": "wrong-chunk",
+            "chain_len": len(chain_16384),
+            "format_version": LINEAGE_FORMAT_VERSION,
+            "chunk_size_bytes": LEGACY_LINEAGE_CHUNK_SIZE_BYTES,
+        },
+        {
+            "session_id": "wrong-format",
+            "chain_len": len(chain_16384),
+            "format_version": LINEAGE_FORMAT_VERSION - 1,
+            "chunk_size_bytes": 16384,
+        },
+        {"session_id": "unversioned", "chain_len": len(chain_16384)},
+    ):
+        for node in chain_16384:
+            await writer.set(f"{prefix}:{node.hex()}", json.dumps(bad_record), ex=3600)
+        store_16384 = SessionIdentityStore(cache=_make_cache(server), ttl_seconds=3600, chunk_size_bytes=16384)
+        assert await store_16384.lookup(chain=chain_16384, model_group=MODEL, scope="key:sk-test") is None

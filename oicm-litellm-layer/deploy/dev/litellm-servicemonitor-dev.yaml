@@ -1,8 +1,7 @@
 ---
 # Dev-only ServiceMonitor for the dev proxy (litellm-proxy-dev).
-# Port 4001 is the dedicated, cluster-internal metrics listener. The bearer
-# token is kept for the main-port /metrics endpoint and is ignored by the
-# dedicated metrics process.
+# Port 4001 is the dedicated, cluster-internal unauthenticated metrics listener;
+# the NetworkPolicy limits it to the monitoring namespace.
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -16,9 +15,6 @@ spec:
       scrapeTimeout: 20s
       path: /metrics/
       port: metrics
-      bearerTokenSecret:
-        name: litellm-master-key-dev
-        key: master-key
   namespaceSelector:
     matchNames:
       - adeo-litellm

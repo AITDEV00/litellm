@@ -176,6 +176,59 @@ class TestLast30dModelsBySpendRollup:
         assert [float(row[1]) for row in rows] == [pytest.approx(4.0), pytest.approx(2.0)]
 
 
+class TestLegacySameOwnerUpgrade:
+    def test_rerunning_migration_replaces_legacy_same_owner_model_view_with_rollup_source(self, clean_schema):
+        """Reproduces an upgraded database: the previous migration already created
+        a same-owner Last30dModelsBySpend over LiteLLM_SpendLogs. Rerunning the new
+        migration must replace it, not skip it because the ownership guard passes."""
+        clean_schema.execute(
+            """
+            CREATE VIEW "Last30dModelsBySpend" AS
+            SELECT "model", SUM("spend") AS total_spend
+            FROM "LiteLLM_SpendLogs"
+            WHERE "model" != ''
+            AND "startTime" >= CURRENT_DATE - INTERVAL '30 days'
+            GROUP BY "model"
+            ORDER BY total_spend DESC;
+            """
+        )
+        current_role: str = clean_schema.execute("SELECT current_user").fetchone()[0]
+        owner, relkind, _ = _view_state(clean_schema, "Last30dModelsBySpend")
+        assert (owner, relkind) == (current_role, "v")
+        before: str = clean_schema.execute("SELECT pg_get_viewdef('\"Last30dModelsBySpend\"'::regclass)").fetchone()[0]
+        assert '"LiteLLM_SpendLogs"' in before
+
+        clean_schema.execute(
+            """
+            INSERT INTO "LiteLLM_SpendLogs" ("startTime", "spend", "model")
+            VALUES (CURRENT_DATE, 7.0, 'legacy-model')
+            """
+        )
+        clean_schema.execute(
+            """
+            INSERT INTO "LiteLLM_DailyModelUsage"
+                ("date", "model_group", "model", "custom_llm_provider", "task_type", "spend", "updated_at")
+            VALUES (TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD'), 'rollup-model', 'rollup-model',
+                    'provider', 'chat', 5.0, CURRENT_TIMESTAMP)
+            """
+        )
+        try:
+            _apply_migration(clean_schema)
+            after: str = clean_schema.execute("SELECT pg_get_viewdef('\"Last30dModelsBySpend\"'::regclass)").fetchone()[
+                0
+            ]
+            assert '"LiteLLM_DailyModelUsage"' in after
+            assert '"LiteLLM_SpendLogs"' not in after
+            rows = clean_schema.execute(
+                'SELECT "model", "total_spend" FROM "Last30dModelsBySpend" ORDER BY "total_spend" DESC'
+            ).fetchall()
+            assert [str(row[0]) for row in rows] == ["rollup-model"]
+            assert float(rows[0][1]) == pytest.approx(5.0)
+        finally:
+            clean_schema.execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "model" = \'legacy-model\'')
+            clean_schema.execute('DELETE FROM "LiteLLM_DailyModelUsage" WHERE "model" = \'rollup-model\'')
+
+
 class TestGuardedMigrationRefusals:
     def test_refuses_a_foreign_owned_view_as_the_application_role(self, clean_schema):
         clean_schema.execute('DROP VIEW IF EXISTS "Last30dModelsBySpend"')

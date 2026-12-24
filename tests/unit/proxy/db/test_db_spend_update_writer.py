@@ -1540,6 +1540,7 @@ async def test_commit_with_redis_restores_only_contended_team_member_spend():
         return_value=(db_spend, None, None, None, None, None, None)
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -2733,6 +2734,7 @@ async def test_commit_spend_updates_uses_pipeline():
     mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
         return_value=(None, None, None, None, None, None, None)
     )
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
 
     mock_pod_lock_manager = AsyncMock()
@@ -2815,6 +2817,7 @@ async def test_commit_with_redis_requeues_all_on_db_failure():
         return_value=(db_spend, daily_user, None, None, None, None, None)
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
 
     mock_pod_lock_manager = AsyncMock()
@@ -2870,6 +2873,7 @@ async def test_commit_with_redis_only_requeues_failed_category():
         return_value=(db_spend, daily_user, None, None, None, None, None)
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
 
     mock_pod_lock_manager = AsyncMock()
@@ -2918,6 +2922,7 @@ async def test_commit_with_redis_no_requeue_on_success():
         return_value=(db_spend, None, None, None, None, None, None)
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
 
     mock_pod_lock_manager = AsyncMock()
@@ -2949,6 +2954,7 @@ async def test_commit_daily_tag_spend_requeues_on_db_failure():
         return_value=daily_tag
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
 
     mock_pod_lock_manager = AsyncMock()
@@ -2986,6 +2992,7 @@ async def test_commit_daily_tag_spend_no_requeue_on_success():
         return_value=daily_tag
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
 
     mock_pod_lock_manager = AsyncMock()
@@ -3553,6 +3560,7 @@ async def test_window_spend_queue_is_handed_to_the_redis_buffer():
     mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
         return_value=(None, None, None, None, None, None, None)
     )
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -3583,6 +3591,7 @@ async def test_window_spend_transactions_from_redis_are_committed_by_the_lock_wi
     mock_redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
         return_value=(None, None, None, None, None, None, window_transactions)
     )
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -3605,6 +3614,7 @@ async def test_window_spend_transactions_are_not_committed_without_the_pod_lock(
     """Every pod buffers to Redis but only the lock winner may drain it."""
     db_writer = DBSpendUpdateWriter()
     mock_redis_update_buffer = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=False)
@@ -3842,6 +3852,7 @@ async def test_failed_window_spend_commit_from_redis_is_restored_to_redis():
         return_value=(None, None, None, None, None, None, window_transactions)
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -3877,6 +3888,7 @@ async def test_failed_per_entity_increment_from_redis_restores_only_what_may_sti
         return_value=(db_spend_transactions, None, None, None, None, None, None)
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -3960,6 +3972,7 @@ async def test_failed_window_spend_commit_from_redis_is_restored_only_when_safe_
         return_value=(None, None, None, None, None, None, window_transactions)
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -5250,6 +5263,13 @@ class _DrainedTagRedisBuffer:
     ) -> None:
         self.restored.append(daily_tag_spend_update_transactions)
 
+    async def ack_spend_buffer_entries(self, *redis_keys: str) -> None:
+        _ = redis_keys
+
+    def pending_stream_entry_ids(self, redis_key: str) -> tuple[str, ...]:
+        _ = redis_key
+        return ()
+
 
 @pytest.mark.asyncio
 async def test_tag_batch_drained_from_redis_and_cancelled_mid_flight_is_restored_before_its_rollback_returns():
@@ -5721,6 +5741,7 @@ async def test_ack_failure_after_commit_does_not_restore_committed_category_but_
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
     mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=Exception("xack failed"))
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -5758,6 +5779,7 @@ async def test_spend_buffer_entries_are_acked_only_after_their_commit_returns():
         events.append(("commit", None))
 
     mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=record_ack)
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -5786,6 +5808,7 @@ async def test_ack_is_called_for_all_committed_spend_tables_even_when_post_commi
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
     mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=Exception("xack failed"))
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -5857,6 +5880,7 @@ async def test_contended_team_member_requeue_failure_withholds_ack_and_restores_
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock(side_effect=[Exception("restore failed"), None])
     mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -5908,6 +5932,7 @@ async def test_contended_team_member_requeue_success_marks_table_committed_and_a
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
     mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -5987,6 +6012,7 @@ async def test_model_performance_rollup_redis_db_failure_restores_drained_transa
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
     mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock()
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -6020,6 +6046,7 @@ async def test_model_performance_rollup_redis_ack_failure_does_not_restore_commi
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
     mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=Exception("xack failed"))
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = mock_redis_update_buffer
     db_writer.pod_lock_manager = AsyncMock()
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -6048,6 +6075,7 @@ async def test_tag_ack_failure_after_commit_retries_ack_without_restoring_commit
     )
     mock_redis_update_buffer.restore_transactions_to_redis = AsyncMock()
     mock_redis_update_buffer.ack_spend_buffer_entries = AsyncMock(side_effect=Exception("xack failed"))
+    mock_redis_update_buffer.pending_stream_entry_ids = MagicMock(return_value=())
     db_writer.redis_update_buffer = cast(RedisUpdateBuffer, mock_redis_update_buffer)
     db = _DailySpendFakeDB(failing_table=None)
 
@@ -6061,3 +6089,436 @@ async def test_tag_ack_failure_after_commit_retries_ack_without_restoring_commit
     assert mock_redis_update_buffer.ack_spend_buffer_entries.await_count == 2
     mock_redis_update_buffer.restore_transactions_to_redis.assert_not_awaited()
     assert len(_daily_upserts(db, "LiteLLM_DailyTagSpend")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Spend commit idempotency ledger
+# ---------------------------------------------------------------------------
+
+
+_LEDGER_TABLES: Final = (
+    "litellm_usertable",
+    "litellm_verificationtoken",
+    "litellm_teamtable",
+    "litellm_teammembership",
+    "litellm_organizationtable",
+    "litellm_organizationmembership",
+    "litellm_projecttable",
+    "litellm_tagtable",
+    "litellm_agentstable",
+    "litellm_modelaccessgroupbudgettable",
+    "litellm_endusertable",
+)
+
+
+def _ledger_aware_batcher(db: "_LedgerAwareDb") -> MagicMock:
+    batcher: Final = MagicMock()
+
+    def record(table_attr: str):
+        def update_many(*, where: Mapping[str, object], data: Mapping[str, object]) -> None:
+            if db.fail_writes:
+                raise RuntimeError("write failed")
+            db.events.append(("write", table_attr, dict(where), dict(data)))
+
+        return MagicMock(side_effect=update_many)
+
+    for table_attr in _LEDGER_TABLES:
+        table: Final = MagicMock()
+        table.update_many = record(table_attr)
+        table.upsert = record(table_attr)
+        setattr(batcher, table_attr, table)
+    return batcher
+
+
+class _LedgerAwareTx:
+    def __init__(self, db: "_LedgerAwareDb") -> None:
+        self.db = db
+        self.working: set[tuple[str, str]] = set(db.committed)
+
+    async def __aenter__(self) -> "_LedgerAwareTx":
+        self.db.events.append(("begin",))
+        return self
+
+    async def __aexit__(self, exc_type: object, exc_value: object, traceback: object) -> bool:
+        if exc_type is None:
+            self.db.committed = frozenset(self.working)
+            self.db.events.append(("commit",))
+        else:
+            self.db.events.append(("rollback",))
+        return False
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        if "LiteLLM_SpendUpdateLedger" in query:
+            batch_id, category = cast(tuple[str, str], args)
+            self.db.events.append(("claim", batch_id, category))
+            key: Final = (batch_id, category)
+            if key in self.working:
+                return 0
+            self.working.add(key)
+            return 1
+        self.db.events.append(("raw", query, args))
+        return 1
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        self.db.events.append(("query", query, args))
+        return [{"locked": True}]
+
+    def batch_(self) -> AbstractAsyncContextManager[MagicMock]:
+        batcher: Final = _ledger_aware_batcher(self.db)
+
+        @asynccontextmanager
+        async def batch() -> AsyncIterator[MagicMock]:
+            yield batcher
+
+        return batch()
+
+
+class _LedgerAwareDb:
+    def __init__(self) -> None:
+        self.committed: frozenset[tuple[str, str]] = frozenset()
+        self.events: list[tuple[object, ...]] = []
+        self.fail_writes = False
+
+    def tx(self, timeout: timedelta | None = None) -> AbstractAsyncContextManager[_LedgerAwareTx]:
+        _ = timeout
+        return _LedgerAwareTx(self)
+
+
+class _LedgerAwarePrisma:
+    def __init__(self, db: _LedgerAwareDb) -> None:
+        self.db = db
+
+
+class _LedgerRedisBuffer:
+    def __init__(
+        self,
+        drained: tuple[object, ...],
+        pending_by_key: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> None:
+        self.drained = drained
+        self.pending_by_key: Mapping[str, tuple[str, ...]] = pending_by_key or {}
+        self.acked: list[tuple[str, ...]] = []
+        self.restored: list[dict[str, object]] = []
+
+    async def store_in_memory_spend_updates_in_redis(self, **kwargs: object) -> None:
+        _ = kwargs
+
+    async def get_all_transactions_from_redis_buffer_pipeline(self) -> tuple[object, ...]:
+        return self.drained
+
+    def pending_stream_entry_ids(self, redis_key: str) -> tuple[str, ...]:
+        return self.pending_by_key.get(redis_key, ())
+
+    async def ack_spend_buffer_entries(self, *redis_keys: str) -> None:
+        self.acked.append(redis_keys)
+
+    async def restore_transactions_to_redis(self, **kwargs: object) -> None:
+        self.restored.append(dict(kwargs))
+
+
+class _LedgerDailySpendFakeDB(_DailySpendFakeDB):
+    def __init__(self) -> None:
+        super().__init__(failing_table=None)
+        self.ledger: set[tuple[str, str]] = set()
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        if "LiteLLM_SpendUpdateLedger" in query:
+            batch_id, category = cast(tuple[str, str], args)
+            key: Final = (batch_id, category)
+            if key in self.ledger:
+                return 0
+            self.ledger.add(key)
+            return 1
+        return await super().execute_raw(query, *args)
+
+
+def _ledger_proxy_logging() -> MagicMock:
+    proxy_logging: Final = MagicMock()
+    proxy_logging.call_details = {}
+    proxy_logging.failure_handler = AsyncMock()
+    return proxy_logging
+
+
+def _ledger_writer(redis_buffer: _LedgerRedisBuffer | None = None) -> DBSpendUpdateWriter:
+    writer: Final = DBSpendUpdateWriter()
+    if redis_buffer is not None:
+        writer.redis_update_buffer = cast(RedisUpdateBuffer, redis_buffer)
+    writer.pod_lock_manager = AsyncMock()
+    writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    writer.pod_lock_manager.release_lock = AsyncMock()
+    return writer
+
+
+@pytest.mark.asyncio
+async def test_main_spend_commit_claims_batch_category_in_the_same_transaction_as_the_increment():
+    from litellm.proxy.db.spend_update_ledger import spend_update_batch_id
+
+    db: Final = _LedgerAwareDb()
+    batch_id: Final = cast(str, spend_update_batch_id(("1700000000000-0", "1700000000001-0")))
+    writer: Final = _ledger_writer()
+
+    await writer._commit_spend_updates_to_db(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+        db_spend_update_transactions=_empty_spend_transactions(user_list_transactions={"user-1": 0.5}),
+        ledger_batch_id=batch_id,
+    )
+
+    assert [event for event in db.events if event != ("raw", rollup_lock_timeout_sql(), ())] == [
+        ("begin",),
+        ("claim", batch_id, "db_spend:LiteLLM_UserTable"),
+        ("write", "litellm_usertable", {"user_id": "user-1"}, {"spend": {"increment": 0.5}}),
+        ("commit",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_main_spend_commit_claims_end_user_rows_in_the_same_transaction():
+    db: Final = _LedgerAwareDb()
+    writer: Final = _ledger_writer()
+
+    await writer._commit_spend_updates_to_db(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+        db_spend_update_transactions=_empty_spend_transactions(end_user_list_transactions={"end-user-1": 0.5}),
+        ledger_batch_id="batch-end-user",
+    )
+
+    assert [event for event in db.events if event != ("raw", rollup_lock_timeout_sql(), ())] == [
+        ("begin",),
+        ("claim", "batch-end-user", "db_spend:LiteLLM_EndUserTable"),
+        (
+            "write",
+            "litellm_endusertable",
+            {"user_id": "end-user-1"},
+            {
+                "create": {"user_id": "end-user-1", "spend": 0.5, "blocked": False},
+                "update": {"spend": {"increment": 0.5}},
+            },
+        ),
+        ("commit",),
+    ]
+
+    db.events.clear()
+    await writer._commit_spend_updates_to_db(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+        db_spend_update_transactions=_empty_spend_transactions(end_user_list_transactions={"end-user-1": 0.5}),
+        ledger_batch_id="batch-end-user",
+    )
+    assert [event for event in db.events if event[0] == "write"] == []
+
+
+@pytest.mark.asyncio
+async def test_main_spend_commit_skips_a_table_already_claimed_for_the_batch():
+    db: Final = _LedgerAwareDb()
+    db.committed = frozenset({("batch-1", "db_spend:LiteLLM_UserTable")})
+    writer: Final = _ledger_writer()
+
+    await writer._commit_spend_updates_to_db(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+        db_spend_update_transactions=_empty_spend_transactions(user_list_transactions={"user-1": 0.5}),
+        ledger_batch_id="batch-1",
+    )
+
+    assert [event for event in db.events if event != ("raw", rollup_lock_timeout_sql(), ())] == [
+        ("begin",),
+        ("claim", "batch-1", "db_spend:LiteLLM_UserTable"),
+        ("commit",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_main_spend_commit_rolls_back_the_claim_when_the_increment_fails_so_the_retry_applies():
+    db: Final = _LedgerAwareDb()
+    db.fail_writes = True
+    writer: Final = _ledger_writer()
+
+    with pytest.raises(RuntimeError, match="write failed"):
+        await writer._commit_spend_updates_to_db(
+            prisma_client=_LedgerAwarePrisma(db),
+            n_retry_times=0,
+            proxy_logging_obj=_ledger_proxy_logging(),
+            db_spend_update_transactions=_empty_spend_transactions(user_list_transactions={"user-1": 0.5}),
+            ledger_batch_id="batch-retry",
+        )
+
+    assert db.committed == frozenset()
+    assert ("rollback",) in db.events
+
+    db.fail_writes = False
+    await writer._commit_spend_updates_to_db(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+        db_spend_update_transactions=_empty_spend_transactions(user_list_transactions={"user-1": 0.5}),
+        ledger_batch_id="batch-retry",
+    )
+
+    assert db.committed == frozenset({("batch-retry", "db_spend:LiteLLM_UserTable")})
+    writes: Final = [event for event in db.events if event[0] == "write"]
+    assert writes == [("write", "litellm_usertable", {"user_id": "user-1"}, {"spend": {"increment": 0.5}})]
+
+
+@pytest.mark.asyncio
+async def test_redis_pipeline_redelivery_skips_committed_tables_and_still_acks():
+    from litellm.proxy.db.spend_update_ledger import spend_update_batch_id
+
+    entry_ids: Final = ("1700000000000-0", "1700000000001-0")
+    batch_id: Final = cast(str, spend_update_batch_id(entry_ids))
+    db_spend: Final = _empty_spend_transactions(
+        user_list_transactions={"user-1": 0.5},
+        key_list_transactions={"key-1": 0.75},
+    )
+    db: Final = _LedgerAwareDb()
+    first_buffer: Final = _LedgerRedisBuffer(
+        (db_spend, None, None, None, None, None, None),
+        {REDIS_UPDATE_BUFFER_KEY: entry_ids},
+    )
+    first_writer: Final = _ledger_writer(first_buffer)
+
+    await first_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+    )
+
+    first_writes: Final = [event for event in db.events if event[0] == "write"]
+    assert len(first_writes) == 2
+    assert first_buffer.acked == [(REDIS_UPDATE_BUFFER_KEY,)]
+    assert db.committed == frozenset(
+        {(batch_id, "db_spend:LiteLLM_UserTable"), (batch_id, "db_spend:LiteLLM_VerificationToken")}
+    )
+
+    redelivered_db: Final = _LedgerRedisBuffer(
+        (db_spend, None, None, None, None, None, None),
+        {REDIS_UPDATE_BUFFER_KEY: entry_ids},
+    )
+    redelivered_writer: Final = _ledger_writer(redelivered_db)
+    db.events.clear()
+
+    await redelivered_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+    )
+
+    assert [event for event in db.events if event[0] == "write"] == []
+    assert redelivered_db.acked == [(REDIS_UPDATE_BUFFER_KEY,)]
+    assert redelivered_db.restored == []
+
+
+@pytest.mark.asyncio
+async def test_daily_spend_commit_skips_rows_when_the_batch_category_was_already_claimed():
+    from litellm.proxy.db.spend_update_ledger import spend_update_batch_id
+
+    db: Final = _LedgerDailySpendFakeDB()
+    batch_id: Final = cast(str, spend_update_batch_id(("1700000000100-0",)))
+    first: Final = {"key-a": _daily_txn(user_id="user-1")}
+    second: Final = {"key-a": _daily_txn(user_id="user-1")}
+
+    await DBSpendUpdateWriter.update_daily_user_spend(
+        n_retry_times=0,
+        prisma_client=_WindowSpendFakePrisma(db),
+        proxy_logging_obj=_ledger_proxy_logging(),
+        daily_spend_transactions=first,
+        ledger_batch_id=batch_id,
+    )
+    await DBSpendUpdateWriter.update_daily_user_spend(
+        n_retry_times=0,
+        prisma_client=_WindowSpendFakePrisma(db),
+        proxy_logging_obj=_ledger_proxy_logging(),
+        daily_spend_transactions=second,
+        ledger_batch_id=batch_id,
+    )
+
+    assert db.ledger == {(batch_id, "daily:user:0")}
+    assert len(_daily_upserts(db, "LiteLLM_DailyUserSpend")) == 1
+
+
+@pytest.mark.asyncio
+async def test_daily_spend_commit_claims_each_batch_separately_and_skips_all_on_replay():
+    from litellm.proxy.db.spend_update_ledger import spend_update_batch_id
+
+    db: Final = _LedgerDailySpendFakeDB()
+    batch_id: Final = cast(str, spend_update_batch_id(("1700000000200-0",)))
+    rows: Final = {f"key-{i:03d}": _daily_txn(user_id=f"user-{i:03d}") for i in range(150)}
+
+    await DBSpendUpdateWriter.update_daily_user_spend(
+        n_retry_times=0,
+        prisma_client=_WindowSpendFakePrisma(db),
+        proxy_logging_obj=MagicMock(),
+        daily_spend_transactions=dict(rows),
+        ledger_batch_id=batch_id,
+    )
+
+    assert db.ledger == {(batch_id, "daily:user:0"), (batch_id, "daily:user:1")}
+    assert len(_daily_upserts(db, "LiteLLM_DailyUserSpend")) == 2
+
+    await DBSpendUpdateWriter.update_daily_user_spend(
+        n_retry_times=0,
+        prisma_client=_WindowSpendFakePrisma(db),
+        proxy_logging_obj=MagicMock(),
+        daily_spend_transactions=dict(rows),
+        ledger_batch_id=batch_id,
+    )
+
+    assert len(_daily_upserts(db, "LiteLLM_DailyUserSpend")) == 2
+
+
+def test_spend_update_batch_id_is_order_independent_and_distinct_per_entry_set():
+    from litellm.proxy.db.spend_update_ledger import spend_update_batch_id
+
+    assert spend_update_batch_id(()) is None
+    assert spend_update_batch_id(("1-0", "2-0")) == spend_update_batch_id(("2-0", "1-0"))
+    assert spend_update_batch_id(("1-0", "2-0")) != spend_update_batch_id(("1-0", "2-1"))
+
+
+@pytest.mark.asyncio
+async def test_redis_pipeline_daily_redelivery_skips_committed_batch_and_still_acks():
+    from litellm.proxy.db.spend_update_ledger import spend_update_batch_id
+
+    entry_ids: Final = ("1700000000300-0",)
+    batch_id: Final = cast(str, spend_update_batch_id(entry_ids))
+    daily_user: Final = {"key-a": _daily_txn(user_id="user-1")}
+    db: Final = _LedgerAwareDb()
+    first_buffer: Final = _LedgerRedisBuffer(
+        (None, dict(daily_user), None, None, None, None, None),
+        {REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY: entry_ids},
+    )
+    first_writer: Final = _ledger_writer(first_buffer)
+
+    await first_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+    )
+
+    assert db.committed == frozenset({(batch_id, "daily:user:0")})
+    first_upserts: Final = [
+        event for event in db.events if event[0] == "raw" and "LiteLLM_DailyUserSpend" in str(event[1])
+    ]
+    assert len(first_upserts) == 1
+    assert first_buffer.acked == [(REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,)]
+
+    redelivered_db: Final = _LedgerRedisBuffer(
+        (None, dict(daily_user), None, None, None, None, None),
+        {REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY: entry_ids},
+    )
+    redelivered_writer: Final = _ledger_writer(redelivered_db)
+    db.events.clear()
+
+    await redelivered_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=_LedgerAwarePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=_ledger_proxy_logging(),
+    )
+
+    assert [event for event in db.events if event[0] == "raw" and "LiteLLM_DailyUserSpend" in str(event[1])] == []
+    assert redelivered_db.acked == [(REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,)]
+    assert redelivered_db.restored == []

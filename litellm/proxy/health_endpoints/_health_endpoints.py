@@ -91,6 +91,12 @@ class _HealthBacklogResponse(TypedDict):
     rejected_requests: ReadOnly[int]
 
 
+async def _start_drain_watcher() -> None:
+    if os.environ.get("LITELLM_JOB_ROLE") == "collector":
+        return
+    GracefulShutdownManager.start_drain_watcher()
+
+
 def _reject_os_environ_references(params: dict) -> None:
     """
     Validate that the provided params do not contain any ``os.environ/``
@@ -238,7 +244,7 @@ def get_callback_identifier(callback):
     return callback_name(callback)
 
 
-router: Final = APIRouter()
+router: Final = APIRouter(on_startup=[_start_drain_watcher])
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 services = (
     Literal[

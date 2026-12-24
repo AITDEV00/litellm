@@ -86,9 +86,7 @@ def test_timeout_falls_back_on_garbage(monkeypatch):
 @pytest.mark.asyncio
 async def test_returns_immediately_when_already_drained():
     start = time.monotonic()
-    drained = await GracefulShutdownManager.wait_for_drain(
-        timeout=10, count_fn=lambda: 0
-    )
+    drained = await GracefulShutdownManager.wait_for_drain(timeout=10, count_fn=lambda: 0)
     assert drained == 0
     assert time.monotonic() - start < 0.5
 
@@ -96,18 +94,14 @@ async def test_returns_immediately_when_already_drained():
 @pytest.mark.asyncio
 async def test_waits_until_counter_reaches_zero_then_returns_drained_count():
     count_fn = _counter_that_drains_after(calls_before_zero=3)
-    drained = await GracefulShutdownManager.wait_for_drain(
-        timeout=10, count_fn=count_fn
-    )
+    drained = await GracefulShutdownManager.wait_for_drain(timeout=10, count_fn=count_fn)
     assert drained == 3
 
 
 @pytest.mark.asyncio
 async def test_times_out_when_counter_never_drains():
     start = time.monotonic()
-    drained = await GracefulShutdownManager.wait_for_drain(
-        timeout=0.3, count_fn=lambda: 2
-    )
+    drained = await GracefulShutdownManager.wait_for_drain(timeout=0.3, count_fn=lambda: 2)
     elapsed = time.monotonic() - start
     assert 0.3 <= elapsed < 2.0
     assert drained == 0
@@ -116,9 +110,7 @@ async def test_times_out_when_counter_never_drains():
 @pytest.mark.asyncio
 async def test_zero_timeout_does_not_block():
     start = time.monotonic()
-    drained = await GracefulShutdownManager.wait_for_drain(
-        timeout=0, count_fn=lambda: 5
-    )
+    drained = await GracefulShutdownManager.wait_for_drain(timeout=0, count_fn=lambda: 5)
     assert time.monotonic() - start < 0.2
     assert drained == 5
 
@@ -128,9 +120,7 @@ async def test_exclude_self_treats_one_inflight_as_drained():
     """The /health/drain request counts itself, so a steady count of 1 must be
     treated as fully drained rather than timing out."""
     start = time.monotonic()
-    drained = await GracefulShutdownManager.wait_for_drain(
-        timeout=5, exclude_self=True, count_fn=lambda: 1
-    )
+    drained = await GracefulShutdownManager.wait_for_drain(timeout=5, exclude_self=True, count_fn=lambda: 1)
     assert time.monotonic() - start < 0.5
     assert drained == 0
 
@@ -164,9 +154,7 @@ async def test_second_drain_is_a_noop_so_window_is_not_doubled():
     await GracefulShutdownManager.wait_for_drain(timeout=0.2, count_fn=lambda: 1)
 
     start = time.monotonic()
-    drained = await GracefulShutdownManager.wait_for_drain(
-        timeout=5, count_fn=lambda: 1
-    )
+    drained = await GracefulShutdownManager.wait_for_drain(timeout=5, count_fn=lambda: 1)
     assert time.monotonic() - start < 0.1
     assert drained == 0
 
@@ -283,3 +271,61 @@ def test_sigterm_capture_in_worker_thread_leaves_signal_ownership_unchanged() ->
         assert signal.getsignal(signal.SIGTERM) is server_handler
     finally:
         signal.signal(signal.SIGTERM, original)
+
+
+@pytest.mark.asyncio
+async def test_drain_request_marker_makes_workers_shutting_down_and_watcher_waits(tmp_path, monkeypatch):
+    stable_dir: Final = tmp_path / "drain"
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(stable_dir))
+    stable_dir.mkdir()
+    assert GracefulShutdownManager.is_shutting_down() is False
+
+    marker: Final = stable_dir / "drain-requested"
+    marker.write_text("now")
+    assert GracefulShutdownManager.is_shutting_down() is True
+
+    waits: list[float] = []
+
+    async def fake_wait_for_drain(*, timeout: float | None = None, **kwargs: object) -> int:
+        _ = timeout, kwargs
+        waits.append(1.0)
+        return 0
+
+    monkeypatch.setattr(GracefulShutdownManager, "wait_for_drain", fake_wait_for_drain)
+    task: Final = GracefulShutdownManager.start_drain_watcher()
+    assert task is not None
+    await task
+    assert waits == [1.0]
+    assert GracefulShutdownManager._shutdown_started_at is not None
+
+
+@pytest.mark.asyncio
+async def test_drain_watcher_is_not_started_without_state_dir(monkeypatch):
+    monkeypatch.delenv("LITELLM_DRAIN_STATE_DIR", raising=False)
+    assert GracefulShutdownManager.start_drain_watcher() is None
+
+
+@pytest.mark.asyncio
+async def test_wait_for_drain_writes_worker_status(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(tmp_path))
+    _ = await GracefulShutdownManager.wait_for_drain(timeout=1, count_fn=lambda: 0)
+    status_path: Final = tmp_path / f"worker-{__import__('os').getpid()}.done"
+    status: Final = json.loads(status_path.read_text())
+    assert status["pid"] == __import__("os").getpid()
+    assert status["drained_requests"] == 0
+    assert status["timed_out"] is False
+    assert status["elapsed_seconds"] >= 0
+    assert not tuple(tmp_path.glob(".worker-*.tmp"))
+
+
+@pytest.mark.asyncio
+async def test_wait_for_drain_timeout_writes_timed_out_status(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(tmp_path))
+    _ = await GracefulShutdownManager.wait_for_drain(timeout=0.1, count_fn=lambda: 2)
+    status: Final = json.loads((tmp_path / f"worker-{__import__('os').getpid()}.done").read_text())
+    assert status["timed_out"] is True
+    assert status["drained_requests"] == 0

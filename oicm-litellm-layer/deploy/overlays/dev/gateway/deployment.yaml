@@ -216,9 +216,9 @@ spec:
           volumeMounts:
             - name: collector-socket
               mountPath: /var/run/litellm
-        # The collector sidecar runs the same startup and cost pipeline as the
-        # gateway, so it must see the same dev env. Every dev override above is
-        # mirrored here; tests/deploy enforces the two containers stay in sync.
+        # The collector runs the proxy startup and cost pipeline with only the
+        # data-plane sources it needs; UI, SSO, MCP, provider and drain secrets
+        # stay on the gateway container.
         - name: collector
           image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:litellm_stability-perf-research-dev
           imagePullPolicy: Always
@@ -226,159 +226,70 @@ spec:
             - python
             - -m
             - litellm.proxy.collector
-            - --address
-            - unix:///var/run/litellm/collector.sock
           env:
             - name: LITELLM_MASTER_KEY
               valueFrom:
                 secretKeyRef:
-                  key: master-key
                   name: litellm-master-key-dev
-            - name: UI_PASSWORD
-              valueFrom:
-                secretKeyRef:
                   key: master-key
-                  name: litellm-master-key-dev
             - name: LITELLM_SALT_KEY
               valueFrom:
                 secretKeyRef:
-                  key: salt-key
                   name: litellm-salt-key-dev
+                  key: salt-key
             - name: DATABASE_HOST
               valueFrom:
                 secretKeyRef:
-                  key: host
                   name: adeo-litellm-postgres-dev-app
+                  key: host
             - name: DATABASE_USERNAME
               valueFrom:
                 secretKeyRef:
-                  key: username
                   name: adeo-litellm-postgres-dev-app
+                  key: username
             - name: DATABASE_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  key: password
                   name: adeo-litellm-postgres-dev-app
+                  key: password
             - name: DATABASE_NAME
               valueFrom:
                 secretKeyRef:
-                  key: dbname
                   name: adeo-litellm-postgres-dev-app
+                  key: dbname
             - name: LITELLM_PGBOUNCER_ENABLED
-              value: 'true'
-            - name: REDIS_DB
-              value: '1'
-            - name: RUSTFS_ENDPOINT_URL
-              value: http://rustfs-dev.adeo-litellm.svc.cluster.local:9000
-            - name: RUSTFS_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  key: access-key
-                  name: litellm-rustfs-credentials-dev
-            - name: RUSTFS_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  key: secret-key
-                  name: litellm-rustfs-credentials-dev
-            - name: RUSTFS_BUCKET
-              value: litellm-client-mirror-dev
-            - name: LITELLM_PUBLIC_BASE_URL
-              value: http://localhost:14001
-            - name: PROXY_BASE_URL
-              value: http://localhost:14001
-            - name: MICROSOFT_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  key: MICROSOFT_CLIENT_ID
-                  name: litellm-microsoft-sso-dev
-                  optional: true
-            - name: MICROSOFT_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  key: MICROSOFT_CLIENT_SECRET
-                  name: litellm-microsoft-sso-dev
-                  optional: true
-            - name: MICROSOFT_TENANT
-              valueFrom:
-                secretKeyRef:
-                  key: MICROSOFT_TENANT
-                  name: litellm-microsoft-sso-dev
-                  optional: true
-            - name: JWT_PUBLIC_KEY_URL
-              value: https://login.microsoftonline.com/99cf3350-40c8-4260-bb84-1dada4a029c0/discovery/v2.0/keys
-            - name: JWT_AUDIENCE
-              value: e1ad1372-fbaa-4013-a288-8547d8b7dbe7
-            - name: JWT_ISSUER
-              value: https://sts.windows.net/99cf3350-40c8-4260-bb84-1dada4a029c0/
-            - name: MCP_SOURCE_BROKER_ENABLED
-              value: 'true'
-            - name: MCP_SOURCE_BROKER_DATA_PLANE_URL
-              value: http://litellm-mcp-broker-dev.adeo-litellm.svc.cluster.local:8888
-            - name: MCP_SOURCE_BROKER_PEPPER
-              valueFrom:
-                secretKeyRef:
-                  key: pepper
-                  name: litellm-mcp-source-broker-dev
-            - name: MCP_SOURCE_BROKER_SERVICE_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  key: service-token
-                  name: litellm-mcp-source-broker-dev
-            - name: HAMSA_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  key: api-key
-                  name: litellm-provider-hamsa-dev
-            - name: LITELLM_COLLECTOR_ENABLED
-              value: 'true'
-            - name: LITELLM_COLLECTOR_ADDRESS
-              value: unix:///var/run/litellm/collector.sock
-            - name: LITELLM_COLLECTOR_BUFFER_SIZE
-              value: '1000'
-            - name: LITELLM_COLLECTOR_ON_UNAVAILABLE
-              value: fallback
-            - name: LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS
-              value: '10'
-            - name: STORE_MODEL_IN_DB
-              value: 'True'
+              value: "true"
             - name: REDIS_HOST
-              value: litellm-redis.redis.svc.cluster.local
+              value: "litellm-redis.redis.svc.cluster.local"
             - name: REDIS_PORT
-              value: '6379'
+              value: "6379"
+            - name: REDIS_DB
+              value: "1"
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  key: password
                   name: litellm-redis-password
+                  key: password
             - name: REDIS_CONNECTION_POOL_TIMEOUT
-              value: '10'
-            - name: PROMETHEUS_METRICS_PORT
-              value: '4001'
-            - name: DRAIN_ENDPOINT_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  key: drain-token
-                  name: litellm-drain-token-dev
-            - name: GRACEFUL_SHUTDOWN_TIMEOUT
-              value: '80'
-            - name: UI_LOGO_PATH
-              value: /app/assets/adeo-ai-gateway.jpg
-            - name: LITELLM_FAVICON_URL
-              value: /app/assets/favicon.png
-            - name: SESSION_IDENTITY_ENABLED
-              value: 'true'
-            - name: SESSION_IDENTITY_TTL_SECONDS
-              value: '86400'
-            - name: SESSION_IDENTITY_CHUNK_SIZE_BYTES
-              value: '16384'
-            - name: PROMETHEUS_URL
-              value: http://kube-prometheus-stack-prometheus.kube-prometheus-stack:9090
+              value: "10"
+            - name: STORE_MODEL_IN_DB
+              value: "True"
+            - name: LITELLM_COLLECTOR_ENABLED
+              value: "true"
+            - name: LITELLM_COLLECTOR_ADDRESS
+              value: "unix:///var/run/litellm/collector.sock"
+            - name: LITELLM_COLLECTOR_BUFFER_SIZE
+              value: "1000"
+            - name: LITELLM_COLLECTOR_ON_UNAVAILABLE
+              value: "fallback"
+            - name: LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS
+              value: "10"
             - name: MALLOC_ARENA_MAX
-              value: '2'
+              value: "2"
             - name: MALLOC_TRIM_THRESHOLD_
-              value: '65536'
+              value: "65536"
             - name: MALLOC_MMAP_THRESHOLD_
-              value: '65536'
+              value: "65536"
             - name: CONFIG_FILE_PATH
               value: /app/config.yaml
             - name: LITELLM_JOB_ROLE
@@ -397,7 +308,7 @@ spec:
               command:
                 - python3
                 - -c
-                - "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/var/run/litellm/collector.sock')"
+                - "import os, socket; p=os.environ['LITELLM_COLLECTOR_ADDRESS'].removeprefix('unix://'); s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(p); s.shutdown(socket.SHUT_WR); assert s.recv(1) == b''"
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 60
@@ -406,7 +317,7 @@ spec:
               command:
                 - python3
                 - -c
-                - "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/var/run/litellm/collector.sock')"
+                - "import os, socket; p=os.environ['LITELLM_COLLECTOR_ADDRESS'].removeprefix('unix://'); s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(p); s.shutdown(socket.SHUT_WR); assert s.recv(1) == b''"
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 5
@@ -415,7 +326,7 @@ spec:
               command:
                 - python3
                 - -c
-                - "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/var/run/litellm/collector.sock')"
+                - "import os, socket; p=os.environ['LITELLM_COLLECTOR_ADDRESS'].removeprefix('unix://'); s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(p); s.shutdown(socket.SHUT_WR); assert s.recv(1) == b''"
             periodSeconds: 15
             timeoutSeconds: 5
             failureThreshold: 5

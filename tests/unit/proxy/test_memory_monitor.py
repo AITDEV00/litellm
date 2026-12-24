@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import tracemalloc
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +58,31 @@ def test_prometheus_metric_count_does_not_walk_collectors(monkeypatch):
     monkeypatch.setattr(REGISTRY, "_collector_to_names", _ForbiddenMapping())
     count = memory_monitor._prometheus_metric_count()
     assert isinstance(count, int)
+
+
+@pytest.mark.parametrize("registry", [object(), SimpleNamespace(_names_to_collectors=5)])
+def test_prometheus_registry_drift_warns_once(monkeypatch, registry):
+    import prometheus_client
+
+    memory_monitor._warn_prometheus_registry_drift.cache_clear()
+    captured = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record):
+            captured.append(record.getMessage())
+
+    handler = _Handler()
+    memory_monitor.monitor_logger.addHandler(handler)
+    monkeypatch.setattr(prometheus_client, "REGISTRY", registry)
+    try:
+        assert memory_monitor._prometheus_metric_count() is None
+        assert memory_monitor._prometheus_metric_count() is None
+    finally:
+        memory_monitor.monitor_logger.removeHandler(handler)
+        memory_monitor._warn_prometheus_registry_drift.cache_clear()
+
+    drift_warnings = [message for message in captured if "registry internals changed" in message]
+    assert len(drift_warnings) == 1
 
 
 def test_tracemalloc_attribution_disabled_by_default(monkeypatch):
@@ -124,7 +150,7 @@ async def test_enabled_attribution_runs_detached_from_scheduler(monkeypatch):
 
     monkeypatch.setattr(memory_monitor.asyncio, "sleep", _blocking_sleep)
 
-    readings = iter([100.0, 100.0, 400.0, 400.0])
+    readings = iter([100.0, 400.0])
     monkeypatch.setattr(memory_monitor, "_current_rss_mb", lambda: next(readings))
     monitor = memory_monitor.MemoryMonitor(attribution_window_seconds=123.0)
 
@@ -143,3 +169,51 @@ async def test_enabled_attribution_runs_detached_from_scheduler(monkeypatch):
     assert ("start", 1) in events
     assert ("stop",) in events
     assert monitor._attribution_running is False
+
+
+@pytest.mark.asyncio
+async def test_stale_attribution_callback_does_not_clear_newer_task():
+    monitor = memory_monitor.MemoryMonitor(attribution_window_seconds=0.0)
+    loop = asyncio.get_running_loop()
+    stale_task = loop.create_task(asyncio.sleep(10))
+    current_task = loop.create_task(asyncio.sleep(10))
+    try:
+        monitor._attribution_task = current_task
+        assert monitor._attribution_running is True
+
+        monitor._on_attribution_task_done(stale_task)
+        assert monitor._attribution_task is current_task
+        assert monitor._attribution_running is True
+
+        monitor._on_attribution_task_done(current_task)
+        assert monitor._attribution_task is None
+        assert monitor._attribution_running is False
+    finally:
+        stale_task.cancel()
+        current_task.cancel()
+        await asyncio.gather(stale_task, current_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_sample_logs_the_same_rss_used_for_growth_delta(monkeypatch):
+    captured = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record):
+            captured.append(record.getMessage())
+
+    handler = _Handler()
+    memory_monitor.monitor_logger.addHandler(handler)
+    readings = iter([100.0, 400.0])
+    monkeypatch.setattr(memory_monitor, "_current_rss_mb", lambda: next(readings))
+    monitor = memory_monitor.MemoryMonitor(attribution_window_seconds=0.0)
+    try:
+        await monitor.sample()
+        await monitor.sample()
+    finally:
+        memory_monitor.monitor_logger.removeHandler(handler)
+
+    assert len(captured) == 2
+    assert "rss_mb=100.0" in captured[0]
+    assert "delta_mb=+300.0" in captured[1]
+    assert "rss_mb=400.0" in captured[1]

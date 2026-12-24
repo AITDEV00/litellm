@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
+import yaml
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _SCRIPT: Final = _LAYER_ROOT / "scripts" / "release_apply_inventory.py"
@@ -21,6 +22,11 @@ spec.loader.exec_module(inv)
 @pytest.fixture(scope="module")
 def objects() -> tuple:
     return inv.inventory()
+
+
+@pytest.fixture(scope="module")
+def rendered_overlays() -> dict[str, set[tuple[str, str]]]:
+    return {env: set(inv.overlay_objs(env)) for env in ("prod", "dev")}
 
 
 class TestInventoryStructure:
@@ -63,13 +69,50 @@ class TestInventoryStructure:
             assert required in kinds, f"{required} missing"
 
 
+class TestRenderedOverlayDerivation:
+    @pytest.mark.parametrize("env", ("prod", "dev"))
+    def test_every_rendered_object_is_inventoried(
+        self, env: str, objects: tuple, rendered_overlays: dict[str, set[tuple[str, str]]]
+    ) -> None:
+        inventoried = {(obj.kind, obj.name) for obj in objects}
+        uninventoried = sorted(rendered_overlays[env] - inventoried)
+        assert not uninventoried, f"{env} overlay renders objects missing from the inventory: {uninventoried}"
+
+    @pytest.mark.parametrize("env", ("prod", "dev"))
+    def test_every_overlay_sourced_inventory_object_renders(
+        self, env: str, objects: tuple, rendered_overlays: dict[str, set[tuple[str, str]]]
+    ) -> None:
+        marker = f"deploy/overlays/{env}/"
+        overlay_sourced = {
+            (obj.kind, obj.name) for obj in objects if marker in obj.source and obj.lifecycle != inv.HISTORICAL
+        }
+        missing = sorted(overlay_sourced - rendered_overlays[env])
+        assert not missing, f"inventory objects sourced from {marker} are not rendered: {missing}"
+
+    def test_every_inventory_source_exists(self, objects: tuple) -> None:
+        missing: list[str] = []
+        for obj in objects:
+            token = obj.source.split(" ", 1)[0]
+            if not token.startswith("deploy/"):
+                continue
+            paths = tuple(_LAYER_ROOT.glob(token)) if "*" in token else (_LAYER_ROOT / token,)
+            if not any(path.exists() for path in paths):
+                missing.append(f"{obj.kind}/{obj.name}: {obj.source}")
+        assert not missing, f"inventory references missing source paths: {missing}"
+
+    def test_servicemonitor_inventory_matches_manifest_names(self, objects: tuple) -> None:
+        monitors = tuple(obj for obj in objects if obj.kind == "ServiceMonitor")
+        assert monitors, "both ServiceMonitors must be inventoried"
+        for obj in monitors:
+            document = yaml.safe_load((_LAYER_ROOT / obj.source).read_text())
+            assert document["metadata"]["name"] == obj.name, f"inventory name {obj.name!r} does not match {obj.source}"
+
+
 class TestForbiddenRules:
     def test_service_account_template_is_never_applier_managed(self, objects: tuple) -> None:
         for obj in objects:
             if "service-account-secret.yaml" in obj.source:
-                assert obj.lifecycle != inv.APPLIER, (
-                    f"{obj.name}: the REPLACE_ME template must never be applied"
-                )
+                assert obj.lifecycle != inv.APPLIER, f"{obj.name}: the REPLACE_ME template must never be applied"
 
     def test_bootstrap_jobs_are_excluded(self, objects: tuple) -> None:
         for obj in objects:

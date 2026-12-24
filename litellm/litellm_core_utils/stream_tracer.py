@@ -12,9 +12,12 @@ PVC/Loki/CloudWatch to answer:
 
 Chunk events are emitted for the first chunk and only for gaps at or above
 `LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS` (default 500ms), plus one bounded end
-summary; healthy streams do not serialize every chunk. Uses loguru with
-enqueue=True for async buffered writes and rotation to cap the file at
-LITELLM_STREAM_TRACE_MAX_BYTES (default 42MB).
+summary; healthy streams do not serialize every chunk. A positive threshold
+enables gap recording and chunk events for gaps >= the threshold. Zero is the
+sentinel that disables gap recording and chunk events entirely (negative values
+are normalized to the same sentinel), leaving only first_chunk and the terminal
+record. Uses loguru with enqueue=True for async buffered writes and rotation to
+cap the file at LITELLM_STREAM_TRACE_MAX_BYTES (default 42MB).
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ import datetime
 import os
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Final, Literal, TypeAlias
 
 import meteorjson
@@ -32,40 +35,99 @@ StreamEndKind: TypeAlias = Literal[
     "success", "client_abort", "upstream_timeout", "provider_error", "stream_error", "unknown"
 ]
 
-_ENABLED: Final = bool(os.getenv("LITELLM_STREAM_TRACE_PATH"))
-_PATH: Final = os.getenv("LITELLM_STREAM_TRACE_PATH", "")
-_MAX_BYTES: Final = int(os.getenv("LITELLM_STREAM_TRACE_MAX_BYTES", str(42 * 1024 * 1024)))
-_RECORD_GAPS_EV: Final = int(os.getenv("LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS", "500"))
+_DEFAULT_MAX_BYTES: Final = 42 * 1024 * 1024
+_DEFAULT_GAP_THRESHOLD_MS: Final = 500
 _MAX_LARGE_GAPS: Final = 64
+_STREAM_TRACE_SINK_KEY: Final = "_stream_trace"
+
+
+@dataclass(frozen=True, slots=True)
+class _TracerConfig:
+    enabled: bool
+    path: str
+    max_bytes: int
+    gap_threshold_ms: int
+
+
+def _parse_positive_int(raw: str | None, default: int) -> int:
+    if raw is None:
+        return default
+    try:
+        value: Final = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _parse_gap_threshold_ms(raw: str | None) -> int:
+    if raw is None:
+        return _DEFAULT_GAP_THRESHOLD_MS
+    try:
+        value: Final = int(raw.strip())
+    except ValueError:
+        return _DEFAULT_GAP_THRESHOLD_MS
+    return max(0, value)
+
+
+def _load_config(env: Mapping[str, str]) -> _TracerConfig:
+    path: Final = env.get("LITELLM_STREAM_TRACE_PATH", "")
+    return _TracerConfig(
+        enabled=bool(path),
+        path=path,
+        max_bytes=_parse_positive_int(env.get("LITELLM_STREAM_TRACE_MAX_BYTES"), _DEFAULT_MAX_BYTES),
+        gap_threshold_ms=_parse_gap_threshold_ms(env.get("LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS")),
+    )
+
+
+_CONFIG: Final = _load_config(os.environ)
+_ENABLED: Final = _CONFIG.enabled
+_PATH: Final = _CONFIG.path
+_MAX_BYTES: Final = _CONFIG.max_bytes
+_GAP_THRESHOLD_MS: Final = _CONFIG.gap_threshold_ms
 
 
 def _noop_emit(_msg: str) -> None:
     return None
 
 
-def _build_emit_fn(enabled: bool) -> Callable[[str], None]:
-    if not enabled:
-        return _noop_emit
+def _install_owned_sink(path: str, max_bytes: int) -> int:
     from loguru import logger as _loguru
 
-    _loguru.remove(0)
-    _loguru.add(
-        _PATH,
-        rotation=_MAX_BYTES,
+    return _loguru.add(
+        path,
+        rotation=max_bytes,
         retention=1,
         enqueue=True,
         format="{message}",
         level="INFO",
-        filter=lambda record: record["extra"].get("_stream_trace", False),
+        filter=lambda record: record["extra"].get(_STREAM_TRACE_SINK_KEY, False),
     )
 
+
+def _build_emit_fn(
+    enabled: bool,
+    path: str,
+    max_bytes: int,
+    *,
+    install_sink: Callable[[str, int], int] = _install_owned_sink,
+) -> Callable[[str], None]:
+    if not enabled:
+        return _noop_emit
+    from loguru import logger as _loguru
+
+    install_sink(path, max_bytes)
+
     def _loguru_emit(msg: str) -> None:
-        _loguru.bind(_stream_trace=True).info(msg)
+        _loguru.bind(**{_STREAM_TRACE_SINK_KEY: True}).info(msg)
 
     return _loguru_emit
 
 
-_emit_fn: Final[Callable[[str], None]] = _build_emit_fn(_ENABLED)
+_emit_fn: Final[Callable[[str], None]] = _build_emit_fn(_ENABLED, _PATH, _MAX_BYTES)
+
+
+def _gap_is_reportable(gap_ms: float) -> bool:
+    return _GAP_THRESHOLD_MS > 0 and gap_ms >= _GAP_THRESHOLD_MS
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,28 +150,11 @@ class StreamEvent:
     error_type: str | None = None
     error_msg: str | None = None
     end_kind: StreamEndKind | None = None
-    gap_histogram_ms: tuple[int, ...] = ()  # recorded gaps > threshold, sorted
+    gap_histogram_ms: tuple[int, ...] = ()  # recorded gaps >= threshold, sorted
 
 
 def _event_record(event: StreamEvent) -> bytes:
-    record: Final[Mapping[str, object]] = {
-        "event": event.event,
-        "request_id": event.request_id,
-        "ts": event.ts,
-        "model": event.model,
-        "provider": event.provider,
-        "api_base": event.api_base,
-        "elapsed_ms": event.elapsed_ms,
-        "since_prev_chunk_ms": event.since_prev_chunk_ms,
-        "chunk_seq": event.chunk_seq,
-        "chunk_chars": event.chunk_chars,
-        "finish_reason": event.finish_reason,
-        "error_type": event.error_type,
-        "error_msg": event.error_msg,
-        "end_kind": event.end_kind,
-        "gap_histogram_ms": event.gap_histogram_ms,
-    }
-    return meteorjson.dumps(record)
+    return meteorjson.dumps(asdict(event))
 
 
 def _utc_now_iso() -> str:
@@ -145,13 +190,12 @@ class _StreamTracer:
         since_prev: Final = (
             (now - self.last_chunk_monotonic) * 1000.0 if self.last_chunk_monotonic is not None else None
         )
-        if since_prev is not None and _RECORD_GAPS_EV > 0 and since_prev >= _RECORD_GAPS_EV:
+        gap_reportable: Final = since_prev is not None and _gap_is_reportable(since_prev)
+        if since_prev is not None and gap_reportable:
             self._record_gap(since_prev)
         self.chunk_seq += 1
         is_first: Final = not self.first_chunk_recorded
-        should_emit: Final = is_first or (
-            _RECORD_GAPS_EV > 0 and since_prev is not None and since_prev >= _RECORD_GAPS_EV
-        )
+        should_emit: Final = is_first or gap_reportable
         self.first_chunk_recorded = True
         self.last_chunk_monotonic = now
         if not should_emit:
@@ -194,8 +238,8 @@ class _StreamTracer:
     def _emit(self, event: StreamEvent) -> None:
         try:
             _emit_fn(_event_record(event).decode("utf-8"))
-        except OSError:
-            pass  # disk full / rotated away — do not break streaming
+        except Exception:  # noqa: BLE001 - serialization or sink failures must never break streaming
+            return
 
 
 def begin_trace(*, request_id: str, model: str, provider: str, api_base: str) -> _StreamTracer | None:
