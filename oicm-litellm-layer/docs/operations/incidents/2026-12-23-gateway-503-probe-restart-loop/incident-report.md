@@ -211,6 +211,13 @@ The open questions in section 6 were resolved by the user:
   - Merged `v1.108.34` and cherry-picked `60af2c601da` (queue size gauge) and `1cd1bfb330d` (pgbouncer supervision), plus the upstream `socket_dir` test fixture those tests require.
 - Local validation: `tests/deploy` 191 passed; combined durable buffer, spend writer, queue, pgbouncer, and deploy run 525 passed; Postgres view ownership tests passed on disposable Postgres.
 
+### Dev rollout (2026-12-24T07:52Z)
+
+- Built `litellm_stability-perf-research` (image ID `322ddf5223a75786d1fee385582b545dc48a199fa187a03f444c29880025feaf`) and pushed both `-dev` and `-prod` channel tags. No prod cluster or prod manifest changes were made.
+- Pinned base and dev overlay image references to `litellm-src:litellm_stability-perf-research-dev`. Applied targeted dev resources only (`ConfigMap/litellm-config-dev`, `Secret/litellm-drain-token-dev`, `Service/litellm-proxy-dev`, `PDB/litellm-proxy-pdb-dev`, dev ServiceMonitor, `Deployment/litellm-proxy-dev`) and preserved the live `litellm-hooks-dev` volume instead of applying shared `ConfigMap/litellm-hooks`, bootstrap Job, broker, rustfs, or NetworkPolicy drift.
+- Pod `litellm-proxy-dev-6f796c89c4-k982p` is `2/2 Running` with 0 restarts. Readiness and liveliness return 200, metrics on 4001 return 200, migration `20261223120000_spend_view_model_rollup` applied, MemoryMonitor logs `prom_metrics`/`alloc_blocks`, and no `/tmp/stream_traces.jsonl` exists.
+- Log error observed at startup in both containers: `Failed to register OpenAPI tools` and `Skipping MCP server ... during DB reload` with `Connect call failed ('127.0.0.1', 4000)` for dev DB rows `alpha.127.0.0.1.18201` and `beta.127.0.0.1.18202`. Those rows carry loopback `spec_path` URLs created on 2026-11-19 and 2026-11-24. The gateway worker attempts the self-fetch before its HTTP listener serves, while the collector sidecar runs the proxy lifespan with no HTTP listener on 4000; after startup the same URL returns 200. The gateway remains healthy; the MCP rows are skipped in the current process. Follow-up: skip MCP catalog registration for `LITELLM_JOB_ROLE=collector` and retry or defer gateway startup reload after the listener is ready.
+
 ### Constraints update
 
 - The user instructed at 2026-12-23T17:39Z that production must not be touched at all and work is dev-only. No prod cluster operations have been run. The collector sidecar and its producer env are confined to the dev Deployment; the prod Deployment and shared base were reverted of collector changes.
@@ -219,7 +226,7 @@ The open questions in section 6 were resolved by the user:
 
 - Reconcile `LiteLLM_DailyUserSpend` and `LiteLLM_DailyTeamSpend` completeness before switching Keys or Teams views. Drain legacy list leftovers at the same keys before enabling Redis streams on a live environment.
 - Streaming accumulator and outbound JSON changes remain measurement-gated. The one-million concurrent stream data plane remains a separate custom workstream.
-- Build a new image and roll out dev only, with functional proof and 24-hour observation. Prod rollout is deferred per the dev-only instruction.
+- Dev image was built and rolled out at 2026-12-24T07:52Z; 24-hour dev observation and the audit fixes remain. Prod rollout is deferred per the dev-only instruction; only the prod channel image tag was published.
 
 ### Audit blockers and next steps (2026-12-24)
 

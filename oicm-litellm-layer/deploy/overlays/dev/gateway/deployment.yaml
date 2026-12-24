@@ -220,7 +220,7 @@ spec:
         # gateway, so it must see the same dev env. Every dev override above is
         # mirrored here; tests/deploy enforces the two containers stay in sync.
         - name: collector
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.33-dev
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:litellm_stability-perf-research-dev
           imagePullPolicy: Always
           command:
             - python
