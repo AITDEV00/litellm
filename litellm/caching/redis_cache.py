@@ -3396,10 +3396,7 @@ class RedisCache(BaseCache):
             validated: Final = self._validate_stream_sequence(raw_results, "XACK pipeline")
             if len(validated) < 1:
                 raise RedisStreamDecodeError("XACK pipeline returned no results")
-            error_or_count: Final = validated[0]
-            if isinstance(error_or_count, BaseException):
-                raise error_or_count
-            return self._decode_stream_int(error_or_count or 0, "XACK acknowledged count")
+            return self._decode_stream_int(validated[0] or 0, "XACK acknowledged count")
         except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
             log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XACK failed", e)
             raise
@@ -3507,43 +3504,6 @@ class RedisCache(BaseCache):
             raise
 
     @_redis_circuit_breaker_guard
-    async def async_replace_stream_entries(
-        self,
-        key: str,
-        group: str,
-        entry_ids: Sequence[str],
-        payload: str,
-    ) -> None:
-        """Append ``payload`` and acknowledge/delete the replaced pending entries in one MULTI/EXEC.
-
-        Stream retention is XACK+XDEL, so the replaced entries leave the stream only after
-        the new payload is appended.
-        """
-        _redis_client: Final = self._async_commands()
-        namespaced_key: Final = self.check_and_fix_namespace(key=key)
-        try:
-            async with _redis_client.pipeline(transaction=True) as pipe:
-                pipe.xadd(namespaced_key, {"payload": payload})
-                if entry_ids:
-                    pipe.xack(namespaced_key, group, *entry_ids)
-                    pipe.xdel(namespaced_key, *entry_ids)
-                raw_results: Final = await pipe.execute(raise_on_error=False)
-            error_result: Final = self._first_pipeline_command_error(
-                raw_results,
-                "replace stream entries pipeline",
-                expected_count=3 if entry_ids else 1,
-            )
-            if error_result is not None:
-                raise error_result
-            validated_results: Final = self._validate_stream_sequence(raw_results, "replace stream entries pipeline")
-            _ = self._decode_stream_id(validated_results[0], "replace stream entries XADD result")
-            if entry_ids:
-                _ = self._decode_stream_int(validated_results[1], "replace stream entries XACK result")
-                _ = self._decode_stream_int(validated_results[2], "replace stream entries XDEL result")
-        except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
-            log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache replace stream entries failed", e)
-            raise
-
     async def async_replace_stream_entries_across_streams(
         self,
         payload_key: str,

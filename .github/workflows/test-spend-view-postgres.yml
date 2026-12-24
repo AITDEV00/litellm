@@ -15,7 +15,6 @@ on:
       - scripts/render_spend_view_migration.py
       - scripts/repair_legacy_spend_views.py
       - scripts/cleanup_spend_view_default_grants.py
-      - scripts/check_rendered_spend_view_sql.py
       - tests/unit/proxy/db/test_view_definitions.py
       - tests/unit/proxy/db/test_spend_view_ownership_repair.py
       - tests/unit/proxy/db/test_spend_update_ledger.py

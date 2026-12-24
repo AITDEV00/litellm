@@ -191,11 +191,10 @@ class CatalogSnapshots:
         if not self.manager.has_due_deferred_openapi_registrations():
             return
         async with self._refresh_lock:
-            if not self.manager.has_due_deferred_openapi_registrations():
-                return
-            settled: Final = await self.manager.retry_deferred_openapi_tools(initialize_mapping=False)
-            if not settled:
-                verbose_logger.debug("OpenAPI tool registration remains deferred after access-driven retry")
+            if self.manager.has_due_deferred_openapi_registrations():
+                settled: Final = await self.manager.retry_deferred_openapi_tools(initialize_mapping=False)
+                if not settled:
+                    verbose_logger.debug("OpenAPI tool registration remains deferred after access-driven retry")
 
     async def list(self) -> Mapping[str, MCPServer]:
         async with self.operation() as snapshot:
@@ -533,13 +532,10 @@ class CatalogSnapshots:
                 if new_server is not previous_registry.get(server_id):
                     if previous_server := previous_registry.get(server_id):
                         self.manager.remove_server_tool_routing(previous_server)
-                    self.manager.clear_deferred_openapi_registration(new_server.server_id)
                     attempted_openapi_server_ids.add(server_id)
-                    if not await self.manager.maybe_register_openapi_tools(new_server, initialize_mapping=False):
-                        verbose_logger.info(
-                            "OpenAPI tool registration deferred for server %s; will retry on catalog access",
-                            new_server.server_id,
-                        )
+                    await self.manager.register_openapi_tools_after_definition_change(
+                        new_server, initialize_mapping=False
+                    )
                 registered_registry[server_id] = new_server
             except Exception as e:
                 self.manager.remove_server_tool_routing(new_server)

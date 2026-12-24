@@ -2121,7 +2121,7 @@ async def test_async_xadd_pipeline_reports_failed_write_command_in_its_outcome(m
 
 
 @pytest.mark.asyncio
-async def test_async_replace_stream_entries_raises_for_malformed_response(monkeypatch, redis_no_ping):
+async def test_async_replace_stream_entries_across_streams_raises_for_malformed_response(monkeypatch, redis_no_ping):
     from litellm.caching.redis_cache import RedisStreamDecodeError
 
     monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
@@ -2131,7 +2131,9 @@ async def test_async_replace_stream_entries_raises_for_malformed_response(monkey
 
     with patch.object(redis_cache, "init_async_client", return_value=client):
         with pytest.raises(RedisStreamDecodeError, match="expected a sequence"):
-            await redis_cache.async_replace_stream_entries("stream", "group", ("1-0", "2-0"), "{}")
+            await redis_cache.async_replace_stream_entries_across_streams(
+                "stream", "group", "{}", (("stream", ("1-0", "2-0")),)
+            )
 
     assert pipe.commands == (
         ("xadd", "ns:stream", (("payload", "{}"),)),

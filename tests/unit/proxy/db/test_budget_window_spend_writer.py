@@ -93,10 +93,6 @@ class _FakePrismaClient:
         self.db = db
 
 
-class _LedgerFakeDB(_FakeDB):
-    pass
-
-
 class _RecordingAggregate:
     """Stands in for the LiteLLM_SpendLogs seed aggregate. before_batch
     defaults to the full total, the state where none of this batch's own log
@@ -637,7 +633,7 @@ async def test_rolling_a_window_row_renders_a_postgres_update_span(
 
 @pytest.mark.asyncio
 async def test_window_spend_commit_claims_batch_and_skips_replay():
-    db = _LedgerFakeDB(existing_rows=[_existing("key", "k1", "30d")])
+    db = _FakeDB(existing_rows=[_existing("key", "k1", "30d")])
     transaction = build_window_spend_transaction("key", "k1", "30d", WINDOW_A, 1.0)
     batch_id: Final = "batch-window"
 
@@ -663,7 +659,7 @@ async def test_window_spend_commit_claims_batch_and_skips_replay():
 
 @pytest.mark.asyncio
 async def test_window_spend_failed_upsert_rolls_back_the_claim_and_retries_the_increment():
-    db = _LedgerFakeDB(existing_rows=[_existing("key", "k1", "30d")])
+    db = _FakeDB(existing_rows=[_existing("key", "k1", "30d")])
     transaction = build_window_spend_transaction("key", "k1", "30d", WINDOW_A, 1.0)
     batch_id: Final = "batch-window-retry"
     db.batcher.fail_on_upsert = RuntimeError("upsert failed")

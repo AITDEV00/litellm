@@ -102,10 +102,6 @@ def _prometheus_metric_count() -> int | None:
         return None
 
 
-def _allocated_block_count() -> int:
-    return sys.getallocatedblocks()
-
-
 def _tracemalloc_is_tracing() -> bool:
     return tracemalloc.is_tracing()
 
@@ -133,7 +129,7 @@ def _gc_summary() -> str:
     try:
         collections: Final = ",".join(str(gen.get("collections", 0)) for gen in gc.get_stats())
         counts: Final = ",".join(str(count) for count in gc.get_count())
-        blocks: Final = str(_allocated_block_count())
+        blocks: Final = str(sys.getallocatedblocks())
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return "gc_collections=unknown gc_count=unknown alloc_blocks=unknown"
     return f"gc_collections={collections} gc_count={counts} alloc_blocks={blocks}"

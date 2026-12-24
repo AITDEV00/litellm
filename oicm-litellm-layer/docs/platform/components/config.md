@@ -17,7 +17,7 @@ proxy loads on startup via `--config /app/config.yaml`.
 The production config is the `litellm-config` ConfigMap declared at
 `deploy/base/gateway/config/litellm-config.yaml` and rendered by both overlays.
 When you edit production proxy settings, edit that file, then
-`kubectl apply -k deploy/overlays/prod` (or `make deploy`).
+`python3 scripts/guarded_apply.py prod --target gateway` (with the prod approval env vars) or `make deploy`.
 
 !!! important
     The three `config/local_*.yaml` files are **local-run configs only**. There

@@ -29,7 +29,7 @@ Three consumers render these definitions and must never drift apart:
   ``litellm-proxy-extras/litellm_proxy_extras/migrations/``, whose SQL block is
   generated from this module by ``scripts/render_spend_view_migration.py``.
 
-``scripts/check_rendered_spend_view_sql.py`` (also run as a unit test,
+``scripts/render_spend_view_migration.py --check`` (also run as a unit test,
 ``tests/unit/proxy/db/test_view_definitions.py``) compares the migration's
 embedded SQL against a live rendering of this module, so a definition edit that
 misses the regeneration step fails CI instead of shipping drift.

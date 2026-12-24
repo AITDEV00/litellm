@@ -337,10 +337,7 @@ class GracefulShutdownManager:
         if cls._drain_requested:
             return True
         request_file: Final = cls.drain_request_file()
-        if request_file is None or not request_file.exists():
-            return False
-        cls._drain_requested = True
-        return True
+        return request_file is not None and request_file.exists()
 
     @classmethod
     async def _write_worker_status(cls, *, drained_requests: int, timed_out: bool, elapsed_seconds: float) -> None:
@@ -350,6 +347,15 @@ class GracefulShutdownManager:
             timed_out=timed_out,
             elapsed_seconds=elapsed_seconds,
         )
+
+    @classmethod
+    async def _record_drain_outcome(cls, *, drained_requests: int, timed_out: bool, elapsed_seconds: float) -> None:
+        if cls._should_record_worker_status():
+            await cls._write_worker_status(
+                drained_requests=drained_requests,
+                timed_out=timed_out,
+                elapsed_seconds=elapsed_seconds,
+            )
 
     @classmethod
     async def wait_for_drain(
@@ -400,12 +406,11 @@ class GracefulShutdownManager:
 
         if timeout <= 0:
             drained_immediately: Final[int] = max(0, initial - target)
-            if cls._should_record_worker_status():
-                await cls._write_worker_status(
-                    drained_requests=drained_immediately,
-                    timed_out=initial > target,
-                    elapsed_seconds=time.monotonic() - start,
-                )
+            await cls._record_drain_outcome(
+                drained_requests=drained_immediately,
+                timed_out=initial > target,
+                elapsed_seconds=time.monotonic() - start,
+            )
             return drained_immediately
 
         while True:
@@ -417,12 +422,11 @@ class GracefulShutdownManager:
                     drained_now,
                     time.monotonic() - start,
                 )
-                if cls._should_record_worker_status():
-                    await cls._write_worker_status(
-                        drained_requests=drained_now,
-                        timed_out=False,
-                        elapsed_seconds=time.monotonic() - start,
-                    )
+                await cls._record_drain_outcome(
+                    drained_requests=drained_now,
+                    timed_out=False,
+                    elapsed_seconds=time.monotonic() - start,
+                )
                 return drained_now
 
             elapsed = time.monotonic() - start
@@ -435,12 +439,11 @@ class GracefulShutdownManager:
                     timeout,
                 )
                 drained_on_timeout = max(0, initial - current)
-                if cls._should_record_worker_status():
-                    await cls._write_worker_status(
-                        drained_requests=drained_on_timeout,
-                        timed_out=True,
-                        elapsed_seconds=elapsed,
-                    )
+                await cls._record_drain_outcome(
+                    drained_requests=drained_on_timeout,
+                    timed_out=True,
+                    elapsed_seconds=elapsed,
+                )
                 return drained_on_timeout
 
             now = time.monotonic()

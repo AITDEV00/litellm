@@ -17580,6 +17580,14 @@ async def test_collector_role_skips_mcp_config_server_registration(monkeypatch):
     assert manager.get_registry() == {}
 
 
+def test_loopback_url_classifier_rejects_malformed_urls() -> None:
+    from litellm.proxy._experimental.mcp_server.mcp_server_manager import _is_loopback_http_url
+
+    assert _is_loopback_http_url("http://[::1") is False
+    assert _is_loopback_http_url("http://127.0.0.1:4000/openapi.json") is True
+    assert _is_loopback_http_url("https://example.com/openapi.json") is False
+
+
 @pytest.mark.asyncio
 async def test_loopback_openapi_spec_registration_defers_until_the_listener_answers(monkeypatch, caplog):
     from litellm.proxy._experimental.mcp_server import openapi_to_mcp_generator, tool_registry

@@ -111,7 +111,6 @@ _DURABLE_STREAM_METHODS: Final = (
     "async_xclaim",
     "async_xpending_ids",
     "async_get_stream_drain_metadata",
-    "async_replace_stream_entries",
     "async_replace_stream_entries_across_streams",
     "async_mark_stream_entries_committed",
     "async_clear_stream_committed_entries",
@@ -472,14 +471,6 @@ def _legacy_list_payloads(popped: object) -> tuple[str, ...]:
     return (str(popped),)
 
 
-def _merge_stream_entries(
-    existing: tuple[RedisStreamEntry, ...],
-    incoming: tuple[RedisStreamEntry, ...],
-) -> tuple[RedisStreamEntry, ...]:
-    by_id: Final = MappingProxyType({entry.entry_id: entry for entry in (*existing, *incoming)})
-    return tuple(by_id.values())
-
-
 def _merge_unique_ids(
     existing: tuple[str, ...],
     incoming: tuple[str, ...],
@@ -621,9 +612,6 @@ class RedisUpdateBuffer:
             and self.redis_cache is not None
             and self._redis_supports_streams(self.redis_cache)
         )
-
-    def pending_stream_entry_ids(self, redis_key: str) -> tuple[str, ...]:
-        return tuple(pending.entry.entry_id for pending in self._pending_stream_entries.get(redis_key, ()))
 
     def ledger_batch_id_for_key(self, redis_key: str) -> str | None:
         return self._drained_batch_ids.get(redis_key)
@@ -974,10 +962,13 @@ class RedisUpdateBuffer:
                     drained_lists[redis_key] = _legacy_list_payloads(popped)
         return MappingProxyType(drained_lists), frozenset(stream_keys)
 
-    async def _requeue_deferred_legacy_payloads(
+    async def _rpush_legacy_payloads(
         self,
         redis_key: str,
         payloads: Sequence[str],
+        *,
+        action: str,
+        consequence: str,
     ) -> bool:
         cache: Final = self.redis_cache
         if cache is None or len(payloads) == 0:
@@ -986,57 +977,52 @@ class RedisUpdateBuffer:
             raw_outcomes: Final = await cache.async_rpush_pipeline(
                 rpush_list=[RedisPipelineRpushOperation(key=redis_key, values=list(payloads))]
             )
-            outcomes: Final = _pipeline_outcomes(raw_outcomes, 1, "deferred legacy requeue")
+            outcomes: Final = _pipeline_outcomes(raw_outcomes, 1, f"legacy {action}")
         except Exception as e:  # noqa: BLE001  # include deferred payloads rather than drop them
             verbose_proxy_logger.error(
-                "Spend tracking - could not defer %d legacy payload(s) for key %s; including them in the current "
-                "batch instead. Error: %s",
+                "Spend tracking - could not %s %d legacy payload(s) for key %s%s. Error: %s",
+                action,
                 len(payloads),
                 redis_key,
+                consequence,
                 str(e),
             )
             return False
         if outcomes[0].error is not None:
             verbose_proxy_logger.error(
-                "Spend tracking - could not defer %d legacy payload(s) for key %s; including them in the current "
-                "batch instead. Error: %s",
+                "Spend tracking - could not %s %d legacy payload(s) for key %s%s. Error: %s",
+                action,
                 len(payloads),
                 redis_key,
+                consequence,
                 str(outcomes[0].error),
             )
             return False
         return True
+
+    async def _requeue_deferred_legacy_payloads(
+        self,
+        redis_key: str,
+        payloads: Sequence[str],
+    ) -> bool:
+        return await self._rpush_legacy_payloads(
+            redis_key,
+            payloads,
+            action="defer",
+            consequence="; including them in the current batch instead",
+        )
 
     async def _restore_legacy_payloads_after_stream_failure(
         self,
         redis_key: str,
         payloads: Sequence[str],
     ) -> None:
-        cache: Final = self.redis_cache
-        if cache is None or len(payloads) == 0:
-            return
-        try:
-            raw_outcomes: Final = await cache.async_rpush_pipeline(
-                rpush_list=[RedisPipelineRpushOperation(key=redis_key, values=list(payloads))]
-            )
-            outcomes: Final = _pipeline_outcomes(raw_outcomes, 1, "legacy restore after stream failure")
-        except Exception as e:  # noqa: BLE001  # the stream error is the failure to report
-            verbose_proxy_logger.error(
-                "Spend tracking - could not restore %d legacy payload(s) for key %s after the stream drain "
-                "failed. Error: %s",
-                len(payloads),
-                redis_key,
-                str(e),
-            )
-            return
-        if outcomes[0].error is not None:
-            verbose_proxy_logger.error(
-                "Spend tracking - could not restore %d legacy payload(s) for key %s after the stream drain "
-                "failed. Error: %s",
-                len(payloads),
-                redis_key,
-                str(outcomes[0].error),
-            )
+        await self._rpush_legacy_payloads(
+            redis_key,
+            payloads,
+            action="restore",
+            consequence=" after the stream drain failed",
+        )
 
     async def _finalize_drained_payloads(
         self,
@@ -1179,6 +1165,16 @@ class RedisUpdateBuffer:
             stream_key: () for stream_key in stream_keys
         }
 
+        def absorb_stream_outcome(stream_key: str, outcome: RedisStreamReadResult) -> None:
+            for entry in outcome.entries:
+                ordered_by_source[stream_key].setdefault(entry.entry_id, entry)
+            deleted_by_source[stream_key] = _merge_unique_ids(
+                deleted_by_source[stream_key], outcome.deleted_entry_ids
+            )
+            malformed_by_source[stream_key] = _merge_unique_ids(
+                malformed_by_source[stream_key], outcome.malformed_entry_ids
+            )
+
         def logical_entries(redis_key: str) -> tuple[RedisStreamEntry, ...]:
             return tuple(
                 entry
@@ -1215,14 +1211,7 @@ class RedisUpdateBuffer:
                     )
                     failed_streams.add(request.key)
                     continue
-                for entry in outcome.entries:
-                    ordered_by_source[request.key].setdefault(entry.entry_id, entry)
-                deleted_by_source[request.key] = _merge_unique_ids(
-                    deleted_by_source[request.key], outcome.deleted_entry_ids
-                )
-                malformed_by_source[request.key] = _merge_unique_ids(
-                    malformed_by_source[request.key], outcome.malformed_entry_ids
-                )
+                absorb_stream_outcome(request.key, outcome)
 
         claim_requests: Final = tuple(
             RedisStreamClaimRequest(
@@ -1272,14 +1261,7 @@ class RedisUpdateBuffer:
                 else:
                     result = outcome
                     self._record_claim_cursor(request.key, result.next_claim_cursor)
-                for entry in result.entries:
-                    ordered_by_source[request.key].setdefault(entry.entry_id, entry)
-                deleted_by_source[request.key] = _merge_unique_ids(
-                    deleted_by_source[request.key], result.deleted_entry_ids
-                )
-                malformed_by_source[request.key] = _merge_unique_ids(
-                    malformed_by_source[request.key], result.malformed_entry_ids
-                )
+                absorb_stream_outcome(request.key, result)
 
         new_requests: Final = tuple(
             RedisStreamReadRequest(
@@ -1307,14 +1289,7 @@ class RedisUpdateBuffer:
                     )
                     failed_streams.add(request.key)
                     continue
-                for entry in outcome.entries:
-                    ordered_by_source[request.key].setdefault(entry.entry_id, entry)
-                deleted_by_source[request.key] = _merge_unique_ids(
-                    deleted_by_source[request.key], outcome.deleted_entry_ids
-                )
-                malformed_by_source[request.key] = _merge_unique_ids(
-                    malformed_by_source[request.key], outcome.malformed_entry_ids
-                )
+                absorb_stream_outcome(request.key, outcome)
 
         entries_by_stream: Final[dict[str, tuple[RedisStreamEntry, ...]]] = {}
         for stream_key in stream_keys:
@@ -1396,6 +1371,30 @@ class RedisUpdateBuffer:
         drained: Final = await self._drain_stream_keys((redis_key,), limit, legacy_stream_keys)
         return drained.get(redis_key, ())
 
+    async def _drain_key_payloads(self, redis_key: str) -> tuple[str, ...]:
+        cache: Final = self.redis_cache
+        if cache is None:
+            return ()
+        if self.durable_streams_active():
+            legacy_by_key, legacy_stream_keys = await self._drain_legacy_keys(
+                (redis_key,), MAX_REDIS_BUFFER_DEQUEUE_COUNT
+            )
+            legacy_payloads: Final = legacy_by_key.get(redis_key, ())
+            try:
+                stream_entries: Final = await self._drain_stream_key(
+                    redis_key, MAX_REDIS_BUFFER_DEQUEUE_COUNT, legacy_stream_keys
+                )
+                return await self._finalize_drained_payloads(redis_key, stream_entries, legacy_payloads)
+            except Exception:
+                await self._restore_legacy_payloads_after_stream_failure(redis_key, legacy_payloads)
+                raise
+        popped: Final = await cache.async_lpop(
+            key=redis_key,
+            count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
+        )
+        raw_payloads: Final = _legacy_list_payloads(popped)
+        return await self._finalize_drained_payloads(redis_key, (), raw_payloads)
+
     async def _restore_stream_transactions(
         self,
         redis_key: str,
@@ -1422,21 +1421,12 @@ class RedisUpdateBuffer:
                     )
                     for pending_stream in ordered_streams
                 )
-                if len(replacements) == 1:
-                    stream, entry_ids = replacements[0]
-                    await self.redis_cache.async_replace_stream_entries(
-                        key=stream,
-                        group=group,
-                        entry_ids=entry_ids,
-                        payload=payload,
-                    )
-                else:
-                    await self.redis_cache.async_replace_stream_entries_across_streams(
-                        payload_key=first_stream,
-                        group=group,
-                        payload=payload,
-                        entry_ids_by_key=replacements,
-                    )
+                await self.redis_cache.async_replace_stream_entries_across_streams(
+                    payload_key=first_stream,
+                    group=group,
+                    payload=payload,
+                    entry_ids_by_key=replacements,
+                )
                 self._record_pending_stream_entries({redis_key: ()})
                 for pending_stream, entries in pending_by_stream.items():
                     self._clear_committed_stream_entries(
@@ -2246,35 +2236,9 @@ class RedisUpdateBuffer:
         """
         if self.redis_cache is None:
             return None
-        list_of_transactions: str | Sequence[str] | None
-        if self.durable_streams_active():
-            legacy_by_key, legacy_stream_keys = await self._drain_legacy_keys(
-                (REDIS_UPDATE_BUFFER_KEY,), MAX_REDIS_BUFFER_DEQUEUE_COUNT
-            )
-            legacy_payloads: Final = legacy_by_key.get(REDIS_UPDATE_BUFFER_KEY, ())
-            try:
-                stream_entries: Final = await self._drain_stream_key(
-                    REDIS_UPDATE_BUFFER_KEY,
-                    MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-                    legacy_stream_keys,
-                )
-                finalized: Final = await self._finalize_drained_payloads(
-                    REDIS_UPDATE_BUFFER_KEY,
-                    stream_entries,
-                    legacy_payloads,
-                )
-            except Exception:
-                await self._restore_legacy_payloads_after_stream_failure(REDIS_UPDATE_BUFFER_KEY, legacy_payloads)
-                raise
-            list_of_transactions = finalized or None
-        else:
-            popped: Final = await self.redis_cache.async_lpop(
-                key=REDIS_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            )
-            raw_payloads: Final = _legacy_list_payloads(popped)
-            finalized = await self._finalize_drained_payloads(REDIS_UPDATE_BUFFER_KEY, (), raw_payloads)
-            list_of_transactions = finalized or None
+        list_of_transactions: Final[str | Sequence[str] | None] = (
+            await self._drain_key_payloads(REDIS_UPDATE_BUFFER_KEY) or None
+        )
         if list_of_transactions is None:
             return None
 
@@ -2487,36 +2451,10 @@ class RedisUpdateBuffer:
         """
         if self.redis_cache is None:
             return None
-        list_of_transactions: list[str] | None
-        if self.durable_streams_active():
-            legacy_by_key, legacy_stream_keys = await self._drain_legacy_keys(
-                (redis_key,), MAX_REDIS_BUFFER_DEQUEUE_COUNT
-            )
-            legacy_payloads: Final = legacy_by_key.get(redis_key, ())
-            try:
-                stream_entries: Final = await self._drain_stream_key(
-                    redis_key, MAX_REDIS_BUFFER_DEQUEUE_COUNT, legacy_stream_keys
-                )
-                finalized: Final = await self._finalize_drained_payloads(
-                    redis_key,
-                    stream_entries,
-                    legacy_payloads,
-                )
-            except Exception:
-                await self._restore_legacy_payloads_after_stream_failure(redis_key, legacy_payloads)
-                raise
-            list_of_transactions = list(finalized) or None
-        else:
-            popped: Final = await self.redis_cache.async_lpop(
-                key=redis_key,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            )
-            raw_payloads: Final = _legacy_list_payloads(popped)
-            finalized = await self._finalize_drained_payloads(redis_key, (), raw_payloads)
-            list_of_transactions = list(finalized) or None
-        if list_of_transactions is None:
+        drained: Final = await self._drain_key_payloads(redis_key)
+        if not drained:
             return None
-        parsed: Final = _parse_json_object_payloads(redis_key, list_of_transactions)
+        parsed: Final = _parse_json_object_payloads(redis_key, drained)
         if not parsed:
             return None
         return [cast(dict[str, BaseDailySpendTransaction], item) for item in parsed]
@@ -2664,39 +2602,9 @@ class RedisUpdateBuffer:
         """
         if self.redis_cache is None:
             return None
-        list_of_transactions: Sequence[str] | None
-        if self.durable_streams_active():
-            legacy_by_key, legacy_stream_keys = await self._drain_legacy_keys(
-                (REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,), MAX_REDIS_BUFFER_DEQUEUE_COUNT
-            )
-            legacy_payloads: Final = legacy_by_key.get(REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY, ())
-            try:
-                stream_entries: Final = await self._drain_stream_key(
-                    REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,
-                    MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-                    legacy_stream_keys,
-                )
-                finalized: Final = await self._finalize_drained_payloads(
-                    REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,
-                    stream_entries,
-                    legacy_payloads,
-                )
-            except Exception:
-                await self._restore_legacy_payloads_after_stream_failure(
-                    REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY, legacy_payloads
-                )
-                raise
-            list_of_transactions = finalized or None
-        else:
-            popped: Final = await self.redis_cache.async_lpop(
-                key=REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            )
-            raw_payloads: Final = _legacy_list_payloads(popped)
-            finalized = await self._finalize_drained_payloads(
-                REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY, (), raw_payloads
-            )
-            list_of_transactions = finalized or None
+        list_of_transactions: Final[Sequence[str] | None] = (
+            await self._drain_key_payloads(REDIS_MODEL_PERFORMANCE_ROLLUP_UPDATE_BUFFER_KEY) or None
+        )
         if list_of_transactions is None:
             return None
         parsed_rollups: Final = _parse_json_object_payloads(

@@ -105,9 +105,8 @@ spec:
                   name: litellm-master-key
                   key: master-key
             # Decouple the at-rest encryption key from the master key. The model
-            # credentials in the shared DB are encrypted with the ORIGINAL key
-            # (sk-1234). The master key is now sk-05132025 (auth only), so we pin
-            # LITELLM_SALT_KEY to the old key to keep DB decryption working.
+            # credentials in the shared DB are encrypted with the original key;
+            # pin LITELLM_SALT_KEY to that key to keep DB decryption working.
             - name: LITELLM_SALT_KEY
               valueFrom:
                 secretKeyRef:

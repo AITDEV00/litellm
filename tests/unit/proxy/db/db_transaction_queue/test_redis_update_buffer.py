@@ -1175,15 +1175,15 @@ class _RecordingStreamKeysRedisCache(_DurableRedisCache):
         self._record("xclaim", key)
         return await super().async_xclaim(key, group, consumer, min_idle_ms, entry_ids)
 
-    async def async_replace_stream_entries(
+    async def async_replace_stream_entries_across_streams(
         self,
-        key: str,
+        payload_key: str,
         group: str,
-        entry_ids: Sequence[str],
         payload: str,
+        entry_ids_by_key: Sequence[tuple[str, Sequence[str]]],
     ) -> None:
-        self._record("replace", key)
-        await super().async_replace_stream_entries(key, group, entry_ids, payload)
+        self._record("replace", payload_key)
+        await super().async_replace_stream_entries_across_streams(payload_key, group, payload, entry_ids_by_key)
 
 
 @pytest.mark.asyncio
@@ -1355,14 +1355,14 @@ async def test_restore_stream_replace_failure_raises_and_keeps_pending_entries()
     drained: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()
     assert drained[0] is not None
 
-    original_replace: Final = cache.async_replace_stream_entries
-    cache.async_replace_stream_entries = AsyncMock(side_effect=RedisError("replace down"))
+    original_replace: Final = cache.async_replace_stream_entries_across_streams
+    cache.async_replace_stream_entries_across_streams = AsyncMock(side_effect=RedisError("replace down"))
     with pytest.raises(RedisError):
         await buffer.restore_transactions_to_redis(db_spend_update_transactions=drained[0])
 
     assert len(await _pending_stream_ids(client, _UPDATE_STREAM_KEY)) == 1
 
-    cache.async_replace_stream_entries = original_replace
+    cache.async_replace_stream_entries_across_streams = original_replace
     await buffer.restore_transactions_to_redis(db_spend_update_transactions=drained[0])
     assert await _pending_stream_ids(client, _UPDATE_STREAM_KEY) == ()
     retried: Final = await buffer.get_all_transactions_from_redis_buffer_pipeline()

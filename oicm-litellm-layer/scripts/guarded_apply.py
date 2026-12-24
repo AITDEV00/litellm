@@ -53,15 +53,9 @@ def _documents(rendered: str) -> tuple[dict[str, object], ...]:
     return tuple(doc for doc in yaml.safe_load_all(rendered) if isinstance(doc, dict))
 
 
-def _key(document: Mapping[str, object]) -> tuple[str, str]:
-    metadata = document.get("metadata")
-    name = metadata.get("name") if isinstance(metadata, dict) else None
-    return str(document.get("kind", "")), str(name or "")
-
-
 def _check_no_excluded(documents: tuple[dict[str, object], ...], env: str) -> None:
-    excluded: Final = {(obj.kind, obj.name) for obj in inv.inventory() if obj.lifecycle == inv.EXCLUDED}
-    leaked: Final = tuple(sorted(_key(doc) for doc in documents if _key(doc) in excluded))
+    excluded: Final = inv.excluded_keys()
+    leaked: Final = tuple(sorted(doc_key for doc in documents if (doc_key := inv.object_key(doc)) in excluded))
     if leaked:
         raise RuntimeError(f"{env} gateway render contains apply-excluded objects: {leaked}")
 
@@ -98,8 +92,8 @@ def _bootstrap_secret_refs(document: Mapping[str, object]) -> tuple[str, ...]:
 def _check_bootstrap_order(
     documents: tuple[dict[str, object], ...], main_documents: tuple[dict[str, object], ...], env: str
 ) -> None:
-    main_configmaps: Final = {_key(doc)[1] for doc in main_documents if _key(doc)[0] == "ConfigMap"}
-    main_secrets: Final = {_key(doc)[1] for doc in main_documents if _key(doc)[0] == "Secret"}
+    main_configmaps: Final = {inv.object_key(doc)[1] for doc in main_documents if inv.object_key(doc)[0] == "ConfigMap"}
+    main_secrets: Final = {inv.object_key(doc)[1] for doc in main_documents if inv.object_key(doc)[0] == "Secret"}
     missing: Final = tuple(
         f"ConfigMap/{name} not in {env} main overlay"
         for document in documents
@@ -117,10 +111,10 @@ def _check_bootstrap_order(
 
 
 def _check_bootstrap_render(documents: tuple[dict[str, object], ...], env: str) -> None:
-    excluded: Final = {(obj.kind, obj.name) for obj in inv.inventory() if obj.lifecycle == inv.EXCLUDED}
+    excluded: Final = inv.excluded_keys()
     if not documents:
         raise RuntimeError(f"{env} bootstrap overlay rendered no objects")
-    unexpected: Final = tuple(sorted(_key(doc) for doc in documents if _key(doc) not in excluded))
+    unexpected: Final = tuple(sorted(doc_key for doc in documents if (doc_key := inv.object_key(doc)) not in excluded))
     if unexpected:
         raise RuntimeError(f"{env} bootstrap overlay rendered non-excluded objects: {unexpected}")
 

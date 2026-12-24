@@ -25,10 +25,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_apply_inventory as inv  # noqa: E402
 
 
-def _excluded_keys() -> frozenset[tuple[str, str]]:
-    return frozenset((obj.kind, obj.name) for obj in inv.inventory() if obj.lifecycle == inv.EXCLUDED)
-
-
 def main() -> int:
     if len(sys.argv) != 3:
         print(__doc__, file=sys.stderr)
@@ -37,14 +33,8 @@ def main() -> int:
     dst: Final = Path(sys.argv[2])
 
     documents: Final = tuple(doc for doc in yaml.safe_load_all(src.read_text()) if isinstance(doc, dict))
-    excluded: Final = _excluded_keys()
-    leaked: Final = tuple(
-        sorted(
-            (str(doc.get("kind")), str((doc.get("metadata") or {}).get("name")))
-            for doc in documents
-            if (str(doc.get("kind")), str((doc.get("metadata") or {}).get("name"))) in excluded
-        )
-    )
+    excluded: Final = inv.excluded_keys()
+    leaked: Final = tuple(sorted(key for doc in documents if (key := inv.object_key(doc)) in excluded))
     if leaked:
         names: Final = ", ".join(f"{kind}/{name}" for kind, name in leaked)
         print(f"ERROR: rendered overlay contains apply-excluded objects: {names}", file=sys.stderr)

@@ -115,6 +115,16 @@ def overlay_objs(env: str) -> tuple[tuple[str, str], ...]:
     )
 
 
+def object_key(document: Mapping[str, object]) -> tuple[str, str]:
+    metadata = document.get("metadata")
+    name = metadata.get("name") if isinstance(metadata, Mapping) else None
+    return str(document.get("kind", "")), str(name or "")
+
+
+def excluded_keys() -> frozenset[tuple[str, str]]:
+    return frozenset((obj.kind, obj.name) for obj in inventory() if obj.lifecycle == EXCLUDED)
+
+
 def inventory() -> tuple[InvObj, ...]:
     """Every managed or explained object, kept in lockstep with the overlay
     renders (asserted by tests) plus the explicit outside-the-overlay group."""
@@ -504,7 +514,7 @@ def inventory() -> tuple[InvObj, ...]:
         ),
         _o(
             "Cluster",
-            "postgresql",
+            "adeo-litellm-postgres",
             "adeo-litellm",
             OPERATOR,
             "deploy/prod/litellm-postgres-cluster.yaml (declaration)",

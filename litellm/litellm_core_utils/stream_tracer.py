@@ -59,24 +59,23 @@ class _TracerConfig:
     gap_threshold_ms: int
 
 
-def _parse_positive_int(raw: str | None, default: int) -> int:
+def _parse_env_int(raw: str | None) -> int | None:
     if raw is None:
-        return default
+        return None
     try:
-        value: Final = int(raw.strip())
+        return int(raw.strip())
     except ValueError:
-        return default
-    return value if value > 0 else default
+        return None
+
+
+def _parse_positive_int(raw: str | None, default: int) -> int:
+    value: Final = _parse_env_int(raw)
+    return default if value is None or value <= 0 else value
 
 
 def _parse_gap_threshold_ms(raw: str | None) -> int:
-    if raw is None:
-        return _DEFAULT_GAP_THRESHOLD_MS
-    try:
-        value: Final = int(raw.strip())
-    except ValueError:
-        return _DEFAULT_GAP_THRESHOLD_MS
-    return max(0, value)
+    value: Final = _parse_env_int(raw)
+    return _DEFAULT_GAP_THRESHOLD_MS if value is None else max(0, value)
 
 
 def _load_config(env: Mapping[str, str]) -> _TracerConfig:
@@ -275,7 +274,7 @@ class _StreamTracer:
             (now - self.last_chunk_monotonic) * 1000.0 if self.last_chunk_monotonic is not None else None
         )
         gap_reportable: Final = since_prev is not None and _gap_is_reportable(self.gap_threshold_ms, since_prev)
-        if since_prev is not None and gap_reportable:
+        if gap_reportable and since_prev is not None:
             self._record_gap(since_prev)
         self.chunk_seq += 1
         is_first: Final = not self.first_chunk_recorded

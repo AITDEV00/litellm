@@ -8896,11 +8896,7 @@ async def update_spend(
         n_retry_times=n_retry_times,
         proxy_logging_obj=proxy_logging_obj,
     )
-    prune_ledger: Final = proxy_logging_obj.db_spend_update_writer.prune_spend_update_ledger_if_due(
-        prisma_client=prisma_client
-    )
-    if inspect.isawaitable(prune_ledger):
-        await prune_ledger
+    await proxy_logging_obj.db_spend_update_writer.prune_spend_update_ledger_if_due(prisma_client=prisma_client)
 
     ### UPDATE SPEND LOGS ###
     await recover_parked_spend_logs(prisma_client, proxy_logging_obj)

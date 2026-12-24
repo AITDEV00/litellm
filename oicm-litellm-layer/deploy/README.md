@@ -29,7 +29,7 @@ deploy/
 ## How to apply
 
 The overlay is the single entry point for the gateway stack. Neither overlay
-renders the rustfs bootstrap Job. All applies go through the guarded wrapper,
+renders the rustfs bootstrap Job. Prod applies go through the guarded wrapper,
 which renders the overlay, rejects excluded objects, and only then calls kubectl:
 
 ```bash
@@ -328,9 +328,9 @@ that is a known, accepted debt for this private repo, not a pattern to extend. A
 rotated value must be changed in the file and applied, or live silently keeps the
 old one.
 
-The master key (`sk-05132025`) is the Proxy Admin credential every client uses.
-Rotating it invalidates existing clients and every script that reads
-`Secret/litellm-master-key`, so it is a planned action, not a drive-by fix.
+The master key stored in `Secret/litellm-master-key` is the Proxy Admin credential
+every client uses. Rotating it invalidates existing clients and every script that
+reads that Secret, so it is a planned action, not a drive-by fix.
 
 ### Drain token policy and rotation
 
@@ -347,8 +347,10 @@ Rotation is an operator action, not part of a release:
 2. Update `stringData.drain-token` in the owning manifest: `deploy/base/gateway/secrets/litellm-drain-token.yaml`
    for prod, or `deploy/overlays/dev/gateway/drain-token.yaml` for dev. Keep the
    two values distinct.
-3. Apply the environment overlay (`kubectl apply -k deploy/overlays/prod` or
-   `deploy/overlays/dev`). Running pods keep the old env value until they restart.
+3. Apply the environment overlay through the guarded wrapper:
+   `python3 scripts/guarded_apply.py prod --target gateway` (prod, with the approval
+   env vars above) or `python3 scripts/guarded_apply.py dev --target gateway` (dev).
+   Running pods keep the old env value until they restart.
 4. Roll the deployment so pods pick up the new `DRAIN_ENDPOINT_TOKEN`:
    `kubectl -n adeo-litellm rollout restart deployment/litellm-proxy` (prod) or
    `deployment/litellm-proxy-dev` (dev), then wait for `rollout status`.

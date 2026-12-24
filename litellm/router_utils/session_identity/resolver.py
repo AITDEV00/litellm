@@ -95,25 +95,20 @@ class _ResolutionDeferred:
 class SessionIdentityResolver(CustomLogger):
     def __init__(self, config: SessionIdentityConfig | None = None, cache: "DualCache | None" = None):
         self.config: Final = config or SessionIdentityConfig()
-        self._store: SessionIdentityStore | None = (
-            SessionIdentityStore(
-                cache=cache,
-                ttl_seconds=self.config.ttl_seconds,
-                chunk_size_bytes=self.config.chunk_size_bytes,
-            )
-            if cache is not None
-            else None
+        self._store: SessionIdentityStore | None = self._new_store(cache) if cache is not None else None
+
+    def _new_store(self, cache: "DualCache") -> SessionIdentityStore:
+        return SessionIdentityStore(
+            cache=cache,
+            ttl_seconds=self.config.ttl_seconds,
+            chunk_size_bytes=self.config.chunk_size_bytes,
         )
 
     def _store_for(self, cache: "DualCache") -> SessionIdentityStore | None:
-        if not self.config.enabled or cache is None:
+        if not self.config.enabled:
             return None
         if self._store is None or self._store.cache is not cache:
-            self._store = SessionIdentityStore(
-                cache=cache,
-                ttl_seconds=self.config.ttl_seconds,
-                chunk_size_bytes=self.config.chunk_size_bytes,
-            )
+            self._store = self._new_store(cache)
         return self._store
 
     @staticmethod

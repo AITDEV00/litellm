@@ -109,7 +109,7 @@ secret. If you want them independent, set `UI_PASSWORD` to something else.
 
 1. Edit the value in **`deploy/base/gateway`** (the inline `Secret`) —
    this is the single place to change.
-2. `kubectl apply -k deploy/overlays/prod` — this also updates the Secret.
+2. `LITELLM_PROD_APPLY_APPROVAL=approved` with a reference plus `python3 scripts/guarded_apply.py prod --target gateway` — this also updates the Secret.
 3. **Restart BOTH Deployments** so pods re-resolve the secret:
    ```bash
    kubectl -n adeo-litellm rollout restart deployment/litellm-proxy

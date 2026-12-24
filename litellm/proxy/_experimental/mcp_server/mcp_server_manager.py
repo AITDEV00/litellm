@@ -338,7 +338,6 @@ _OAUTH_DISCOVERY_RETRY_MAX_SECONDS: Final = 900.0
 _OAUTH_TEMPORARY_DISCOVERY_TTL_SECONDS: Final = 300.0
 _OPENAPI_REGISTRATION_RETRY_MAX_SECONDS: Final = 60.0
 _OPENAPI_REGISTRATION_MAX_ATTEMPTS: Final = 5
-_OPENAPI_REGISTRATION_MAX_BACKOFF_EXPONENT: Final = int(_OPENAPI_REGISTRATION_RETRY_MAX_SECONDS).bit_length()
 
 
 def _oauth_discovery_now() -> float:
@@ -352,7 +351,7 @@ def _openapi_registration_now() -> float:
 def _openapi_registration_retry_delay(consecutive_failures: int) -> float:
     if consecutive_failures <= 1:
         return 0.0
-    exponent: Final = min(consecutive_failures - 2, _OPENAPI_REGISTRATION_MAX_BACKOFF_EXPONENT)
+    exponent: Final = min(max(consecutive_failures - 2, 0), 6)
     return min(float(1 << exponent), _OPENAPI_REGISTRATION_RETRY_MAX_SECONDS)
 
 
@@ -1084,7 +1083,10 @@ async def _mcp_server_reachability(
 
 
 def _is_loopback_http_url(spec_path: str) -> bool:
-    parsed: Final = urlparse(spec_path)
+    try:
+        parsed: Final = urlparse(spec_path)
+    except ValueError:
+        return False
     hostname: Final = parsed.hostname
     if parsed.scheme not in ("http", "https") or hostname is None:
         return False
@@ -2968,12 +2970,7 @@ class MCPServerManager:
             spec_path = server_config.get("spec_path", None)
             if spec_path:
                 verbose_logger.info("Loading OpenAPI spec from %s for server %s", spec_path, server_name)
-                self.clear_deferred_openapi_registration(new_server.server_id)
-                if not await self.maybe_register_openapi_tools(new_server, initialize_mapping=False):
-                    verbose_logger.info(
-                        "OpenAPI tool registration deferred for config server %s; will retry on catalog access",
-                        new_server.server_id,
-                    )
+                await self.register_openapi_tools_after_definition_change(new_server, initialize_mapping=False)
 
         verbose_logger.debug(
             "Loaded MCP Servers: %s", json.dumps(_redacted_registry_dump(self.config_mcp_servers), indent=4)
@@ -3691,6 +3688,18 @@ class MCPServerManager:
                 self._drop_listed_tools(entry.server_id)
         return not any(entry.status == "deferred" for entry in self._deferred_openapi_registrations)
 
+    async def register_openapi_tools_after_definition_change(
+        self, server: MCPServer, *, initialize_mapping: bool = True
+    ) -> bool:
+        self.clear_deferred_openapi_registration(server.server_id)
+        registered: Final = await self.maybe_register_openapi_tools(server, initialize_mapping=initialize_mapping)
+        if not registered:
+            verbose_logger.info(
+                "OpenAPI tool registration deferred for server %s; will retry on catalog access",
+                server.server_id,
+            )
+        return registered
+
     async def maybe_register_openapi_tools(self, server: MCPServer, *, initialize_mapping: bool = True) -> bool:
         """Register OpenAPI tools if the server has a spec_path configured."""
         if not server.spec_path:
@@ -3732,12 +3741,7 @@ class MCPServerManager:
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
                 self.registry[mcp_server.server_id] = new_server
-                self.clear_deferred_openapi_registration(new_server.server_id)
-                if not await self.maybe_register_openapi_tools(new_server):
-                    verbose_logger.info(
-                        "OpenAPI tool registration deferred for server %s; will retry on catalog access",
-                        new_server.server_id,
-                    )
+                await self.register_openapi_tools_after_definition_change(new_server)
                 if new_server.spec_path:
                     self._drop_listed_tools(mcp_server.server_id)
                 self.prime_oauth_metadata_discovery(new_server)
@@ -3779,12 +3783,7 @@ class MCPServerManager:
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
                 self.registry[mcp_server.server_id] = new_server
-                self.clear_deferred_openapi_registration(new_server.server_id)
-                if not await self.maybe_register_openapi_tools(new_server):
-                    verbose_logger.info(
-                        "OpenAPI tool registration deferred for server %s; will retry on catalog access",
-                        new_server.server_id,
-                    )
+                await self.register_openapi_tools_after_definition_change(new_server)
                 if new_server.spec_path:
                     self._drop_listed_tools(mcp_server.server_id)
                 self.prime_oauth_metadata_discovery(new_server)

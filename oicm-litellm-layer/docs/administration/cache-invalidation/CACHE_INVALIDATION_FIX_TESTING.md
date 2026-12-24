@@ -510,7 +510,7 @@ kubectl exec -n adeo-litellm $NEW_POD -- grep -c "skip_in_memory" \
 If the manifest image tag needs updating (e.g. new branch), edit `deploy/base/gateway` and apply:
 
 ```bash
-kubectl apply -k deploy/overlays/prod
+LITELLM_PROD_APPLY_APPROVAL=approved LITELLM_PROD_APPROVAL_REFERENCE=<ref> python3 scripts/guarded_apply.py prod --target gateway
 ```
 
 ### Step 4: Verify the Fix in the Cluster

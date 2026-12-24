@@ -321,20 +321,9 @@ class _TeamMemberSpendRequeueFailed(Exception):
 
 _SPEND_UPDATE_LEDGER_PRUNE_INTERVAL: Final = timedelta(hours=1)
 
-_SPEND_TABLE_LEDGER_MAIN_TABLE: Final[Mapping[_SpendTableName, str]] = MappingProxyType(
-    {
-        "user_list_transactions": "LiteLLM_UserTable",
-        "end_user_list_transactions": "LiteLLM_EndUserTable",
-        "key_list_transactions": "LiteLLM_VerificationToken",
-        "team_list_transactions": "LiteLLM_TeamTable",
-        "org_list_transactions": "LiteLLM_OrganizationTable",
-        "org_member_list_transactions": "LiteLLM_OrganizationMembership",
-        "project_list_transactions": "LiteLLM_ProjectTable",
-        "tag_list_transactions": "LiteLLM_TagTable",
-        "model_access_group_list_transactions": "LiteLLM_ModelAccessGroupBudgetTable",
-        "agent_list_transactions": "LiteLLM_AgentsTable",
-    }
-)
+_SPEND_BATCH_LEDGER_TABLES: Final[frozenset[_SpendTableName]] = frozenset(_SPEND_TABLE_COMMIT_ORDER) - {
+    "team_member_list_transactions"
+}
 
 
 def _spend_table_has_ledger_evidence(
@@ -342,15 +331,17 @@ def _spend_table_has_ledger_evidence(
     ledger_batch_id: str | None,
     ledger_covered_tables: frozenset[_SpendTableName],
 ) -> bool:
-    """Whether the ledger definitely holds a claim covering this table's batch.
+    """Whether the ledger definitely holds a batch-level claim covering this table.
 
-    Only tables claimed under one batch-level key can be verified from the batch id alone.
     Team membership spend is claimed per team, so its evidence cannot be inferred here.
     """
-    if ledger_batch_id is None or table not in ledger_covered_tables:
-        return False
-    main_table: Final = _SPEND_TABLE_LEDGER_MAIN_TABLE.get(table)
-    return main_table is not None and main_table_ledger_key(ledger_batch_id, main_table) is not None
+    return ledger_batch_id is not None and table in ledger_covered_tables and table in _SPEND_BATCH_LEDGER_TABLES
+
+
+def _spend_update_failure_can_be_replayed(failure: Exception, *, ledger_claim_verified: bool) -> bool:
+    return db_write_failure_is_requeue_safe(failure) or (
+        ledger_claim_verified and not db_write_failure_is_permanent_data_rejection(failure)
+    )
 
 
 def _remaining_with_contended_team_member(
@@ -382,14 +373,11 @@ def _spend_tables_left_to_send(
     ledger_covered_tables: frozenset[_SpendTableName] | None = None,
 ) -> DBSpendUpdateTransactions | None:
     in_flight: Final[_SpendTableName | None] = in_flight_table
-    covered: Final = (
-        frozenset(_SPEND_TABLE_LEDGER_MAIN_TABLE) if ledger_covered_tables is None else ledger_covered_tables
+    covered: Final = _SPEND_BATCH_LEDGER_TABLES if ledger_covered_tables is None else ledger_covered_tables
+    ledger_claim_verified: Final = in_flight is not None and _spend_table_has_ledger_evidence(
+        in_flight, ledger_batch_id, covered
     )
-    requeue_safe: Final = db_write_failure_is_requeue_safe(failure) or (
-        in_flight is not None
-        and not db_write_failure_is_permanent_data_rejection(failure)
-        and _spend_table_has_ledger_evidence(in_flight, ledger_batch_id, covered)
-    )
+    requeue_safe: Final = _spend_update_failure_can_be_replayed(failure, ledger_claim_verified=ledger_claim_verified)
     dropped: Final[frozenset[_SpendTableName]] = (
         frozenset() if in_flight is None or requeue_safe else frozenset({in_flight})
     )
@@ -2217,8 +2205,10 @@ class DBSpendUpdateWriter:
                         on_failure=db_spend_failed,
                     )
 
-                if daily_spend_update_transactions is not None:
-                    await commit_daily(
+                daily_commits: Final[
+                    tuple[tuple[str, str, Mapping[str, object] | None, Callable[[str | None], Awaitable[None]]], ...]
+                ] = (
+                    (
                         "daily_spend_update_transactions",
                         REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,
                         daily_spend_update_transactions,
@@ -2229,10 +2219,8 @@ class DBSpendUpdateWriter:
                             daily_spend_transactions=daily_spend_update_transactions,
                             ledger_batch_id=batch_id,
                         ),
-                    )
-
-                if daily_team_spend_update_transactions is not None:
-                    await commit_daily(
+                    ),
+                    (
                         "daily_team_spend_update_transactions",
                         REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY,
                         daily_team_spend_update_transactions,
@@ -2243,10 +2231,8 @@ class DBSpendUpdateWriter:
                             daily_spend_transactions=daily_team_spend_update_transactions,
                             ledger_batch_id=batch_id,
                         ),
-                    )
-
-                if daily_org_spend_update_transactions is not None:
-                    await commit_daily(
+                    ),
+                    (
                         "daily_org_spend_update_transactions",
                         REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY,
                         daily_org_spend_update_transactions,
@@ -2257,10 +2243,8 @@ class DBSpendUpdateWriter:
                             daily_spend_transactions=daily_org_spend_update_transactions,
                             ledger_batch_id=batch_id,
                         ),
-                    )
-
-                if daily_end_user_spend_update_transactions is not None:
-                    await commit_daily(
+                    ),
+                    (
                         "daily_end_user_spend_update_transactions",
                         REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY,
                         daily_end_user_spend_update_transactions,
@@ -2271,10 +2255,8 @@ class DBSpendUpdateWriter:
                             daily_spend_transactions=daily_end_user_spend_update_transactions,
                             ledger_batch_id=batch_id,
                         ),
-                    )
-
-                if daily_agent_spend_update_transactions is not None:
-                    await commit_daily(
+                    ),
+                    (
                         "daily_agent_spend_update_transactions",
                         REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY,
                         daily_agent_spend_update_transactions,
@@ -2285,7 +2267,11 @@ class DBSpendUpdateWriter:
                             daily_spend_transactions=daily_agent_spend_update_transactions,
                             ledger_batch_id=batch_id,
                         ),
-                    )
+                    ),
+                )
+                for category, redis_key, transactions, commit in daily_commits:
+                    if transactions is not None:
+                        await commit_daily(category, redis_key, transactions, commit)
 
                 if window_spend_update_transactions is not None:
                     window_batch_id: Final = _ledger_batch_id(
@@ -2293,9 +2279,7 @@ class DBSpendUpdateWriter:
                     )
 
                     async def window_spend_failed(e: Exception) -> None:
-                        if db_write_failure_is_requeue_safe(e) or (
-                            window_batch_id is not None and not db_write_failure_is_permanent_data_rejection(e)
-                        ):
+                        if _spend_update_failure_can_be_replayed(e, ledger_claim_verified=window_batch_id is not None):
                             return
                         uncommitted.pop("window_spend_update_transactions", None)
                         await self.redis_update_buffer.ack_spend_buffer_entries(REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY)
@@ -3301,9 +3285,8 @@ class DBSpendUpdateWriter:
                                     _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:
-                            if db_write_failure_is_requeue_safe(batch_error) or (
-                                ledger_batch_id is not None
-                                and not db_write_failure_is_permanent_data_rejection(batch_error)
+                            if _spend_update_failure_can_be_replayed(
+                                batch_error, ledger_claim_verified=ledger_batch_id is not None
                             ):
                                 spend_log_error(
                                     "Daily %s spend batch upsert failed. Table: %s, Rows: %d. Re-queued for retry. "
