@@ -209,80 +209,79 @@ def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], d
 
 
 def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: dict[str, dict]) -> None:
-    assert "collector" not in containers_by_name(prod["Deployment/litellm-proxy"])
-    deployment = dev["Deployment/litellm-proxy-dev"]
-    deployment_pod_spec = pod_spec(deployment)
-    assert deployment["spec"]["replicas"] == 1
+    for deployment in (prod["Deployment/litellm-proxy"], dev["Deployment/litellm-proxy-dev"]):
+        deployment_pod_spec = pod_spec(deployment)
+        if deployment["metadata"]["name"] == "litellm-proxy-dev":
+            assert deployment["spec"]["replicas"] == 1
 
-    containers = containers_by_name(deployment)
-    assert set(containers) == {"litellm", "collector"}
-    gateway = containers["litellm"]
-    collector = containers["collector"]
-    assert deployment_pod_spec["containers"][0]["name"] == "litellm", (
-        "the gateway container must stay the pod's first container"
-    )
-    assert collector["image"] == gateway["image"], "the collector must run the same image as the gateway"
-
-    address = env_entries(gateway)["LITELLM_COLLECTOR_ADDRESS"]["value"]
-    assert address.startswith("unix:///")
-    socket_dir = address.removeprefix("unix://").rsplit("/", 1)[0]
-    assert collector["command"] == ["python", "-m", "litellm.proxy.collector"]
-
-    gateway_env = env_entries(gateway)
-    collector_env = env_entries(collector)
-    for name, value in (
-        ("LITELLM_COLLECTOR_ENABLED", "true"),
-        ("LITELLM_COLLECTOR_ADDRESS", address),
-        ("LITELLM_COLLECTOR_BUFFER_SIZE", "1000"),
-        ("LITELLM_COLLECTOR_ON_UNAVAILABLE", "fallback"),
-        ("LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS", "10"),
-    ):
-        assert gateway_env[name]["value"] == value, f"gateway producer env {name} drifted"
-        assert collector_env[name]["value"] == value, f"collector consumer env {name} drifted"
-
-    assert collector_env["LITELLM_JOB_ROLE"]["value"] == "collector"
-    assert "LITELLM_JOB_ROLE" not in gateway_env, "the gateway must never run as the collector job role"
-    assert collector_env["CONFIG_FILE_PATH"]["value"] == "/app/config.yaml"
-    assert "CONFIG_FILE_PATH" not in gateway_env
-
-    collector_only = frozenset({"LITELLM_JOB_ROLE", "CONFIG_FILE_PATH"})
-    for name, entry in collector_env.items():
-        if name in collector_only:
-            continue
-        assert gateway_env[name] == entry, (
-            f"collector env {name} drifted from the gateway; a DB/Redis/secret source that differs here "
-            "would send spend writes to the wrong place"
+        containers = containers_by_name(deployment)
+        assert set(containers) == {"litellm", "collector"}
+        gateway = containers["litellm"]
+        collector = containers["collector"]
+        assert deployment_pod_spec["containers"][0]["name"] == "litellm", (
+            "the gateway container must stay the pod's first container"
         )
-    assert "LITELLM_COLLECTOR_ADDRESS" in gateway_env
+        assert collector["image"] == gateway["image"], "the collector must run the same image as the gateway"
 
-    gateway_mounts = {mount["name"]: mount for mount in gateway.get("volumeMounts", [])}
-    collector_mounts = {mount["name"]: mount for mount in collector.get("volumeMounts", [])}
-    assert gateway_mounts["collector-socket"]["mountPath"] == socket_dir
-    assert collector_mounts["collector-socket"]["mountPath"] == socket_dir
-    assert collector_mounts["config"] == {"name": "config", "mountPath": "/app/config.yaml", "subPath": "config.yaml"}
-    assert collector_mounts["hooks"]["readOnly"] is True
+        address = env_entries(gateway)["LITELLM_COLLECTOR_ADDRESS"]["value"]
+        assert address.startswith("unix:///")
+        socket_dir = address.removeprefix("unix://").rsplit("/", 1)[0]
+        assert collector["command"] == ["python", "-m", "litellm.proxy.collector"]
 
-    volumes = {volume["name"]: volume for volume in deployment_pod_spec["volumes"]}
-    assert volumes["collector-socket"] == {"name": "collector-socket", "emptyDir": {"sizeLimit": "1Mi"}}
+        gateway_env = env_entries(gateway)
+        collector_env = env_entries(collector)
+        for name, value in (
+            ("LITELLM_COLLECTOR_ENABLED", "true"),
+            ("LITELLM_COLLECTOR_ADDRESS", address),
+            ("LITELLM_COLLECTOR_BUFFER_SIZE", "1000"),
+            ("LITELLM_COLLECTOR_ON_UNAVAILABLE", "fallback"),
+            ("LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS", "10"),
+        ):
+            assert gateway_env[name]["value"] == value, f"gateway producer env {name} drifted"
+            assert collector_env[name]["value"] == value, f"collector consumer env {name} drifted"
 
-    assert "ports" not in collector, "the collector serves no network ports; it only listens on the pod-local socket"
-    assert collector["resources"] == {
-        "requests": {"cpu": "500m", "memory": "1Gi"},
-        "limits": {"cpu": "1", "memory": "2Gi"},
-    }
-    assert deployment_pod_spec["terminationGracePeriodSeconds"] == 120
-    assert int(env_entries(collector)["LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS"]["value"]) < 120
+        assert collector_env["LITELLM_JOB_ROLE"]["value"] == "collector"
+        assert "LITELLM_JOB_ROLE" not in gateway_env, "the gateway must never run as the collector job role"
+        assert collector_env["CONFIG_FILE_PATH"]["value"] == "/app/config.yaml"
+        assert "CONFIG_FILE_PATH" not in gateway_env
 
-    for probe_name in ("startupProbe", "readinessProbe", "livenessProbe"):
-        probe = collector[probe_name]
-        command = probe["exec"]["command"]
-        assert command[:2] == ["python3", "-c"], f"{probe_name} must probe the collector socket"
-        script = command[2]
-        assert "socket.AF_UNIX" in script
-        assert "LITELLM_COLLECTOR_ADDRESS" in script
-        assert "shutdown" in script and "recv(1) == b''" in script
-        assert probe["timeoutSeconds"] == 5
-        assert probe["failureThreshold"] >= 5
+        collector_only = frozenset({"LITELLM_JOB_ROLE", "CONFIG_FILE_PATH"})
+        for name, entry in collector_env.items():
+            if name in collector_only:
+                continue
+            assert gateway_env[name] == entry, (
+                f"collector env {name} drifted from the gateway; a DB/Redis/secret source that differs here "
+                "would send spend writes to the wrong place"
+            )
+
+        gateway_mounts = {mount["name"]: mount for mount in gateway.get("volumeMounts", [])}
+        collector_mounts = {mount["name"]: mount for mount in collector.get("volumeMounts", [])}
+        assert gateway_mounts["collector-socket"]["mountPath"] == socket_dir
+        assert collector_mounts["collector-socket"]["mountPath"] == socket_dir
+        assert collector_mounts["config"] == {"name": "config", "mountPath": "/app/config.yaml", "subPath": "config.yaml"}
+        assert collector_mounts["hooks"]["readOnly"] is True
+
+        volumes = {volume["name"]: volume for volume in deployment_pod_spec["volumes"]}
+        assert volumes["collector-socket"] == {"name": "collector-socket", "emptyDir": {"sizeLimit": "1Mi"}}
+
+        assert "ports" not in collector, "the collector serves no network ports; it only listens on the pod-local socket"
+        assert collector["resources"] == {
+            "requests": {"cpu": "500m", "memory": "1Gi"},
+            "limits": {"cpu": "1", "memory": "2Gi"},
+        }
+        assert deployment_pod_spec["terminationGracePeriodSeconds"] == 120
+        assert int(env_entries(collector)["LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS"]["value"]) < 120
+
+        for probe_name in ("startupProbe", "readinessProbe", "livenessProbe"):
+            probe = collector[probe_name]
+            command = probe["exec"]["command"]
+            assert command[:2] == ["python3", "-c"], f"{probe_name} must probe the collector socket"
+            script = command[2]
+            assert "socket.AF_UNIX" in script
+            assert "LITELLM_COLLECTOR_ADDRESS" in script
+            assert "shutdown" in script and "recv(1) == b''" in script
+            assert probe["timeoutSeconds"] == 5
+            assert probe["failureThreshold"] >= 5
 
 
 def test_prestop_env_mount_and_grace_constants_agree(prod: dict[str, dict]) -> None:

@@ -105,13 +105,6 @@ _DEV_ONLY_ENV_VARS: Final = frozenset(
         # limits, pod locks, and transaction buffers out of prod's keyspace.
         "REDIS_DB",
         "HAMSA_API_KEY",
-        # The collector sidecar is dev-only until prod opt-in, so its producer
-        # settings exist only on the dev gateway.
-        "LITELLM_COLLECTOR_ENABLED",
-        "LITELLM_COLLECTOR_ADDRESS",
-        "LITELLM_COLLECTOR_BUFFER_SIZE",
-        "LITELLM_COLLECTOR_ON_UNAVAILABLE",
-        "LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS",
     }
 )
 
@@ -458,16 +451,14 @@ def test_deployment_image_and_probe_shape_match(prod: dict[str, dict], dev: dict
         f"dev image must run the -dev channel tag, got {dev_tag!r}. "
         "The bare branch tag is not a channel; publishing it must stay impossible."
     )
-    dev_mounts = [mount for mount in dev_container.get("volumeMounts", []) if mount.get("name") != "collector-socket"]
-    assert prod_container.get("volumeMounts") == dev_mounts, (
-        "the two Deployments must mount the same volumes at the same paths bar the dev-only collector socket"
+    assert prod_container.get("volumeMounts") == dev_container.get("volumeMounts"), (
+        "the two Deployments must mount the same volumes at the same paths"
     )
 
     prod_volumes = {v["name"]: v for v in prod["Deployment/litellm-proxy"]["spec"]["template"]["spec"]["volumes"]}
     dev_volumes = {
         v["name"]: v
         for v in dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"]["spec"]["template"]["spec"]["volumes"]
-        if v["name"] != "collector-socket"
     }
     assert set(prod_volumes) == set(dev_volumes), "the two Deployments must declare the same volume names"
 
@@ -736,18 +727,14 @@ def test_dev_and_prod_database_urls_target_different_hosts(prod: dict[str, dict]
     assert _DEV_DB_HOST not in prod_url, f"prod DATABASE_URL points at the dev host {_DEV_DB_HOST!r}: {prod_url!r}"
 
 
-def test_collector_sidecar_is_dev_only(prod: dict[str, dict], dev: dict[str, dict]) -> None:
-    """The collector sidecar is scoped to dev; prod must not gain a collector container."""
-    prod_names = {
-        container["name"] for container in pod_spec(prod["Deployment/litellm-proxy"])["containers"]
-    }
-    dev_deployment = dev["Deployment/litellm-proxy-dev"]
-    dev_names = {container["name"] for container in pod_spec(dev_deployment)["containers"]}
-    assert "collector" not in prod_names
-    assert "collector" in dev_names
-    dev_collector = container_by_name(dev_deployment, "collector")
-    dev_gateway = container_by_name(dev_deployment, "litellm")
-    assert dev_collector["image"] == dev_gateway["image"]
+def test_collector_sidecar_is_present_in_both_environments(prod: dict[str, dict], dev: dict[str, dict]) -> None:
+    """Both environments must run one collector sidecar per gateway pod."""
+    for deployment in (prod["Deployment/litellm-proxy"], dev["Deployment/litellm-proxy-dev"]):
+        names = {container["name"] for container in pod_spec(deployment)["containers"]}
+        assert names == {"litellm", "collector"}
+        collector = container_by_name(deployment, "collector")
+        gateway = container_by_name(deployment, "litellm")
+        assert collector["image"] == gateway["image"]
 
 
 _COLLECTOR_DATA_PLANE_ENV: Final = frozenset(
