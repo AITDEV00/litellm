@@ -38,11 +38,7 @@ def test_prune_query_accepts_text_bound_timestamp_cutoff() -> None:
             """
         )
         conn.execute(f"PREPARE prune_ledger(text, integer) AS {_PRUNE_SQL}")
-
-        prepared = conn.execute(
-            "EXECUTE prune_ledger(%s, %s)",
-            ("2026-12-01T00:00:00+00:00", 1000),
-        )
+        prepared = conn.execute("EXECUTE prune_ledger('2026-12-01T00:00:00+00:00', 1000)")
         assert prepared.rowcount == 1
         remaining = conn.execute(
             'SELECT "batch_id" FROM "LiteLLM_SpendUpdateLedger" ORDER BY "batch_id"'
