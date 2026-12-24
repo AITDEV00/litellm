@@ -1,10 +1,10 @@
 # Deploy folder: what is here, and the state it describes
 
 State described by these manifests: the 2026-12-21 baseline (broker, sidecar,
-controller) plus the jya0-v1.108.33 gateway prepared and pinned for prod. The dev
-cluster still runs its prior dev-channel image; prod still runs its previous image
-until an explicitly approved prod rollout. This file records what the manifests
-say, how they are applied, and the parts that are not obvious from reading them.
+controller) plus the jya0-v1.108.33 gateway pinned for prod. The dev cluster
+still runs its dev-channel image; prod runs the jya0-v1.108.33-prod digest with
+the collector sidecar. This file records what the manifests say, how they are
+applied, and the parts that are not obvious from reading them.
 When live and these files disagree, live wins and one of them is wrong; find out
 which before changing anything.
 
@@ -50,13 +50,14 @@ files. Use `-k` on the overlay.
 
 ### Prod apply approval gate
 
-Prod-bound manifests are prepared and pinned, not applied: the dev cluster runs
-the stability branch while prod keeps its previous image until an explicit prod
-rollout is approved. `scripts/release_apply_inventory.py` marks every
-prod-owned or shared applier row with `approval: explicit prod rollout approval`
-using its explicit `environment` field, and `scripts/guarded_apply.py` enforces
-that guard before any kubectl call, for both `--target gateway` and
-`--target bootstrap`:
+Every prod apply requires explicit approval. Both environment variables must be
+set for the guard to pass: `LITELLM_PROD_APPLY_APPROVAL=approved` and
+`LITELLM_PROD_APPROVAL_REFERENCE=<approval-or-change-ref>` with a non-empty
+reference. If either is missing, the guard exits 1 before any kubectl call.
+`scripts/release_apply_inventory.py` marks every prod-owned or shared applier row
+with `approval: explicit prod rollout approval` using its explicit `environment`
+field, and `scripts/guarded_apply.py` enforces that guard for both
+`--target gateway` and `--target bootstrap`:
 
 ```bash
 python3 scripts/release_apply_inventory.py --check-apply-guard prod   # exits 1 without approval
