@@ -1,7 +1,7 @@
 ---
 # LiteLLM Proxy Deployment
 #
-# Both replicas are pinned to adeo-gpu-03 (the Submariner gateway node) because Cilium's BPF
+# All replicas are pinned to adeo-gpu-03 (the Submariner gateway node) because Cilium's BPF
 # kube-proxy replacement drops return traffic from Submariner globalnet IPs (242.0.0.0/24) for
 # pods on non-gateway nodes. The gateway node is the only node where the outbound and return
 # paths use the same datapath (Cilium BPF + nftables SNAT + vx-submariner). See the Al Ain
@@ -21,7 +21,7 @@
 #   ]'
 #
 # The gpu-03 node has three taints (tenant=adeo, target=k8s, nvidia.com/gpu) so tolerations
-# for all three are required. topologySpreadConstraints with ScheduleAnyway lets both replicas
+# for all three are required. topologySpreadConstraints with ScheduleAnyway lets replicas
 # co-locate on gpu-03 (the only gateway node) while still attempting to spread across zones.
 #
 # IMPORTANT: Do not add a second gateway node for HA without also addressing the Cilium BPF
@@ -34,7 +34,7 @@ metadata:
   labels:
     app: litellm-proxy
 spec:
-  replicas: 2
+  replicas: 3
   strategy:
     type: RollingUpdate
     rollingUpdate:
