@@ -1019,12 +1019,16 @@ distinct loss classes that need different fixes:
   staged-tree diff shows 0 deletions of every kind. Sanity-check that the audit
   *can* see the class (compare `git ls-tree` of `_experimental/` on both sides)
   before trusting a zero.
-- **codeload.github.com is a DNS sinkhole on the build box.** The image build
-  downloads the liteadmin tarball at build time; it failed with
-  `curl: (7) ... Could not connect`. The fix is documented in the layer
-  Makefile header: `make litellm-src-build
-  LITELLM_SRC_BUILD_ARGS=--add-host=codeload.github.com:20.233.83.150`.
-  The cached layers make the retry cheap.
+- **github.com and codeload.github.com are DNS sinkholes on the build box.**
+  The image build downloads the pinned OpenSSL source from `github.com`
+  (`docker/build_prisma_openssl.sh`) and the liteadmin tarball from
+  `codeload.github.com`; either fetch fails with `curl: (7) ... Could not
+  connect` when the host resolves to the sinkhole. Pass both addresses from the
+  layer Makefile header:
+  `make litellm-src-build LITELLM_SRC_BUILD_ARGS="--add-host=github.com:20.233.83.145 --add-host=codeload.github.com:20.233.83.150"`.
+  `20.233.83.145` is the real `github.com`, `20.233.83.150` is
+  `codeload.github.com`; check them with `getent hosts`/`curl --resolve` if the
+  edge changes. The cached layers make the retry cheap.
 - **Step 7a earns its keep when the merge changes a documented contract.**
   v1.106.6 hardened multipart `metadata` parsing (lone surrogate escapes now
   400 like the JSON path, `_parse_form_metadata` in

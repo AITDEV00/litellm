@@ -80,6 +80,26 @@ prod publishes `litellm-src:<branch>-prod` and runs it digest-pinned. The bare
 branch tag is only the local build name and is never pushed, so a dev push
 cannot touch the bytes prod names.
 
+Check the tags before building or pushing with:
+
+```bash
+make litellm-src-channel-tags
+```
+
+On the build box `github.com` and `codeload.github.com` are DNS sinkholes, so
+the image build (`docker/build_prisma_openssl.sh` fetches the pinned OpenSSL
+tarball from `github.com`, and the Dockerfile fetches the admin-agent tarball
+from `codeload.github.com`) needs the real addresses pinned inside the build
+container:
+
+```bash
+make litellm-src-build LITELLM_SRC_BUILD_ARGS="--add-host=github.com:20.233.83.145 --add-host=codeload.github.com:20.233.83.150"
+```
+
+`20.233.83.145` serves `github.com`; `20.233.83.150` serves
+`codeload.github.com`. The same `LITELLM_SRC_BUILD_ARGS` can be passed to
+`litellm-src-release-dev`.
+
 Note: the old embedding `extra_body` patch is no longer needed. Upstream
 litellm now passes vLLM embedding `extra_body` params (e.g.
 `truncate_prompt_tokens`) through natively, and the patch file no longer

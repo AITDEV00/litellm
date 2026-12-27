@@ -35,10 +35,14 @@ LITELLM_SRC_HARBOR_IMG := $(REGISTRY)/$(REPO_PATH)/litellm-src
 LITELLM_SRC_DEV_CHANNEL_TAG  ?= $(LITELLM_SRC_TAG)-dev
 LITELLM_SRC_PROD_CHANNEL_TAG ?= $(LITELLM_SRC_TAG)-prod
 
-# Extra `podman build` flags, e.g. to route around a DNS sinkhole on this box.
-# The admin-mcp dependency group pulls a tarball from codeload.github.com, which
-# resolves to 6.6.6.6 here. Pass the real address with:
-#   make litellm-src-build LITELLM_SRC_BUILD_ARGS=--add-host=codeload.github.com:20.233.83.150
+# Extra `podman build` flags, e.g. to route around the DNS sinkhole on this box.
+# github.com and codeload.github.com are sinkholed here (codeload resolves to
+# 6.6.6.6). The build fetches the pinned OpenSSL source from github.com and the
+# admin-mcp tarball from codeload.github.com, so pin both inside the build:
+#   make litellm-src-build LITELLM_SRC_BUILD_ARGS="--add-host=github.com:20.233.83.145 --add-host=codeload.github.com:20.233.83.150"
+# 20.233.83.145 serves github.com (release downloads); 20.233.83.150 serves
+# codeload.github.com. Run `make litellm-src-channel-tags` first to confirm the
+# build/dev/prod tags for the current branch.
 LITELLM_SRC_BUILD_ARGS ?=
 
 LITELLM_VENV_BIN := .venv/bin
