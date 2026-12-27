@@ -1030,6 +1030,81 @@ async def test_rejected_request_does_not_consume_parallel_slot_v3():
 
 
 @pytest.mark.asyncio
+async def test_model_group_max_parallel_requests_is_enforced_and_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A configured model-group concurrency cap applies without key limits and is
+    shared by every request naming the model or its alias."""
+    model_group: Final = "Qwen/Qwen4-35B-A3B-SUPER-HOT"
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(local_cache),
+        model_group_resolver=lambda _requested: model_group,
+    )
+    monkeypatch.setattr(litellm, "model_max_parallel_requests", {model_group: 1})
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=hash_token("sk-model-cap"))
+    model_counter_key: Final = handler.create_rate_limit_keys("model", model_group, "max_parallel_requests")
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=user_api_key_dict,
+        cache=local_cache,
+        data={"model": "qwen-alias"},
+        call_type="acompletion",
+    )
+    in_flight: Final = handler._gauge_in_flight_from_cache_value(
+        await local_cache.async_get_cache(key=model_counter_key)
+    )
+    assert in_flight == 1
+
+    with pytest.raises(HTTPException) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=local_cache,
+            data={"model": "qwen-alias"},
+            call_type="acompletion",
+        )
+    assert exc_info.value.status_code == 429
+    assert "max_parallel_requests" in exc_info.value.detail
+
+    await handler.async_log_failure_event(
+        kwargs={"standard_logging_object": {"metadata": {"user_api_key_hash": user_api_key_dict.api_key}}},
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+    assert (
+        handler._gauge_in_flight_from_cache_value(await local_cache.async_get_cache(key=model_counter_key)) == 0
+    )
+    await handler.async_pre_call_hook(
+        user_api_key_dict=user_api_key_dict,
+        cache=local_cache,
+        data={"model": "qwen-alias"},
+        call_type="acompletion",
+    )
+
+
+@pytest.mark.asyncio
+async def test_model_group_max_parallel_requests_not_created_without_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(local_cache),
+        model_group_resolver=lambda _requested: "model-without-cap",
+    )
+    monkeypatch.setattr(litellm, "model_max_parallel_requests", {})
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=hash_token("sk-no-model-cap"))
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=user_api_key_dict,
+        cache=local_cache,
+        data={"model": "model-without-cap"},
+        call_type="acompletion",
+    )
+    assert get_request_stash().parallel_slot is None
+
+
+@pytest.mark.asyncio
 async def test_parallel_gauge_uses_atomic_redis_script_v3():
     """
     With Redis available, gauge admission goes through the atomic

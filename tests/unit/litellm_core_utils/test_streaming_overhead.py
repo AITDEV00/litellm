@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.streaming_handler import (
 from litellm.types.utils import (
     Delta,
     GenericStreamingChunk as GChunk,
+    ModelResponse,
     ModelResponseStream,
     StreamingChoices,
     Usage,
@@ -506,3 +507,27 @@ def test_async_streaming_overhead_not_regressed():
         f"Async streaming of {n_chunks} chunks took {elapsed:.3f}s — "
         "per-chunk overhead regression detected"
     )
+
+
+def test_complete_response_cache_copy_is_skipped_when_predicate_is_false() -> None:
+    wrapper = _make_wrapper([], provider="openai")
+    caching_handler = MagicMock()
+    caching_handler.should_store_result_in_cache.return_value = False
+    wrapper.logging_obj.llm_caching_handler = caching_handler
+    response = ModelResponse(id="chatcmpl-cache-off", model="gpt-4o", choices=[])
+
+    assert wrapper._copy_complete_response_for_cache(response, cache_hit=False) is None
+
+
+def test_complete_response_cache_copy_is_distinct_when_predicate_is_true() -> None:
+    wrapper = _make_wrapper([], provider="openai")
+    caching_handler = MagicMock()
+    caching_handler.should_store_result_in_cache.return_value = True
+    wrapper.logging_obj.llm_caching_handler = caching_handler
+    response = ModelResponse(id="chatcmpl-cache-on", model="gpt-4o", choices=[])
+
+    copied = wrapper._copy_complete_response_for_cache(response, cache_hit=False)
+
+    assert copied is not None
+    assert copied is not response
+    assert copied.model_dump() == response.model_dump()

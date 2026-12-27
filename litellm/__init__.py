@@ -534,6 +534,7 @@ if TYPE_CHECKING:
     priority_reservation_settings: Optional["PriorityReservationSettings"] = None
 
 priority_body_fields: Optional[Dict[str, Dict[str, Any]]] = None
+model_max_parallel_requests: Mapping[str, int] | None = None
 
 
 ######## Networking Settings ########

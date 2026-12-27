@@ -1363,6 +1363,15 @@ async def test_cluster_pool_exhaustion_is_a_timeout_failure_not_hard_connectivit
     assert breaker.is_open() is False, "an exhausted client-side pool is a timeout, not a dead Redis"
 
 
+def test_idle_server_close_is_not_a_redis_health_failure() -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import _is_redis_health_failure
+
+    assert _is_redis_health_failure(RedisConnectionError("Connection closed by server.")) is False
+    assert _is_redis_health_failure(RedisConnectionError("Connection refused")) is True
+
+
 def test_timeout_classification_follows_the_explicit_cause_chain_only():
     from redis.exceptions import ConnectionError as RedisConnectionError
 

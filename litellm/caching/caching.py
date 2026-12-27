@@ -175,6 +175,8 @@ class Cache:
         semantic_cache_embedding_timeout: float | None = None,
         semantic_cache_scope: str = SemanticCacheScope.KEY.value,
         max_messages: int | None = 4,
+        cache_streaming_responses: bool = True,
+        max_response_bytes: int | None = None,
         # GCP IAM authentication parameters
         gcp_service_account: str | None = None,
         gcp_ssl_ca_certs: str | None = None,
@@ -356,6 +358,8 @@ class Cache:
         self.mode: CacheMode = mode or CacheMode.default_on
         self.semantic_cache_scope: str = SemanticCacheScope(semantic_cache_scope).value
         self.max_messages: int | None = max_messages
+        self.cache_streaming_responses: bool = cache_streaming_responses
+        self.max_response_bytes: int | None = max_response_bytes
 
         if self.type == LiteLLMCacheType.LOCAL and default_in_memory_ttl is not None:
             self.ttl = default_in_memory_ttl
@@ -784,6 +788,17 @@ class Cache:
         except Exception as e:
             raise e
 
+    def _exceeds_max_response_bytes(self, cached_data: Mapping[str, object]) -> bool:
+        limit: Final = self.max_response_bytes
+        if limit is None:
+            return False
+        response: Final = cached_data.get("response")
+        if isinstance(response, str):
+            return len(response.encode("utf-8")) > limit
+        if isinstance(response, (bytes, bytearray)):
+            return len(response) > limit
+        return False
+
     def add_cache(self, result, **kwargs):
         """
         Adds a result to the cache.
@@ -800,6 +815,9 @@ class Cache:
                 return
             with response_cache_phase("set"):
                 cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
+                if self._exceeds_max_response_bytes(cached_data=cached_data):
+                    verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+                    return
                 self.cache.set_cache(cache_key, cached_data, **kwargs)
         except Exception as e:
             self._log_add_cache_failure(e)
@@ -824,6 +842,9 @@ class Cache:
                     await self.batch_cache_write(result, **kwargs)
                 else:
                     cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
+                    if self._exceeds_max_response_bytes(cached_data=cached_data):
+                        verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+                        return
                     if dynamic_cache_object is not None:
                         await dynamic_cache_object.async_set_cache(cache_key, cached_data, **kwargs)
                     else:
@@ -1033,6 +1054,8 @@ class Cache:
         """
         if self._exact_cache_withheld(kwargs):
             return False
+        if kwargs.get("stream") is True and not self.cache_streaming_responses:
+            return False
         if self.max_messages is not None and _request_message_count(kwargs) > self.max_messages:
             return False
         if self.mode == CacheMode.default_on:
@@ -1048,6 +1071,9 @@ class Cache:
 
     async def batch_cache_write(self, result, **kwargs):
         cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
+        if self._exceeds_max_response_bytes(cached_data=cached_data):
+            verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+            return
         await self.cache.batch_cache_write(cache_key, cached_data, **kwargs)
 
     async def ping(self):

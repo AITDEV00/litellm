@@ -1209,6 +1209,10 @@ class LLMCachingHandler:
                     )
                 else:
                     result_json: Final = cacheable_result.model_dump_json(exclude_unset=True)
+                    max_response_bytes: Final = getattr(cache, "max_response_bytes", None)
+                    if max_response_bytes is not None and len(result_json.encode("utf-8")) > max_response_bytes:
+                        verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+                        return
                     create_cache_write_task(
                         lambda: cache.async_add_cache(
                             result_json,
@@ -1271,10 +1275,14 @@ class LLMCachingHandler:
             else {}
         )
         no_store: Final = cache_options.get("no-store", False)
+        stream_disabled: Final = kwargs.get("stream") is True and not getattr(
+            litellm.cache, "cache_streaming_responses", True
+        )
         return (
             not _is_response_cache_excluded(model=model, kwargs=kwargs)
             and self._is_call_type_supported_by_cache(original_function=original_function)
             and no_store is not True
+            and not stream_disabled
         )
 
     _should_store_result_in_cache = should_store_result_in_cache

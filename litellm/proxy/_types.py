@@ -2536,6 +2536,13 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     max_in_flight_requests_per_worker: int | None = Field(
         None, gt=0, description="maximum concurrent requests handled by each worker"
     )
+    model_max_parallel_requests: Mapping[str, PositiveInt] | None = Field(
+        None,
+        description=(
+            "Per-model-group concurrent request limits enforced across all proxy workers and replicas "
+            "using the shared Redis concurrency gauge."
+        ),
+    )
     max_queued_requests_per_worker: int | None = Field(
         None, ge=0, description="maximum requests waiting for a worker slot"
     )

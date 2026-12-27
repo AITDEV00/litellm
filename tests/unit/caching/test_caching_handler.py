@@ -3130,6 +3130,37 @@ def _content_chunk(content: str) -> ModelResponseStream:
 
 
 @pytest.mark.asyncio
+async def test_async_cache_write_skips_response_over_max_response_bytes() -> None:
+    cache: Final = setup_cache()
+    cache.max_response_bytes = 16
+    kwargs: Final = {"model": "gpt-4o", "messages": _unique_messages()}
+    handler = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs=kwargs, start_time=_FIXED_START
+    )
+
+    await handler.async_set_cache(
+        result=chat_completion_response,
+        original_function=litellm.acompletion,
+        kwargs=kwargs,
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert litellm.cache.get_cache(**kwargs) is None
+
+
+def test_streaming_response_cache_is_skipped_when_disabled() -> None:
+    cache: Final = setup_cache()
+    cache.cache_streaming_responses = False
+    kwargs: Final = {"model": "gpt-4o", "messages": _unique_messages(), "stream": True}
+    handler = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs=kwargs, start_time=_FIXED_START
+    )
+
+    assert handler.should_store_result_in_cache(original_function=litellm.acompletion, kwargs=kwargs) is False
+    assert cache.should_use_cache(**kwargs) is False
+
+
+@pytest.mark.asyncio
 async def test_async_streamed_answer_without_output_is_never_cached():
     setup_cache()
     kwargs = {"model": "gpt-4o", "messages": _unique_messages()}

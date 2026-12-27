@@ -43,6 +43,7 @@ from litellm.types.utils import (
     ModelResponseStream,
     PromptTokensDetailsWrapper,
     StreamingChoices,
+    TextCompletionResponse,
     UnreportedUsage,
     Usage,
 )
@@ -350,7 +351,7 @@ class CustomStreamWrapper:
         ]
         self.holding_chunk = ""
         self.complete_response = ""
-        self.response_uptil_now = ""
+        self._response_uptil_parts: list[str] = []  # mutable-ok: per-chunk append avoids quadratic string/tuple rebuilding on the streaming hot path
         _model_info: Final[dict] = litellm_params.model_info or {}
 
         _api_base: Final = get_api_base(
@@ -1880,6 +1881,41 @@ class CustomStreamWrapper:
 
         return chunk
 
+    @property
+    def response_uptil_now(self) -> str:
+        return "".join(self._response_uptil_parts)
+
+    @response_uptil_now.setter
+    def response_uptil_now(self, value: str) -> None:
+        self._response_uptil_parts = [value] if value else []
+
+    def _record_stream_text(self, content: object) -> None:
+        if isinstance(content, str) and content:
+            self._response_uptil_parts.append(content)
+
+    def _should_cache_complete_response(self, cache_hit: bool) -> bool:
+        if cache_hit:
+            return False
+        caching_handler: Final = self.logging_obj.llm_caching_handler
+        if caching_handler is None:
+            return False
+        return caching_handler.should_store_result_in_cache(
+            original_function=caching_handler.original_function,
+            kwargs=caching_handler.request_kwargs,
+        )
+
+    def _copy_complete_response_for_cache(
+        self,
+        complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream,
+        cache_hit: bool,
+    ) -> ModelResponse | TextCompletionResponse | ModelResponseStream | None:
+        if not self._should_cache_complete_response(cache_hit):
+            return None
+        try:
+            return complete_streaming_response.model_copy(deep=True)
+        except RuntimeError:
+            return complete_streaming_response.model_copy()
+
     def cache_streaming_response(self, processed_chunk, cache_hit: bool):
         """
         Caches the streaming response
@@ -2090,11 +2126,13 @@ class CustomStreamWrapper:
                 else:
                     chunk = next(self.completion_stream)
                 if chunk is not None and chunk != b"":
-                    print_verbose(
-                        f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
-                    )
+                    if litellm.set_verbose:
+                        print_verbose(
+                            f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
+                        )
                     response: ModelResponseStream | None = self.chunk_creator(chunk=chunk)
-                    print_verbose(f"PROCESSED CHUNK POST CHUNK CREATOR: {response}")
+                    if litellm.set_verbose:
+                        print_verbose(f"PROCESSED CHUNK POST CHUNK CREATOR: {response}")
 
                     if response is None:
                         continue
@@ -2110,10 +2148,9 @@ class CustomStreamWrapper:
                     if response.choices:
                         choice = response.choices[0]
                         if isinstance(choice, StreamingChoices):
-                            self.response_uptil_now += choice.delta.get("content", "") or ""
-                        else:
-                            self.response_uptil_now += ""
-                    self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
+                            self._record_stream_text(choice.delta.get("content", ""))
+                    if litellm.post_call_rules:
+                        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                     # HANDLE STREAM OPTIONS
                     self.chunks.append(response)
 
@@ -2195,15 +2232,15 @@ class CustomStreamWrapper:
                     _stamp_served_service_tier(response, complete_streaming_response)
                     self._record_final_response_cost(complete_streaming_response)
                     try:
-                        _cache_copy = complete_streaming_response.model_copy(deep=True)
                         _log_copy = complete_streaming_response.model_copy(deep=True)
                     except RuntimeError:
-                        _cache_copy = complete_streaming_response.model_copy()
                         _log_copy = complete_streaming_response.model_copy()
-                    self.cache_streaming_response(
-                        processed_chunk=_cache_copy,
-                        cache_hit=cache_hit,
-                    )
+                    _cache_copy: Final = self._copy_complete_response_for_cache(complete_streaming_response, cache_hit)
+                    if _cache_copy is not None:
+                        self.cache_streaming_response(
+                            processed_chunk=_cache_copy,
+                            cache_hit=cache_hit,
+                        )
                     executor.submit(
                         self.logging_obj.success_handler,
                         _log_copy,
@@ -2328,10 +2365,9 @@ class CustomStreamWrapper:
                     if processed_chunk.choices:
                         choice = processed_chunk.choices[0]
                         if isinstance(choice, StreamingChoices):
-                            self.response_uptil_now += choice.delta.get("content", "") or ""
-                        else:
-                            self.response_uptil_now += ""
-                    self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
+                            self._record_stream_text(choice.delta.get("content", ""))
+                    if litellm.post_call_rules:
+                        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                     # Add mcp_list_tools to first chunk if present
                     if not self.sent_first_chunk and processed_chunk.choices:
                         processed_chunk = self._add_mcp_list_tools_to_first_chunk(processed_chunk)
@@ -2410,8 +2446,9 @@ class CustomStreamWrapper:
                         if processed_chunk.choices:
                             choice = processed_chunk.choices[0]
                             if isinstance(choice, StreamingChoices):
-                                self.response_uptil_now += choice.delta.get("content", "") or ""
-                        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
+                                self._record_stream_text(choice.delta.get("content", ""))
+                        if litellm.post_call_rules:
+                            self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                         if (returned_chunk := self._returned_sync_stream_chunk(processed_chunk)) is None:
                             continue
                         self._maybe_set_final_chunk_usage(returned_chunk, estimate_unreported_usage=True)
@@ -2483,16 +2520,14 @@ class CustomStreamWrapper:
                 )
                 _stamp_served_service_tier(response, complete_streaming_response)
                 await self._async_record_final_response_cost(complete_streaming_response)
-                try:
-                    _copy = complete_streaming_response.model_copy(deep=True)
-                except RuntimeError:
-                    _copy = complete_streaming_response.model_copy()
-                asyncio.create_task(
-                    self.async_cache_streaming_response(
-                        processed_chunk=_copy,
-                        cache_hit=cache_hit,
+                _copy: Final = self._copy_complete_response_for_cache(complete_streaming_response, cache_hit)
+                if _copy is not None:
+                    asyncio.create_task(
+                        self.async_cache_streaming_response(
+                            processed_chunk=_copy,
+                            cache_hit=cache_hit,
+                        )
                     )
-                )
             # Update hidden_params with final usage from
             # stream_chunk_builder (see sync __next__ for full comment).
             if (

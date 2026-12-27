@@ -495,6 +495,10 @@ def _redis_health_error_types() -> tuple[type, ...]:
 def _is_redis_health_failure(exc: BaseException) -> bool:
     """True when ``exc`` indicates Redis is unreachable rather than the request being bad."""
     try:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        if isinstance(exc, RedisConnectionError) and "connection closed by server" in str(exc).lower():
+            return False
         return isinstance(exc, _redis_health_error_types())
     except ImportError:
         return True

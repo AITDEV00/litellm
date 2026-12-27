@@ -31,6 +31,7 @@ from pydantic import TypeAdapter, ValidationError
 from starlette.status import HTTP_400_BAD_REQUEST, HTTP_503_SERVICE_UNAVAILABLE
 from typing_extensions import NotRequired, ReadOnly
 
+import litellm
 from litellm import DualCache
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
@@ -137,6 +138,11 @@ def _resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
     if llm_router is None:
         return None
     return resolve_model_group_alias(llm_router.model_group_alias, model)
+
+
+def _configured_model_max_parallel_requests() -> Mapping[str, int]:
+    configured: Final = litellm.model_max_parallel_requests
+    return configured if configured is not None else MappingProxyType[str, int]({})
 
 
 def _resolve_ptu_team_ceiling_via_proxy_router(team_id: str, model_group: str) -> PTUTeamCeiling | None:
@@ -4086,11 +4092,37 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
             requested_model=requested_model,
             descriptors=descriptors,
         )
+        self._add_model_max_parallel_requests_descriptor(
+            requested_model=requested_model,
+            descriptors=descriptors,
+        )
         return [
             *descriptors,
             *self.create_organization_rate_limit_descriptor(user_api_key_dict, requested_model),
             *await self._create_tag_rate_limit_descriptors(data),
         ]
+
+    def _add_model_max_parallel_requests_descriptor(
+        self,
+        requested_model: str | None,
+        descriptors: list[RateLimitDescriptor],  # mutable-ok: descriptor list is built in place by the caller
+    ) -> None:
+        model: Final = self._rate_limited_model(requested_model)
+        if model is None:
+            return
+        limit: Final = model.limit_in(_configured_model_max_parallel_requests())
+        if limit is None:
+            return
+        descriptors.append(
+            RateLimitDescriptor(
+                key="model",
+                value=model.group,
+                rate_limit={
+                    "max_parallel_requests": int(limit),
+                    "window_size": self.window_size,
+                },
+            )
+        )
 
     async def raise_if_over_limit_before_body(self, user_api_key_dict: UserAPIKeyAuth) -> None:
         """Refuse a request from its headers alone once a limit that needs no body is exhausted.

@@ -1240,6 +1240,50 @@ async def test_get_user_object_check_db_only_ignores_recent_miss(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_user_object_lookups_share_one_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    started: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    calls: Final = 0
+    user: Final = LiteLLM_UserTable(user_id="shared-user", user_email=None, user_role="internal_user")
+
+    async def fake_load(**kwargs: object) -> LiteLLM_UserTable:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return user
+
+    monkeypatch.setattr(auth_checks, "_get_user_object_impl", fake_load)
+    cache: Final = UserApiKeyCache()
+
+    first = asyncio.create_task(
+        get_user_object(
+            user_id="shared-user",
+            prisma_client=None,
+            user_api_key_cache=cache,
+            user_id_upsert=False,
+        )
+    )
+    await started.wait()
+    second = asyncio.create_task(
+        get_user_object(
+            user_id="shared-user",
+            prisma_client=None,
+            user_api_key_cache=cache,
+            user_id_upsert=False,
+        )
+    )
+    await asyncio.sleep(0)
+    release.set()
+    results: Final = await asyncio.gather(first, second)
+
+    assert calls == 1
+    assert results == [user, user]
+
+
+@pytest.mark.asyncio
 async def test_get_user_object_upsert_includes_user_email():
     """Test that user_email is included when creating a new user via get_user_object upsert"""
     # Mock the necessary dependencies

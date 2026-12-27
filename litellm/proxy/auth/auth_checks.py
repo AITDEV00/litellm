@@ -475,6 +475,8 @@ email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
 _TEAM_MEMBERSHIP_INFLIGHT_MAX: Final = 10000
 _team_membership_inflight: Final = LimitedSizeOrderedDict(max_size=_TEAM_MEMBERSHIP_INFLIGHT_MAX)
+_USER_OBJECT_INFLIGHT_MAX: Final = 10000
+_user_object_inflight: Final = LimitedSizeOrderedDict(max_size=_USER_OBJECT_INFLIGHT_MAX)
 
 
 class _TeamMembershipCacheMiss:
@@ -2935,7 +2937,7 @@ async def _backfill_null_user_email(
 
 @log_db_metrics
 @with_service_target(AUTH_OBJECTS_TARGET)
-async def get_user_object(
+async def _get_user_object_impl(
     user_id: str | None,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
@@ -3089,6 +3091,51 @@ async def get_user_object(
     except Exception as e:
         _log_budget_lookup_failure("user", e)
         raise _user_read_failure(user_id=user_id, error=e)
+
+
+async def get_user_object(
+    user_id: str | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    user_id_upsert: bool,
+    parent_otel_span: Span | None = None,
+    proxy_logging_obj: ProxyLogging | None = None,
+    sso_user_id: str | None = None,
+    user_email: str | None = None,
+    check_db_only: bool | None = None,
+    email_verified: bool | None = None,
+) -> LiteLLM_UserTable | None:
+    if user_id is None:
+        return None
+    inflight_key: Final = (
+        f"{user_id}:{bool(check_db_only)}:{user_id_upsert}:{sso_user_id}:{user_email}:{email_verified}:"
+        f"{id(prisma_client)}:{id(user_api_key_cache)}"
+    )
+    inflight: Final[object] = _user_object_inflight.get(inflight_key)
+    if isinstance(inflight, asyncio.Task):
+        return await asyncio.shield(inflight)
+    task: Final = asyncio.create_task(
+        _get_user_object_impl(
+            user_id=user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=user_id_upsert,
+            parent_otel_span=parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            sso_user_id=sso_user_id,
+            user_email=user_email,
+            check_db_only=check_db_only,
+            email_verified=email_verified,
+        )
+    )
+    _user_object_inflight[inflight_key] = task
+
+    def _clear_inflight(_done: object) -> None:
+        if _user_object_inflight.get(inflight_key) is task:
+            _user_object_inflight.pop(inflight_key, None)
+
+    task.add_done_callback(_clear_inflight)
+    return await asyncio.shield(task)
 
 
 def _user_read_failure(user_id: str, error: Exception) -> Exception:

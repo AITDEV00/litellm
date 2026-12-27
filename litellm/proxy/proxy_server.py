@@ -6945,6 +6945,12 @@ class ProxyConfig:
                 }
             )
         )
+        model_max_parallel_requests: Final = ConfigGeneralSettings.model_validate(
+            MappingProxyType(
+                {"model_max_parallel_requests": typed_general_settings.get("model_max_parallel_requests")}
+            )
+        ).model_max_parallel_requests
+        litellm.model_max_parallel_requests = MappingProxyType(model_max_parallel_requests or {})
 
         if general_settings.get("mcp_advertised_versions") is not None:
             from litellm.types.mcp import MCPAdvertisedVersions
