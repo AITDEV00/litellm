@@ -14,12 +14,13 @@ import math
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+import weakref
+from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -473,10 +474,38 @@ last_db_access_time: Final = LimitedSizeOrderedDict(max_size=100)
 db_cache_expiry: Final = DEFAULT_IN_MEMORY_TTL  # refresh every 5s
 email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
+
+@dataclass(frozen=True, slots=True)
+class _UserReadFailureBackoff:
+    error: Exception
+    recorded_at: float
+
+
 _TEAM_MEMBERSHIP_INFLIGHT_MAX: Final = 10000
-_team_membership_inflight: Final = LimitedSizeOrderedDict(max_size=_TEAM_MEMBERSHIP_INFLIGHT_MAX)
+_team_membership_inflight: Final[  # mutable-ok: shared inflight coalescing map
+    MutableMapping[str, asyncio.Task[LiteLLM_TeamMembership | None]]
+] = cast(  # cast-ok: untyped LimitedSizeOrderedDict
+    MutableMapping[str, asyncio.Task[LiteLLM_TeamMembership | None]],
+    LimitedSizeOrderedDict(max_size=_TEAM_MEMBERSHIP_INFLIGHT_MAX),
+)
 _USER_OBJECT_INFLIGHT_MAX: Final = 10000
-_user_object_inflight: Final = LimitedSizeOrderedDict(max_size=_USER_OBJECT_INFLIGHT_MAX)
+_user_object_inflight: Final[  # mutable-ok: shared inflight coalescing map
+    MutableMapping[str, asyncio.Task[LiteLLM_UserTable | None]]
+] = cast(  # cast-ok: untyped LimitedSizeOrderedDict
+    MutableMapping[str, asyncio.Task[LiteLLM_UserTable | None]],
+    LimitedSizeOrderedDict(max_size=_USER_OBJECT_INFLIGHT_MAX),
+)
+_USER_READ_FAILURE_BACKOFF_SECONDS: Final = 1.0
+_USER_READ_FAILURE_BACKOFF_MAX: Final = 10000
+_user_read_failure_backoff: Final[  # mutable-ok: per-cache failure backoff entries expire and evict
+    weakref.WeakKeyDictionary[object, MutableMapping[str, _UserReadFailureBackoff]]
+] = weakref.WeakKeyDictionary()
+_BUDGET_LOOKUP_FAILURE_LOG_INTERVAL: Final = 30.0
+_budget_lookup_failure_logged_at: Final[  # mutable-ok: warning-throttle timestamps mutate
+    MutableMapping[str, float]
+] = cast(  # cast-ok: untyped LimitedSizeOrderedDict
+    MutableMapping[str, float], LimitedSizeOrderedDict(max_size=100)
+)
 
 
 class _TeamMembershipCacheMiss:
@@ -492,6 +521,52 @@ def _membership_from_shared_load(result: object) -> LiteLLM_TeamMembership | Non
     return result if isinstance(result, LiteLLM_TeamMembership) else None
 
 
+def _existing_user_read_failure_bucket(
+    user_api_key_cache: object,
+) -> MutableMapping[str, _UserReadFailureBackoff] | None:  # mutable-ok: returned bucket is evicted in place
+    try:
+        return _user_read_failure_backoff.get(user_api_key_cache)
+    except TypeError:
+        return None
+
+
+def _user_read_failure_backoff_bucket(
+    user_api_key_cache: object,
+) -> MutableMapping[str, _UserReadFailureBackoff] | None:  # mutable-ok: returned bucket is evicted in place
+    existing: Final = _existing_user_read_failure_bucket(user_api_key_cache)
+    if existing is not None:
+        return existing
+    new_bucket: Final = cast(  # cast-ok: LimitedSizeOrderedDict is untyped
+        MutableMapping[str, _UserReadFailureBackoff],
+        LimitedSizeOrderedDict(max_size=_USER_READ_FAILURE_BACKOFF_MAX),
+    )
+    try:
+        _user_read_failure_backoff[user_api_key_cache] = new_bucket
+    except TypeError:
+        return None
+    return new_bucket
+
+
+def _recent_user_read_failure(user_api_key_cache: object, user_id: str) -> Exception | None:
+    bucket: Final = _existing_user_read_failure_bucket(user_api_key_cache)
+    if bucket is None:
+        return None
+    entry: Final = bucket.get(user_id)
+    if not isinstance(entry, _UserReadFailureBackoff):
+        return None
+    if time.time() - entry.recorded_at >= _USER_READ_FAILURE_BACKOFF_SECONDS:
+        bucket.pop(user_id, None)
+        return None
+    return entry.error
+
+
+def _record_user_read_failure(user_api_key_cache: object, user_id: str, error: Exception) -> None:
+    bucket: Final = _user_read_failure_backoff_bucket(user_api_key_cache)
+    if bucket is None:
+        return
+    bucket[user_id] = _UserReadFailureBackoff(error=error, recorded_at=time.time())
+
+
 def _log_budget_lookup_failure(entity: str, error: Exception) -> None:
     """
     Log a warning when budget lookup fails; cache will not be populated.
@@ -503,6 +578,11 @@ def _log_budget_lookup_failure(entity: str, error: Exception) -> None:
     # Skip logging for expected "user not found" - not caching is correct
     if str(error) == "" and type(error).__name__ == "Exception":
         return
+    now: Final = time.time()
+    last_logged_at: Final = _budget_lookup_failure_logged_at.get(entity)
+    if isinstance(last_logged_at, float) and now - last_logged_at < _BUDGET_LOOKUP_FAILURE_LOG_INTERVAL:
+        return
+    _budget_lookup_failure_logged_at[entity] = now
     err_str: Final = str(error).lower()
     hint = ""
     if any(x in err_str for x in ("column", "schema", "does not exist", "prisma", "migrate")):
@@ -2662,7 +2742,7 @@ async def get_team_membership(
     if not isinstance(l1_membership, _TeamMembershipCacheMiss):
         return l1_membership
 
-    inflight: Final[object] = _team_membership_inflight.get(_key)
+    inflight: Final = _team_membership_inflight.get(_key)
     if isinstance(inflight, asyncio.Task):
         return _membership_from_shared_load(await asyncio.shield(inflight))
 
@@ -2974,6 +3054,10 @@ async def _get_user_object_impl(
     # else, check db
     if prisma_client is None:
         raise Exception("No db connected")
+    if not check_db_only:
+        recent_failure: Final = _recent_user_read_failure(user_api_key_cache=user_api_key_cache, user_id=user_id)
+        if recent_failure is not None:
+            raise _user_read_failure(user_id=user_id, error=recent_failure) from recent_failure
     try:
         db_access_time_key: Final = _user_db_access_key(user_id)
         should_check_db: Final = bool(check_db_only) or _should_check_db(
@@ -3090,6 +3174,8 @@ async def _get_user_object_impl(
         raise
     except Exception as e:
         _log_budget_lookup_failure("user", e)
+        if not check_db_only:
+            _record_user_read_failure(user_api_key_cache=user_api_key_cache, user_id=user_id, error=e)
         raise _user_read_failure(user_id=user_id, error=e)
 
 
@@ -3111,7 +3197,7 @@ async def get_user_object(
         f"{user_id}:{bool(check_db_only)}:{user_id_upsert}:{sso_user_id}:{user_email}:{email_verified}:"
         f"{id(prisma_client)}:{id(user_api_key_cache)}"
     )
-    inflight: Final[object] = _user_object_inflight.get(inflight_key)
+    inflight: Final = _user_object_inflight.get(inflight_key)
     if isinstance(inflight, asyncio.Task):
         return await asyncio.shield(inflight)
     task: Final = asyncio.create_task(
@@ -3256,7 +3342,7 @@ async def _invalidate_usage_cache_entry(
 async def await_inflight_team_membership_load(user_id: str, team_id: str) -> None:
     """Wait for a membership load already reading the DB, so a load that read the row before a
     write committed cannot re-cache the old row after the write's eviction."""
-    inflight: Final[object] = _team_membership_inflight.pop(
+    inflight: Final = _team_membership_inflight.pop(
         team_membership_reservation_cache_key(user_id=user_id, team_id=team_id), None
     )
     if isinstance(inflight, asyncio.Task) and inflight is not asyncio.current_task():

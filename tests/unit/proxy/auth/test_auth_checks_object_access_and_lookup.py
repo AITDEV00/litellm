@@ -1214,6 +1214,51 @@ async def test_get_user_object_still_reports_a_non_outage_read_failure_as_a_miss
 
 
 @pytest.mark.asyncio
+async def test_get_user_object_backs_off_repeated_transient_failures_per_user():
+    failure: Final = RuntimeError("db temporarily unavailable")
+    prisma_client = MagicMock()
+    find_unique = AsyncMock(side_effect=failure)
+    prisma_client.db.litellm_usertable.find_unique = find_unique
+    cache = MagicMock()
+    cache.async_get_cache = AsyncMock(return_value=None)
+    cache.async_set_cache = AsyncMock()
+    user_id = "backoff-probe-user"
+
+    with patch("litellm.proxy.auth.auth_checks._should_check_db", return_value=True):
+        with pytest.raises(ValueError, match=r"User doesn't exist in db\.") as first:
+            await get_user_object(
+                user_id=user_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=cache,
+                user_id_upsert=False,
+                proxy_logging_obj=None,
+            )
+        assert first.value.__context__ is failure
+        assert find_unique.await_count == 1
+
+        with pytest.raises(ValueError, match=r"User doesn't exist in db\.") as second:
+            await get_user_object(
+                user_id=user_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=cache,
+                user_id_upsert=False,
+                proxy_logging_obj=None,
+            )
+        assert second.value.__cause__ is failure
+        assert find_unique.await_count == 1, "a backed-off user must not retry the database on every request"
+
+        with pytest.raises(ValueError, match=r"User doesn't exist in db\."):
+            await get_user_object(
+                user_id="other-backoff-user",
+                prisma_client=prisma_client,
+                user_api_key_cache=cache,
+                user_id_upsert=False,
+                proxy_logging_obj=None,
+            )
+        assert find_unique.await_count == 2, "backoff is per user, not global"
+
+
+@pytest.mark.asyncio
 async def test_get_user_object_check_db_only_ignores_recent_miss(monkeypatch):
     """A database-only read is never answered by the per-worker negative memo: a row created after a miss on
     this worker is returned within db_cache_expiry seconds instead of raising UserNotFoundError, so the token
@@ -1592,13 +1637,31 @@ def test_log_budget_lookup_failure_dry_run():
     """Dry run: verify _log_budget_lookup_failure logs for schema/DB errors."""
     with patch("litellm.proxy.auth.auth_checks.verbose_proxy_logger") as mock_logger:
         err = Exception("column 'policies' does not exist in prisma schema")
-        _log_budget_lookup_failure("user", err)
+        _log_budget_lookup_failure("user:dry-run", err)
         mock_logger.error.assert_called_once()
         call_msg = _rendered_log_message(mock_logger.error.call_args)
         assert "user" in call_msg
         assert "cache will not be populated" in call_msg
         assert "policies" in call_msg or "prisma" in call_msg
         assert "prisma db push" in call_msg
+
+
+def test_log_budget_lookup_failure_rate_limits_repeated_warnings(monkeypatch):
+    entity = "user:throttle-test"
+    monkeypatch.setitem(auth_checks._budget_lookup_failure_logged_at, entity, 0.0)
+    with patch("litellm.proxy.auth.auth_checks.verbose_proxy_logger") as mock_logger:
+        err = Exception("column 'policies' does not exist in prisma schema")
+        _log_budget_lookup_failure(entity, err)
+        _log_budget_lookup_failure(entity, err)
+        assert mock_logger.error.call_count == 1
+
+        monkeypatch.setitem(
+            auth_checks._budget_lookup_failure_logged_at,
+            entity,
+            time.time() - auth_checks._BUDGET_LOOKUP_FAILURE_LOG_INTERVAL - 1,
+        )
+        _log_budget_lookup_failure(entity, err)
+        assert mock_logger.error.call_count == 2
 
 
 def test_log_budget_lookup_failure_skips_user_not_found():
@@ -11564,6 +11627,7 @@ async def test_vector_store_access_check_fails_closed_when_project_permission_un
             ProxyErrorTypes.project_vector_store_access_denied,
         )
 
+
 @pytest.mark.asyncio
 async def test_vector_store_access_check_fails_closed_when_project_row_missing() -> None:
     valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
@@ -11685,7 +11749,9 @@ async def test_email_marked_unverified_never_selects_an_unlinked_row(upsert: boo
     claim_id: Final = "idp-new"
 
     if upsert:
-        user: Final = await _sign_in(table, claim_id=claim_id, email="owner@example.com", email_verified=False, upsert=True)
+        user: Final = await _sign_in(
+            table, claim_id=claim_id, email="owner@example.com", email_verified=False, upsert=True
+        )
         assert user is not None and user.user_id == claim_id and user.user_email is None
     else:
         with pytest.raises(UserNotFoundError):

@@ -389,4 +389,12 @@ The 2026-12-27 prod restart capture showed a streaming overload failure: an unco
 
 The streaming handler now appends response text into a parts list instead of rebuilding `response_uptil_now` with repeated string concatenation, formats verbose chunk logs only when `litellm.set_verbose` is on, skips `post_call_rules` when no rule is configured, and checks the cache predicate before making the complete-response deep copy or scheduling the cache write. The cache defaults are unchanged; production turns off streaming response caching, caps non-streaming entries at 64 KB, and reduces each worker's Redis pool to 128 connections. Redis also stops closing idle clients at 60s and uses a 4 GB maxmemory with a 512 MB AOF rewrite minimum
 
-Admission control limits each worker to 32 in-flight requests with no queue, and the v3 limiter enforces a global model-group concurrency cap through the existing Redis slot gauge. The base and prod configs set `model_max_parallel_requests` to 64 for `Qwen/Qwen4-35B-A3B-SUPER-HOT`, and Prisma's pool is capped at 6 connections per worker behind the per-pod PgBouncer. The end-to-end streaming benchmark still has to run against the rebuilt dev image after the rollout hold is lifted; use the measurement to confirm the 64-stream model cap and the 32-request worker ceiling, and to record per-stream CPU and RSS before setting prod replica count and resource requests
+Admission control limits each worker to 32 in-flight requests with no queue, and the v3 limiter enforces a global model-group concurrency cap through the existing Redis slot gauge. The base and prod configs set `model_max_parallel_requests` to 64 for `Qwen/Qwen4-35B-A3B-SUPER-HOT`, and Prisma's pool is capped at 6 connections per worker behind the per-pod PgBouncer
+
+The end-to-end streaming benchmark ran against the rebuilt dev image on 2026-12-28 with 80 concurrent streaming requests to `Qwen/Qwen4-35B-A3B-SUPER-HOT` (`max_tokens: 256`):
+
+- Responses: `64` HTTP 200, `14` HTTP 429 from the 64-stream model cap, and `2` HTTP 503 from worker admission queue rejection
+- Latency: TTFB p50 `924 ms`, p95 `1107 ms`; duration p50 `3014 ms`, p95 `4537 ms`; wall `4.54 s`
+- Liveness: `0` failures across `7` samples, max `331 ms`
+- Metrics: `/metrics/` returned 200 with non-empty admission and cache-skip series; the skip counter advanced by `128` over the 64 successful streams
+- Resources after the run: gateway pod `558m` CPU / `2310Mi` RSS; Postgres `100` max connections (`3` reserved); Redis `512 MB` maxmemory, `511.61 MB` used with `528.03 MB` peak

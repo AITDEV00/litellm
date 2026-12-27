@@ -145,9 +145,7 @@ def test_stream_trace_is_disabled_in_both_environments(prod: dict[str, dict], de
         assert "LITELLM_STREAM_TRACE_GAP_THRESHOLD_MS" not in env_names
 
 
-def test_session_identity_legacy_dual_read_rollout_flag_is_enabled(
-    prod: dict[str, dict], dev: dict[str, dict]
-) -> None:
+def test_session_identity_legacy_dual_read_rollout_flag_is_enabled(prod: dict[str, dict], dev: dict[str, dict]) -> None:
     for docs, name in ((prod, "litellm-proxy"), (dev, "litellm-proxy-dev")):
         entry = env_entries(first_container(docs[f"Deployment/{name}"]))["SESSION_IDENTITY_LEGACY_DUAL_READ"]
         assert entry == {"name": "SESSION_IDENTITY_LEGACY_DUAL_READ", "value": "true"}, (
@@ -225,6 +223,31 @@ def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], d
         assert command[command.index("--granian_backpressure") + 1] == "64"
 
 
+def test_prod_postgres_connection_budget_has_headroom(prod: dict[str, dict]) -> None:
+    deployment: Final = prod["Deployment/litellm-proxy"]
+    replicas: Final = deployment["spec"]["replicas"]
+    container: Final = first_container(deployment)
+    command: Final = container["command"]
+    workers: Final = int(command[command.index("--num_workers") + 1])
+    assert "DATABASE_URL_READ_REPLICA" not in env_entries(container)
+
+    config: Final = yaml.safe_load(prod["ConfigMap/litellm-config"]["data"]["config.yaml"])
+    writer_limit: Final = config["general_settings"]["database_connection_pool_limit"]
+    assert isinstance(writer_limit, int)
+
+    cluster_path: Final = Path(__file__).resolve().parents[2] / "deploy" / "prod" / "litellm-postgres-cluster.yaml"
+    cluster: Final = yaml.safe_load(cluster_path.read_text())
+    max_connections: Final = int(cluster["spec"]["postgresql"]["parameters"]["max_connections"])
+
+    # Postgres reserves 3 connections for superusers unless the cluster lowers it.
+    usable_connections: Final = max_connections - 3
+    demand: Final = replicas * workers * writer_limit
+    assert demand < usable_connections, (
+        f"prod gateway can demand {demand} Postgres connections ({replicas} replicas x {workers} workers x "
+        f"{writer_limit} per engine), leaving no headroom under {usable_connections} usable connections"
+    )
+
+
 def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: dict[str, dict]) -> None:
     for deployment in (prod["Deployment/litellm-proxy"], dev["Deployment/litellm-proxy-dev"]):
         deployment_pod_spec = pod_spec(deployment)
@@ -275,13 +298,19 @@ def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: 
         collector_mounts = {mount["name"]: mount for mount in collector.get("volumeMounts", [])}
         assert gateway_mounts["collector-socket"]["mountPath"] == socket_dir
         assert collector_mounts["collector-socket"]["mountPath"] == socket_dir
-        assert collector_mounts["config"] == {"name": "config", "mountPath": "/app/config.yaml", "subPath": "config.yaml"}
+        assert collector_mounts["config"] == {
+            "name": "config",
+            "mountPath": "/app/config.yaml",
+            "subPath": "config.yaml",
+        }
         assert collector_mounts["hooks"]["readOnly"] is True
 
         volumes = {volume["name"]: volume for volume in deployment_pod_spec["volumes"]}
         assert volumes["collector-socket"] == {"name": "collector-socket", "emptyDir": {"sizeLimit": "1Mi"}}
 
-        assert "ports" not in collector, "the collector serves no network ports; it only listens on the pod-local socket"
+        assert "ports" not in collector, (
+            "the collector serves no network ports; it only listens on the pod-local socket"
+        )
         assert collector["resources"] == {
             "requests": {"cpu": "500m", "memory": "1Gi"},
             "limits": {"cpu": "1", "memory": "2Gi"},
@@ -362,7 +391,9 @@ def _drain_server() -> Iterator[tuple[ThreadingHTTPServer, list[tuple[str, str |
         thread.join(timeout=2)
 
 
-def _prestop_env(server: ThreadingHTTPServer, state_dir: Path, *, grace: str, graceful: str, workers: int) -> dict[str, str]:
+def _prestop_env(
+    server: ThreadingHTTPServer, state_dir: Path, *, grace: str, graceful: str, workers: int
+) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
@@ -437,13 +468,13 @@ def _manager_worker_status_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     spec.loader.exec_module(loaded)
     state_dir: Final = tmp_path / "manager-contract"
     monkeypatch.setenv("LITELLM_DRAIN_STATE_DIR", str(state_dir))
-    loaded.GracefulShutdownManager._write_worker_status_sync(
-        drained_requests=0, timed_out=False, elapsed_seconds=0.0
-    )
+    loaded.GracefulShutdownManager._write_worker_status_sync(drained_requests=0, timed_out=False, elapsed_seconds=0.0)
     return state_dir
 
 
-def test_worker_status_naming_matches_graceful_shutdown_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worker_status_naming_matches_graceful_shutdown_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     state_dir: Final = _manager_worker_status_writer(tmp_path, monkeypatch)
     written: Final = {path.name for path in state_dir.glob("worker-*.done")}
     assert written == {worker_status_path(state_dir, os.getpid()).name}
@@ -537,7 +568,9 @@ def test_prestop_cleans_dead_worker_statuses_before_accounting_completion(
                 timeout=5.0,
                 message=f"expected worker_count * 4 drain requests in stale-status case, got {len(received)}",
             )
-            assert process.poll() is None, "preStop counted a dead worker's stale status and exited before live workers drained"
+            assert process.poll() is None, (
+                "preStop counted a dead worker's stale status and exited before live workers drained"
+            )
             assert not any(worker_status_path(state_dir, pid).exists() for pid in dead_pids)
             assert not worker_status_path(state_dir, reused_pid).exists()
             marker_payload: Final = json.loads((state_dir / "drain-requested").read_text())

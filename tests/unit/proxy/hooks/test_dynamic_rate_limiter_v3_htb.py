@@ -88,17 +88,13 @@ async def test_verified_premium_priority_counters_roll_over_at_midnight(
     second = await handler._run_htb_check(model, model_group_info, "high", None)
     after = {key: cache.get_cache(key) for key in cache.cache_dict}
     assert {
-        key: value
-        for key, value in after.items()
-        if key.endswith(":requests") and not key.endswith(":demand:requests")
+        key: value for key, value in after.items() if key.endswith(":requests") and not key.endswith(":demand:requests")
     } == {
         "{htb:premium-rollover}:requests": 1,
         "{htb:premium-rollover}:premium-rollover:high:requests": 1,
     }
     assert all(
-        after[key] == int(current.timestamp())
-        for key in before
-        if key.endswith(":window") and ":demand:" not in key
+        after[key] == int(current.timestamp()) for key in before if key.endswith(":window") and ":demand:" not in key
     )
 
 
@@ -591,6 +587,70 @@ async def test_async_log_success_event_increments_by_actual_tokens(verified_lice
 
 
 @pytest.mark.asyncio
+async def test_success_event_skips_token_writes_when_model_has_no_token_limit(verified_license):
+    from unittest.mock import MagicMock
+
+    from litellm.types.utils import ModelResponse, Usage
+
+    os.environ["LITELLM_LICENSE"] = "test-license-key"
+    litellm.priority_reservation = {"dev": 0.1, "prod": 0.9}
+
+    handler = DynamicRateLimitHandler(internal_usage_cache=DualCache(), license_verifier=verified_license)
+    model = "model-with-only-concurrency-cap"
+    llm_router = Router(
+        model_list=[
+            {
+                "model_name": model,
+                "litellm_params": {
+                    "model": "gpt-3.5-turbo",
+                    "api_key": "test-key",
+                    "api_base": "test-base",
+                    "max_parallel_requests": 64,
+                },
+            }
+        ]
+    )
+    handler.update_variables(llm_router=llm_router)
+    model_group_info = llm_router.get_model_group_info(model_group=model)
+    assert model_group_info is not None
+    assert model_group_info.rpm is None and model_group_info.tpm is None
+
+    increment_calls = []
+
+    async def mock_increment(pipeline_operations, parent_otel_span=None):
+        increment_calls.append(pipeline_operations)
+
+    handler.v3_limiter.async_increment_tokens_with_ttl_preservation = mock_increment
+
+    mock_response = MagicMock(spec=ModelResponse)
+    mock_response.usage = MagicMock(spec=Usage)
+    mock_response.usage.prompt_tokens = 10
+    mock_response.usage.completion_tokens = 50
+    mock_response.usage.total_tokens = 60
+
+    kwargs = {
+        "standard_logging_object": {
+            "metadata": {"user_api_key_auth_metadata": {"priority": "dev"}},
+            "model_group": model,
+        },
+        "litellm_params": {"metadata": {"model_group": model}},
+    }
+
+    with patch(
+        "litellm.proxy.common_utils.callback_utils.get_model_group_from_litellm_kwargs",
+        return_value=model,
+    ):
+        await handler.async_log_success_event(
+            kwargs=kwargs,
+            response_obj=mock_response,
+            start_time=None,
+            end_time=None,
+        )
+
+    assert increment_calls == [], "a model with no token limit must not write HTB token counters"
+
+
+@pytest.mark.asyncio
 async def test_async_log_success_event_uses_team_priority_from_auth_metadata(verified_license):
     """
     Test that async_log_success_event correctly retrieves priority from user_api_key_auth_metadata.
@@ -823,7 +883,5 @@ async def test_success_event_tokens_land_in_the_pre_call_bucket_when_team_priori
 
     priority_keys = [k for k in incremented_keys if "priority_model" in k]
     assert len(priority_keys) == 1
-    assert "high" in priority_keys[0], (
-        f"tokens must land in the pre-call bucket 'high', got {priority_keys[0]}"
-    )
+    assert "high" in priority_keys[0], f"tokens must land in the pre-call bucket 'high', got {priority_keys[0]}"
     assert "low" not in priority_keys[0]

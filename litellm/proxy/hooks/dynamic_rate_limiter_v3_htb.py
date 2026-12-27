@@ -910,6 +910,10 @@ class _PROXY_DynamicRateLimitHandlerV3Htb(CustomLogger):
             if not model_group:
                 return
 
+            model_group_info: Final = self.llm_router.get_model_group_info(model_group=model_group)
+            if model_group_info is None or model_group_info.tpm is None or litellm.priority_reservation is None:
+                return
+
             user_api_key_auth_metadata = standard_logging_metadata.get("user_api_key_auth_metadata") or {}
             # The pre-call hook resolves priority with team-first precedence
             # and stores it in the context var; the standard logging payload
@@ -951,11 +955,7 @@ class _PROXY_DynamicRateLimitHandlerV3Htb(CustomLogger):
                 )
             )
 
-            has_explicit_priority = (
-                key_priority is not None
-                and litellm.priority_reservation is not None
-                and key_priority in litellm.priority_reservation
-            )
+            has_explicit_priority = key_priority is not None and key_priority in litellm.priority_reservation
 
             if has_explicit_priority and key_priority is not None:
                 priority_key = f"{model_group}:{key_priority}"

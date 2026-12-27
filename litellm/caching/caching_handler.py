@@ -27,7 +27,7 @@ import litellm
 from litellm._internal_context import post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.caching.caching import S3Cache, response_cache_phase
+from litellm.caching.caching import S3Cache, record_cache_write_skip, response_cache_phase
 from litellm.constants import CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS, RESPONSE_CACHE_EXCLUDED_PROVIDERS
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
@@ -1211,6 +1211,7 @@ class LLMCachingHandler:
                     result_json: Final = cacheable_result.model_dump_json(exclude_unset=True)
                     max_response_bytes: Final = getattr(cache, "max_response_bytes", None)
                     if max_response_bytes is not None and len(result_json.encode("utf-8")) > max_response_bytes:
+                        record_cache_write_skip("max_response_bytes")
                         verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
                         return
                     create_cache_write_task(
@@ -1278,6 +1279,8 @@ class LLMCachingHandler:
         stream_disabled: Final = kwargs.get("stream") is True and not getattr(
             litellm.cache, "cache_streaming_responses", True
         )
+        if stream_disabled:
+            record_cache_write_skip("streaming_disabled")
         return (
             not _is_response_cache_excluded(model=model, kwargs=kwargs)
             and self._is_call_type_supported_by_cache(original_function=original_function)

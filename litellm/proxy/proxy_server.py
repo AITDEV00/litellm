@@ -6244,7 +6244,21 @@ class ProxyConfig:
             litellm.default_redis_ttl = cache_params["default_redis_ttl"]
 
         next_scope: Final = ExactCacheScope(cache_params.get(EXACT_CACHE_SCOPE_PARAM, self.exact_cache_scope))
-        litellm.cache = Cache(**{key: value for key, value in cache_params.items() if key != EXACT_CACHE_SCOPE_PARAM})
+        cache_streaming_responses: Final = cast(  # cast-ok: cache_params is dynamic config validated by Cache
+            bool, cache_params.get("cache_streaming_responses", True)
+        )
+        max_response_bytes: Final = cast(  # cast-ok: cache_params is dynamic config validated by Cache
+            int | None, cache_params.get("max_response_bytes")
+        )
+        litellm.cache = Cache(
+            **{
+                key: value
+                for key, value in cache_params.items()
+                if key not in (EXACT_CACHE_SCOPE_PARAM, "cache_streaming_responses", "max_response_bytes")
+            },
+            cache_streaming_responses=cache_streaming_responses,
+            max_response_bytes=max_response_bytes,
+        )
         self.exact_cache_scope = next_scope
 
         resolved_usage_cache = redis_usage_cache
@@ -6946,9 +6960,7 @@ class ProxyConfig:
             )
         )
         model_max_parallel_requests: Final = ConfigGeneralSettings.model_validate(
-            MappingProxyType(
-                {"model_max_parallel_requests": typed_general_settings.get("model_max_parallel_requests")}
-            )
+            MappingProxyType({"model_max_parallel_requests": typed_general_settings.get("model_max_parallel_requests")})
         ).model_max_parallel_requests
         litellm.model_max_parallel_requests = MappingProxyType(model_max_parallel_requests or {})
 

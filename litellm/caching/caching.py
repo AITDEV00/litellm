@@ -16,7 +16,8 @@ import traceback
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from enum import Enum
-from typing import Any, Final, Literal, cast
+from functools import lru_cache
+from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
 
 from pydantic import BaseModel, TypeAdapter
 
@@ -53,6 +54,37 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
     }
 )
 _DECODED_LITERAL: Final = TypeAdapter(object)
+
+
+@runtime_checkable
+class _CacheWriteSkipCounterChild(Protocol):
+    def inc(self, amount: float = 1) -> None: ...
+
+
+@runtime_checkable
+class _CacheWriteSkipCounter(Protocol):
+    def labels(self, reason: str) -> _CacheWriteSkipCounterChild: ...
+
+
+@lru_cache(maxsize=1)
+def _cache_write_skip_counter() -> _CacheWriteSkipCounter | None:
+    try:
+        from prometheus_client import Counter
+
+        return Counter(
+            "litellm_cache_writes_skipped_total",
+            "Number of cache writes skipped, by reason",
+            labelnames=("reason",),
+        )
+    except (ImportError, ValueError):
+        return None
+
+
+def record_cache_write_skip(reason: Literal["streaming_disabled", "max_response_bytes"]) -> None:
+    counter: Final = _cache_write_skip_counter()
+    if counter is None:
+        return
+    counter.labels(reason=reason).inc()
 
 
 def _extra_body_cache_material(kwargs: Mapping[str, object]) -> str:
@@ -815,7 +847,9 @@ class Cache:
                 return
             with response_cache_phase("set"):
                 cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
-                if self._exceeds_max_response_bytes(cached_data=cached_data):
+                cached_mapping: Final = cast(Mapping[str, object], cached_data)  # cast-ok: untyped cache payload
+                if self._exceeds_max_response_bytes(cached_data=cached_mapping):
+                    record_cache_write_skip("max_response_bytes")
                     verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
                     return
                 self.cache.set_cache(cache_key, cached_data, **kwargs)
@@ -842,7 +876,9 @@ class Cache:
                     await self.batch_cache_write(result, **kwargs)
                 else:
                     cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
-                    if self._exceeds_max_response_bytes(cached_data=cached_data):
+                    cached_mapping: Final = cast(Mapping[str, object], cached_data)  # cast-ok: untyped cache payload
+                    if self._exceeds_max_response_bytes(cached_data=cached_mapping):
+                        record_cache_write_skip("max_response_bytes")
                         verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
                         return
                     if dynamic_cache_object is not None:
@@ -1054,7 +1090,7 @@ class Cache:
         """
         if self._exact_cache_withheld(kwargs):
             return False
-        if kwargs.get("stream") is True and not self.cache_streaming_responses:
+        if "stream" in kwargs and kwargs["stream"] is True and not self.cache_streaming_responses:
             return False
         if self.max_messages is not None and _request_message_count(kwargs) > self.max_messages:
             return False
@@ -1071,7 +1107,9 @@ class Cache:
 
     async def batch_cache_write(self, result, **kwargs):
         cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
-        if self._exceeds_max_response_bytes(cached_data=cached_data):
+        cached_mapping: Final = cast(Mapping[str, object], cached_data)  # cast-ok: untyped cache payload
+        if self._exceeds_max_response_bytes(cached_data=cached_mapping):
+            record_cache_write_skip("max_response_bytes")
             verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
             return
         await self.cache.batch_cache_write(cache_key, cached_data, **kwargs)
@@ -1110,6 +1148,8 @@ def enable_cache(
     port: str | None = None,
     password: str | None = None,
     supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+    cache_streaming_responses: bool = True,
+    max_response_bytes: int | None = None,
     **kwargs,
 ):
     """
@@ -1145,6 +1185,8 @@ def enable_cache(
             port=port,
             password=password,
             supported_call_types=supported_call_types,
+            cache_streaming_responses=cache_streaming_responses,
+            max_response_bytes=max_response_bytes,
             **kwargs,
         )
     print_verbose(f"LiteLLM: Cache enabled, litellm.cache={litellm.cache}")
@@ -1157,6 +1199,8 @@ def update_cache(
     port: str | None = None,
     password: str | None = None,
     supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+    cache_streaming_responses: bool = True,
+    max_response_bytes: int | None = None,
     **kwargs,
 ):
     """
@@ -1182,6 +1226,8 @@ def update_cache(
         port=port,
         password=password,
         supported_call_types=supported_call_types,
+        cache_streaming_responses=cache_streaming_responses,
+        max_response_bytes=max_response_bytes,
         **kwargs,
     )
     print_verbose(f"LiteLLM: Cache Updated, litellm.cache={litellm.cache}")

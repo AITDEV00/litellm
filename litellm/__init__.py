@@ -207,8 +207,8 @@ _async_success_callback: List[Union[str, Callable[..., object], "CustomLogger"]]
 _async_failure_callback: List[Union[str, Callable[..., object], "CustomLogger"]] = (  # CustomLogger is lazy-loaded
     []
 )  # internal variable - async custom callbacks are routed here.
-pre_call_rules: List[Callable] = []
-post_call_rules: List[Callable] = []
+pre_call_rules: List[Callable[..., object]] = []
+post_call_rules: List[Callable[..., object]] = []
 turn_off_message_logging: Optional[bool] = False
 standard_logging_payload_excluded_fields: Optional[List[str]] = (
     None  # Fields to exclude from StandardLoggingPayload before callbacks receive it

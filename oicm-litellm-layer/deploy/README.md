@@ -139,7 +139,14 @@ streaming and oversized bodies: `cache_streaming_responses: false`,
 `max_response_bytes: 65536`, and `max_connections: 128` per worker. The
 streaming handler checks the cache predicate before making the deep copy or
 scheduling the cache write, so disabled streaming cache no longer pays that copy
-per stream.
+per stream. Skipped writes are exposed as
+`litellm_cache_writes_skipped_total{reason}` (`streaming_disabled` or
+`max_response_bytes`).
+
+Auth user lookups coalesce concurrent misses and back off per user for one second
+after a transient DB failure; budget-lookup failure warnings are throttled to one
+per entity every 30 seconds. HTB skips its post-call token-counter Redis writes
+when the model has no TPM configured.
 
 The Redis StatefulSet manifest raises `maxmemory` to 4gb, sets `timeout 0` so the
 server does not close idle clients, raises the AOF rewrite minimum to 512mb,
@@ -226,7 +233,7 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
 | mc | `minio/mc` | `sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd` |
 
-The base gateway deployment names `litellm-src:litellm_stability-perf-research-dev` **without** a
+The base gateway deployment names the mutable dev channel tag `litellm-src:jya0-v1.108.34-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild
 overwrites it, so applying base by itself can silently run a different image than
 prod intended. The prod overlay overrides it with the digest above.

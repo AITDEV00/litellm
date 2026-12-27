@@ -3129,6 +3129,12 @@ def _content_chunk(content: str) -> ModelResponseStream:
     return _stream_chunk([StreamingChoices(index=0, delta=Delta(content=content, role="assistant"))])
 
 
+def _cache_write_skip_count(reason: str) -> float:
+    from prometheus_client import REGISTRY
+
+    return REGISTRY.get_sample_value("litellm_cache_writes_skipped_total", {"reason": reason}) or 0.0
+
+
 @pytest.mark.asyncio
 async def test_async_cache_write_skips_response_over_max_response_bytes() -> None:
     cache: Final = setup_cache()
@@ -3137,6 +3143,7 @@ async def test_async_cache_write_skips_response_over_max_response_bytes() -> Non
     handler = LLMCachingHandler(
         original_function=litellm.acompletion, request_kwargs=kwargs, start_time=_FIXED_START
     )
+    skipped_before: Final = _cache_write_skip_count("max_response_bytes")
 
     await handler.async_set_cache(
         result=chat_completion_response,
@@ -3146,6 +3153,7 @@ async def test_async_cache_write_skips_response_over_max_response_bytes() -> Non
     await asyncio.gather(*_PENDING_CACHE_WRITES)
 
     assert litellm.cache.get_cache(**kwargs) is None
+    assert _cache_write_skip_count("max_response_bytes") == skipped_before + 1
 
 
 def test_streaming_response_cache_is_skipped_when_disabled() -> None:
@@ -3155,9 +3163,11 @@ def test_streaming_response_cache_is_skipped_when_disabled() -> None:
     handler = LLMCachingHandler(
         original_function=litellm.acompletion, request_kwargs=kwargs, start_time=_FIXED_START
     )
+    skipped_before: Final = _cache_write_skip_count("streaming_disabled")
 
     assert handler.should_store_result_in_cache(original_function=litellm.acompletion, kwargs=kwargs) is False
     assert cache.should_use_cache(**kwargs) is False
+    assert _cache_write_skip_count("streaming_disabled") == skipped_before + 1
 
 
 @pytest.mark.asyncio
