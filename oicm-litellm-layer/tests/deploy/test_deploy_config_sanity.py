@@ -52,7 +52,7 @@ _STATIC_BASELINE_PARAMS: Final = {
         "log_rotation_size": "0",
         "log_truncate_on_rotation": "false",
         "logging_collector": "on",
-        "max_connections": "200",
+        "max_connections": "500",
         "max_replication_slots": "32",
         "max_worker_processes": "32",
         "pg_stat_statements.max": "10000",

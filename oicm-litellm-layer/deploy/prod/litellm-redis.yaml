@@ -21,10 +21,10 @@ data:
 
     dir /data
 
-    maxmemory 512mb
+    maxmemory 4gb
     maxmemory-policy volatile-lru
 
-    timeout 60
+    timeout 0
     tcp-keepalive 60
     tcp-backlog 511
 
@@ -33,9 +33,9 @@ data:
 
     appendonly yes
     appendfsync everysec
-    no-appendfsync-on-rewrite no
+    no-appendfsync-on-rewrite yes
     auto-aof-rewrite-percentage 100
-    auto-aof-rewrite-min-size 64mb
+    auto-aof-rewrite-min-size 512mb
     save ""
 
     lazyfree-lazy-eviction yes
@@ -136,8 +136,8 @@ spec:
               cpu: 200m
               memory: 512Mi
             limits:
-              cpu: "1"
-              memory: 2Gi
+              cpu: "2"
+              memory: 8Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

@@ -40,6 +40,10 @@ spec:
             - "--run_granian"
             - "--num_workers"
             - "4"
+            - "--granian_backlog"
+            - "512"
+            - "--granian_backpressure"
+            - "64"
             - "--use_v2_migration_resolver"
           env:
             # Dev has its own master key and salt key Secrets (suffixed -dev by

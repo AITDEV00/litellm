@@ -201,11 +201,28 @@ def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], d
     for docs, name in ((prod, "litellm-config"), (dev, "litellm-config-dev")):
         config = yaml.safe_load(docs[f"ConfigMap/{name}"]["data"]["config.yaml"])
         general = config["general_settings"]
+        cache_params = config["litellm_settings"]["cache_params"]
         assert general["max_request_size_mb"] == 16
         assert general["proxy_batch_write_at"] == 30
         assert general["enable_drain_endpoint"] is True
-        assert "max_in_flight_requests_per_worker" not in general
+        assert general["max_in_flight_requests_per_worker"] == 32
+        assert general["max_queued_requests_per_worker"] == 0
+        assert general["admission_queue_timeout_seconds"] == 0.2
+        assert general["model_max_parallel_requests"] == {"Qwen/Qwen4-35B-A3B-SUPER-HOT": 64}
+        assert general["database_connection_pool_limit"] == 6
+        assert general["user_api_key_cache_max_size"] == 5000
+        assert cache_params["max_connections"] == 128
+        assert cache_params["cache_streaming_responses"] is False
+        assert cache_params["max_response_bytes"] == 65536
+        retry_policy = config["router_settings"]["retry_policy"]
+        assert retry_policy["RateLimitErrorRetries"] == 0
+        assert retry_policy["ServiceUnavailableErrorRetries"] == 1
         assert "spend_logs_metadata_fields" not in general
+
+    for docs, name in ((prod, "litellm-proxy"), (dev, "litellm-proxy-dev")):
+        command = first_container(docs[f"Deployment/{name}"])["command"]
+        assert command[command.index("--granian_backlog") + 1] == "512"
+        assert command[command.index("--granian_backpressure") + 1] == "64"
 
 
 def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: dict[str, dict]) -> None:

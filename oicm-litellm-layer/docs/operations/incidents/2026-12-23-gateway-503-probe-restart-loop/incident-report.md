@@ -334,6 +334,21 @@ The four pending prod migrations were proved against the production database as 
 - Inside `BEGIN`/`ROLLBACK` on prod, all four migrations (`20261223120000_spend_view_model_rollup`, `20261224090000_add_spend_update_ledger`, `20261224130000_spend_view_model_rollup_replace`, `20261224131000_add_spend_update_ledger_committed_at_index`) ran without error. Within that transaction, `LiteLLM_SpendUpdateLedger` and its committed-at index existed, all seven views were owned by `current_user`, `Last30dModelsBySpend` read `LiteLLM_DailyModelUsage`, and `DailyTagSpend` had its four-column contract. The rollback left prod unchanged: ledger table absent, no `202612*` history rows, and `Last30dModelsBySpend` still on the old definition.
 - A disposable `postgres:16-alpine` run of the real-Postgres spend-view, ownership-repair, ledger, and default-grant suites passed `49 passed` after fixing the ledger prune test to execute its server-side prepared statement with a literal text timestamp.
 
+## 8.5 Gateway overload hardening (2026-12-27, prepared, prod on hold)
+
+The 2026-12-27 restart capture showed the remaining prod failure mode was load, not the earlier probe bug. An unconfigured streaming key drove one vLLM model (`Qwen/Qwen4-35B-A3B-SUPER-HOT`) to 3,000 to 4,000 in-flight requests. Per-pod CPU saturated the 4-core limit, the event loop could not answer liveness, and kubelet killed every pod at the graceful shutdown limit. The load was amplified by per-stream response-cache deep copies and writes into a 512 MB Redis with `timeout 60` and frequent AOF rewrites, concurrent auth and budget lookups with no single-flight, and a Postgres connection budget that allowed 240 connections against 197 usable
+
+The hardening changes prepared in the tree are:
+
+- admission control at 32 in-flight requests per worker with zero queue and a 0.2s timeout, plus Granian `--granian_backlog 512` and `--granian_backpressure 64`
+- a global model-group concurrency cap through `general_settings.model_max_parallel_requests`, currently 64 for Qwen4, using the existing v3 Redis slot gauge and its success, failure, and disconnect releases
+- a response cache policy that skips streaming and responses over 64 KB, with the streaming handler avoiding the deep cache copy and cache task when the predicate is false
+- a smaller Redis pool per worker (128), Redis `maxmemory 4gb` with `timeout 0` and a 512 MB AOF rewrite minimum, and idle-close classification that does not trip the circuit breaker
+- single-flight coalescing for concurrent `get_user_object` cache-miss loads, `database_connection_pool_limit: 6`, `user_api_key_cache_max_size: 5000`, and reduced retry amplification on 429/503 responses
+- streaming hot-path changes that append response text into a parts list, avoid eager verbose string formatting, skip empty `post_call_rules`, and skip cache copies when caching is ineligible
+
+No prod manifest apply, image rollout, scaling, Redis or Postgres change, or DOCPARSE key restore was run. Prod remains on the `jya0-v1.108.33-prod` image with its current replica count until the user approves the rollout. Remaining pre-rollout gates are a rebuilt image with an end-to-end dev streaming benchmark, applying the static Postgres `max_connections=500` change in a planned restart window, and restoring the DOCPARSE key with explicit RPM, TPM, and concurrency limits
+
 ## 9. Key references
 
 - Gateway manifests: `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml`, `deploy/overlays/{dev,prod}/gateway/{deployment.yaml,config.yaml}`, `deploy/base/gateway/config/litellm-config.yaml`, `deploy/prod/litellm-postgres-cluster.yaml`.

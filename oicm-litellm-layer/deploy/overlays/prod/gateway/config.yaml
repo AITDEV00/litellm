@@ -16,8 +16,10 @@ data:
         type: redis
         ttl: 3600
         default_in_memory_ttl: 60
-        max_connections: 500
+        max_connections: 128
         socket_timeout: 10.0
+        cache_streaming_responses: false
+        max_response_bytes: 65536
       enable_redis_auth_cache: true
       callbacks:
         - litellm_hooks.vllm_param_injector.vllm_param_injector
@@ -48,9 +50,9 @@ data:
       deployment_affinity_ttl_seconds: 86400
       retry_policy:
         InternalServerErrorRetries: 3
-        ServiceUnavailableErrorRetries: 3
+        ServiceUnavailableErrorRetries: 1
         TimeoutErrorRetries: 2
-        RateLimitErrorRetries: 2
+        RateLimitErrorRetries: 0
         AuthenticationErrorRetries: 0
         BadRequestErrorRetries: 0
         ContentPolicyViolationErrorRetries: 0
@@ -69,6 +71,13 @@ data:
       allow_requests_on_db_unavailable: true
       cancel_on_disconnect: true
       max_request_size_mb: 16
+      database_connection_pool_limit: 6
+      max_in_flight_requests_per_worker: 32
+      max_queued_requests_per_worker: 0
+      admission_queue_timeout_seconds: 0.2
+      model_max_parallel_requests:
+        "Qwen/Qwen4-35B-A3B-SUPER-HOT": 64
+      user_api_key_cache_max_size: 5000
       proxy_batch_write_at: 30
       enable_drain_endpoint: true
       # Enterprise Entra JWT bearer auth. JWT_AUDIENCE and JWT_ISSUER are

@@ -207,6 +207,10 @@ spec:
             # for the pod's lifetime.
             - "--granian_workers_lifetime"
             - "43200"
+            - "--granian_backlog"
+            - "512"
+            - "--granian_backpressure"
+            - "64"
             - "--use_v2_migration_resolver"
           lifecycle:
             preStop:

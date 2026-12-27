@@ -118,6 +118,60 @@ not the scrape target. Port 4001 is cluster-internal and unauthenticated. It mus
 stay off ingress; do not add it to any Ingress backend or expose it outside the
 cluster.
 
+### Gateway overload controls and cache policy
+
+Under overload the gateway admits at most `max_in_flight_requests_per_worker: 32`
+per worker and queues 0 requests (`max_queued_requests_per_worker: 0`), so excess
+requests get an immediate 503 with `Retry-After` instead of waiting behind a
+growing backlog. Granian's own queue is bounded by `--granian_backlog 512` and
+`--granian_backpressure 64`. Health and metrics paths stay exempt.
+
+`general_settings.model_max_parallel_requests` caps a model group across every
+worker and replica. The v3 limiter turns the entry into a `model` descriptor
+backed by the existing Redis concurrency gauge, resolves the requested name and
+its canonical model group, and releases the slot on success, failure, and client
+disconnect. The current cap is `Qwen/Qwen4-35B-A3B-SUPER-HOT: 64`; key it by the
+canonical model group name. Set that model's RPM/TPM row separately when HTB
+priority sharing is required.
+
+Response caching keeps small deterministic non-streaming responses and skips
+streaming and oversized bodies: `cache_streaming_responses: false`,
+`max_response_bytes: 65536`, and `max_connections: 128` per worker. The
+streaming handler checks the cache predicate before making the deep copy or
+scheduling the cache write, so disabled streaming cache no longer pays that copy
+per stream.
+
+The Redis StatefulSet manifest raises `maxmemory` to 4gb, sets `timeout 0` so the
+server does not close idle clients, raises the AOF rewrite minimum to 512mb,
+disables fsync during rewrite, and allows 2 CPU / 8Gi. The Postgres manifest
+raises `max_connections` from 200 to 500. That is a static parameter, so it waits
+for the planned restart and backup window and is not part of the gateway overlay.
+
+Connection budget: `database_connection_pool_limit: 6` keeps each worker's
+Prisma pool to loopback PgBouncer at 6, or 24 client connections per four-worker
+pod. PgBouncer's `max_db_connections=20` caps upstream connections to Postgres at
+20 per pod, so 6 pods use at most 120 and a maxSurge rollout of 7 pods uses at
+most 140, well under the 500 ceiling.
+
+| Capacity item | Value |
+|---|---|
+| Gateway replicas | 6 (base Deployment) |
+| Granian workers per replica | 4 |
+| Gateway CPU / memory per replica | request 500m / 2Gi, limit 4 / 16Gi |
+| Admission limit | 32 in flight per worker, 0 queue, 0.2s timeout |
+| Per-replica in-flight ceiling | 128 |
+| Fleet in-flight ceiling at 6 replicas | 768 |
+| Hot model concurrency cap | 64 across all replicas |
+| Redis client pool per worker | 128 |
+| Prisma pool per worker | 6 |
+| PgBouncer upstream connections per pod | 20 |
+| Postgres `max_connections` (manifest) | 500 |
+
+Each pod also runs the collector sidecar at request 500m / 1Gi, limit 1 / 2Gi.
+The production image, replica count, Redis config, and Postgres static parameter
+change require the guarded prod rollout and the user's explicit approval before
+they reach the cluster.
+
 ### What the prod overlay manages (21 objects)
 
 ```
