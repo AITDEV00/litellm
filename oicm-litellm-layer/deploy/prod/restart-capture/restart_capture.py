@@ -26,6 +26,8 @@ import boto3
 import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from requests import PreparedRequest
+from requests.auth import AuthBase
 
 NAMESPACE: Final = os.getenv("CAPTURE_NAMESPACE", "adeo-litellm")
 LABEL_SELECTOR: Final = os.getenv("CAPTURE_LABEL_SELECTOR", "app=litellm-proxy")
@@ -75,11 +77,20 @@ def utc_now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
+class _ProjectedServiceAccountToken(AuthBase):
+    def __init__(self, token_path: Path) -> None:
+        self._token_path = token_path
+
+    def __call__(self, request: PreparedRequest) -> PreparedRequest:
+        request.headers["Authorization"] = "Bearer " + self._token_path.read_text().strip()
+        return request
+
+
 def k8s_session() -> requests.Session:
     session = requests.Session()
     service_account_dir = Path("/var/run/secrets/kubernetes.io/serviceaccount")
     session.verify = str(service_account_dir / "ca.crt")
-    session.headers["Authorization"] = "Bearer " + (service_account_dir / "token").read_text().strip()
+    session.auth = _ProjectedServiceAccountToken(service_account_dir / "token")
     return session
 
 
