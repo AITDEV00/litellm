@@ -1,10 +1,10 @@
 # Deploy folder: what is here, and the state it describes
 
 State described by these manifests: the 2026-12-21 baseline (broker, sidecar,
-controller) plus the jya0-v1.108.33 gateway pinned for prod. The dev cluster
-still runs its dev-channel image; prod runs the jya0-v1.108.33-prod digest with
-the collector sidecar. This file records what the manifests say, how they are
-applied, and the parts that are not obvious from reading them.
+controller) plus the jya0-v1.108.34 gateway prepared for prod. The dev cluster
+runs its dev-channel image; live prod still runs the jya0-v1.108.33-prod digest
+until the prepared rollout is approved. This file records what the manifests say,
+how they are applied, and the parts that are not obvious from reading them.
 When live and these files disagree, live wins and one of them is wrong; find out
 which before changing anything.
 
@@ -237,7 +237,7 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 
 | Component | Repo / tag | Digest |
 | --------- | ---------- | ------ |
-| gateway | `litellm-src:jya0-v1.108.33-prod` | `sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6` |
+| gateway | `litellm-src:jya0-v1.108.34-prod` | `sha256:9a03b6067c8476b7b386357af1307e0c1698f6f876d26584e306fcd31bb20ce3` |
 | broker | `litellm-mcp-broker:jya0-v1.108.33-prod` | `sha256:bde15dd8b1ee74a35823277562abd4d76da898a1d205141cf38d80bd4a6c6e2f` |
 | sidecar | `mcp-source-link-worker:jya0-v1.108.33-prod` | `sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c` |
 | controller | `oicm-discovery-controller:0.1.0-20261221-2cfe99e` | `sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c` |
@@ -253,7 +253,7 @@ Verify what is running rather than trusting these lines:
 
 ```bash
 kubectl -n adeo-litellm get deploy -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[*].image}{"\n"}{end}'
-skopeo inspect --tls-verify=false docker://registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.33-prod
+skopeo inspect --tls-verify=false docker://registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.34-prod
 ```
 
 ## The broker and the gateway must share one database
