@@ -118,41 +118,9 @@ def record_cache_write_skip(reason: Literal["streaming_disabled", "max_response_
     counter.labels(reason=reason).inc()
 
 
-def _update_hasher_with_string_repr(hasher: _BytesHasher, value: str) -> None:
-    quote: Final = "'" if "'" not in value or '"' in value else '"'
-    hasher.update(quote.encode("ascii"))
-    if value.isascii() and value.isprintable() and quote not in value and "\\" not in value:
-        for offset in range(0, len(value), 8192):
-            hasher.update(value[offset : offset + 8192].encode("ascii"))
-    else:
-        for char in value:
-            codepoint = ord(char)
-            if char in ("\\", quote):
-                hasher.update(b"\\")
-                hasher.update(char.encode("utf-8"))
-            elif char == "\n":
-                hasher.update(b"\\n")
-            elif char == "\r":
-                hasher.update(b"\\r")
-            elif char == "\t":
-                hasher.update(b"\\t")
-            elif codepoint < 0x20 or codepoint == 0x7F:
-                hasher.update(f"\\x{codepoint:02x}".encode("ascii"))
-            elif not char.isprintable():
-                if codepoint < 0x100:
-                    hasher.update(f"\\x{codepoint:02x}".encode("ascii"))
-                elif codepoint < 0x10000:
-                    hasher.update(f"\\u{codepoint:04x}".encode("ascii"))
-                else:
-                    hasher.update(f"\\U{codepoint:08x}".encode("ascii"))
-            else:
-                hasher.update(char.encode("utf-8"))
-    hasher.update(quote.encode("ascii"))
-
-
 def _update_hasher_with_python_repr(hasher: _BytesHasher, value: object, *, top_level: bool = False) -> None:
     if isinstance(value, str):
-        _update_hasher_with_string_repr(hasher, value)
+        hasher.update(repr(value).encode("utf-8"))
     elif isinstance(value, list):
         hasher.update(b"[")
         for index, item in enumerate(value):

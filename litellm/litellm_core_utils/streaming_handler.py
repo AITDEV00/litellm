@@ -1041,10 +1041,7 @@ class CustomStreamWrapper:
         if first_choice_claimed:
             model_response.choices[0].delta["role"] = "assistant"
         elif hasattr(model_response.choices[0].delta, "role"):
-            _initial_delta: Final = model_response.choices[0].delta.model_dump()
-
-            _initial_delta.pop("role", None)
-            model_response.choices[0].delta = Delta(**_initial_delta)
+            model_response.choices[0].delta = model_response.choices[0].delta.model_copy(update={"role": None})
         return model_response
 
     def _claim_role_for_choice(self, choice_index: int | None) -> bool:
@@ -1145,7 +1142,13 @@ class CustomStreamWrapper:
                         choices: Final = []
                         for choice in original_chunk.choices:
                             try:
-                                if isinstance(choice, BaseModel):
+                                if isinstance(choice, StreamingChoices):
+                                    choices.append(
+                                        choice.model_copy(
+                                            update={"finish_reason": None, "delta": choice.delta.model_copy()},
+                                        )
+                                    )
+                                elif isinstance(choice, BaseModel):
                                     choice_json = choice.model_dump()
                                     choice_json.pop(
                                         "finish_reason", None

@@ -13,6 +13,7 @@ import re
 import secrets
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final, NamedTuple, Protocol, Union, cast
 
@@ -68,6 +69,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     can_team_access_model,
     check_end_user_budget,
     common_checks,
+    copy_user_api_key_auth_for_cache,
     delete_cache_key_object,
     get_end_user_object,
     get_jwt_key_mapping_object,
@@ -2109,15 +2111,131 @@ def _team_fields_newer_than_key(key: UserAPIKeyAuth, team: LiteLLM_TeamTableCach
     )
 
 
+_PREFLIGHT_RATE_LIMIT_FIELDS: Final = (
+    "rpm_limit",
+    "tpm_limit",
+    "max_parallel_requests",
+    "user_rpm_limit",
+    "user_tpm_limit",
+    "team_rpm_limit",
+    "team_tpm_limit",
+    "team_member_rpm_limit",
+    "team_member_tpm_limit",
+    "end_user_rpm_limit",
+    "end_user_tpm_limit",
+    "organization_rpm_limit",
+    "organization_tpm_limit",
+    "agent_id",
+    "invoked_agent_id",
+)
+_PREFLIGHT_KEY_STATE_ATTR: Final = "litellm_preflight_cached_key"
+_REQUEST_TEAM_MEMO_STATE_ATTR: Final = "litellm_request_team_memo"
+
+
+@dataclass(frozen=True, slots=True)
+class _PreflightKeyState:
+    hashed_token: str
+    key: UserAPIKeyAuth
+
+
+@dataclass(frozen=True, slots=True)
+class _TeamMemoEntry:
+    team_id: str
+    team: LiteLLM_TeamTableCachedObj
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestTeamMemo:
+    entries: tuple[_TeamMemoEntry, ...]
+
+
+def _has_preflight_rate_limit_fields(key: UserAPIKeyAuth) -> bool:
+    return any(getattr(key, field, None) is not None for field in _PREFLIGHT_RATE_LIMIT_FIELDS)
+
+
+def _request_state_value(request: Request, attr: str) -> object:
+    return getattr(request.state, attr, None)
+
+
+def _remember_preflight_key(request: Request, hashed_token: str, key: UserAPIKeyAuth) -> None:
+    setattr(request.state, _PREFLIGHT_KEY_STATE_ATTR, _PreflightKeyState(hashed_token=hashed_token, key=key))
+
+
+def _preflight_key_for(request: Request | None, hashed_token: str) -> UserAPIKeyAuth | None:
+    if request is None:
+        return None
+    stored: Final = _request_state_value(request, _PREFLIGHT_KEY_STATE_ATTR)
+    if isinstance(stored, _PreflightKeyState) and stored.hashed_token == hashed_token:
+        return stored.key
+    return None
+
+
+def _request_team_memo_get(request: Request | None, team_id: str) -> LiteLLM_TeamTableCachedObj | None:
+    if request is None:
+        return None
+    stored: Final = _request_state_value(request, _REQUEST_TEAM_MEMO_STATE_ATTR)
+    if not isinstance(stored, _RequestTeamMemo):
+        return None
+    for entry in stored.entries:
+        if entry.team_id == team_id:
+            return entry.team
+    return None
+
+
+def _request_team_memo_put(request: Request | None, team_id: str, team: LiteLLM_TeamTableCachedObj) -> None:
+    if request is None:
+        return
+    stored: Final = _request_state_value(request, _REQUEST_TEAM_MEMO_STATE_ATTR)
+    entries: Final = stored.entries if isinstance(stored, _RequestTeamMemo) else ()
+    setattr(
+        request.state,
+        _REQUEST_TEAM_MEMO_STATE_ATTR,
+        _RequestTeamMemo(entries=(*entries, _TeamMemoEntry(team_id=team_id, team=team))),
+    )
+
+
+async def _get_team_object_for_request(
+    request: Request | None,
+    team_id: str,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging | None,
+    *,
+    check_cache_only: bool | None = None,
+) -> LiteLLM_TeamTableCachedObj:
+    memoized: Final = _request_team_memo_get(request, team_id)
+    if memoized is not None:
+        return memoized
+    team: Final = await get_team_object(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        check_cache_only=check_cache_only,
+    )
+    _request_team_memo_put(request, team_id, team)
+    return team
+
+
 async def _cached_team_fields_for_key(
-    key: UserAPIKeyAuth, user_api_key_cache: UserApiKeyCache, parent_otel_span: Span | None
+    key: UserAPIKeyAuth,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    request: Request | None = None,
 ) -> Mapping[str, object] | None:
     if key.team_id is None or key.team_id == UI_TEAM_ID:
         return MappingProxyType({})
     try:
+        memoized_team: Final = _request_team_memo_get(request, key.team_id)
+        if memoized_team is not None:
+            return _team_fields_newer_than_key(key, memoized_team)
         team: Final = await get_team_object_from_cache(
             key=f"team_id:{key.team_id}", user_api_key_cache=user_api_key_cache, parent_otel_span=parent_otel_span
         )
+        if team is not None:
+            _request_team_memo_put(request, key.team_id, team)
         return None if team is None else _team_fields_newer_than_key(key, team)
     except Exception:  # noqa: BLE001  # an unreadable team entry is treated like a team cache miss
         return None
@@ -2170,6 +2288,7 @@ async def _reject_from_headers_before_reading_body(
         )
     except Exception:  # noqa: BLE001  # any cache miss defers to the full auth path below
         return
+    _remember_preflight_key(request, hashed_token, cached_key)
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
     if cached_key.blocked is True:
         request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))
@@ -2193,10 +2312,15 @@ async def _reject_from_headers_before_reading_body(
         return
     if _is_unbilled_route(route) or _is_bodyless_get(request):
         return
+    has_team_scope: Final = cached_key.team_id is not None and cached_key.team_id != UI_TEAM_ID
+    if not has_team_scope and not _has_preflight_rate_limit_fields(cached_key):
+        return
     limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
     if not isinstance(limiter, PROXY_MaxParallelRequestsHandler_v3):
         return
-    team_fields: Final = await _cached_team_fields_for_key(cached_key, user_api_key_cache, parent_otel_span)
+    team_fields: Final = await _cached_team_fields_for_key(
+        cached_key, user_api_key_cache, parent_otel_span, request=request
+    )
     rate_limited: Final = cached_key.model_copy(
         update={
             **(team_fields or {}),
@@ -2205,6 +2329,8 @@ async def _reject_from_headers_before_reading_body(
             "request_route": normalize_request_route(route),
         }
     )
+    if not _has_preflight_rate_limit_fields(rate_limited):
+        return
     try:
         await limiter.raise_if_over_limit_before_body(rate_limited)
     except HTTPException as rejection:
@@ -2909,16 +3035,21 @@ async def user_api_key_auth_builder(
         if valid_token is None:
             ## Check CACHE
             try:
-                with tracer.trace("litellm.proxy.auth.get_key_object_check_cache"):
-                    valid_token = IdentityStore.key_from_principal(
-                        await IdentityStore(
-                            prisma_client,
-                            user_api_key_cache,
-                            parent_otel_span=parent_otel_span,
-                            proxy_logging_obj=proxy_logging_obj,
-                            check_cache_only=True,
-                        ).resolve(hashed_token=hash_token(api_key))
-                    )
+                hashed_api_key: Final = hash_token(api_key)
+                preflight_key: Final = _preflight_key_for(request, hashed_api_key)
+                if preflight_key is not None:
+                    valid_token = copy_user_api_key_auth_for_cache(user_api_key_obj=preflight_key)
+                else:
+                    with tracer.trace("litellm.proxy.auth.get_key_object_check_cache"):
+                        valid_token = IdentityStore.key_from_principal(
+                            await IdentityStore(
+                                prisma_client,
+                                user_api_key_cache,
+                                parent_otel_span=parent_otel_span,
+                                proxy_logging_obj=proxy_logging_obj,
+                                check_cache_only=True,
+                            ).resolve(hashed_token=hashed_api_key)
+                        )
                 # Key-cache entries are written only after the proxy validated a
                 # virtual key or the master key, but via_virtual_key is exclude=True
                 # so serialization drops it; restore it at this trusted boundary.
@@ -2994,7 +3125,8 @@ async def user_api_key_auth_builder(
         ):
             ## UPDATE TEAM VALUES BASED ON CACHED TEAM OBJECT - allows `/team/update` values to work for cached token
             try:
-                team_obj: Final[LiteLLM_TeamTableCachedObj] = await get_team_object(
+                team_obj: Final[LiteLLM_TeamTableCachedObj] = await _get_team_object_for_request(
+                    request=request,
                     team_id=valid_token.team_id,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
@@ -3440,7 +3572,8 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
                 if valid_token.team_id == UI_TEAM_ID:
                     raise TeamNotFoundError(team_id=UI_TEAM_ID)
                 with tracer.trace("litellm.proxy.auth.get_team_object"):
-                    _team_obj = await get_team_object(
+                    _team_obj = await _get_team_object_for_request(
+                        request=request,
                         team_id=valid_token.team_id,
                         prisma_client=prisma_client,
                         user_api_key_cache=user_api_key_cache,
@@ -3873,7 +4006,8 @@ async def run_centralized_common_checks(
         fetch_coros.append(
             _safe_fetch(
                 "team",
-                get_team_object(
+                _get_team_object_for_request(
+                    request=request,
                     team_id=user_api_key_auth_obj.team_id,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,

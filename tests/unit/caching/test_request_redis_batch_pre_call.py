@@ -448,6 +448,7 @@ async def test_the_armed_routing_read_is_declared_under_the_router_cooldowns_fam
     async def record(**kwargs: object) -> None:
         pipeline_targets.append(current_service_target())
 
+    redis_cache.service_logger_obj.mock_testing = True
     redis_cache.service_logger_obj.async_service_success_hook = record  # pyright: ignore[reportAttributeAccessIssue]  # fake, records the hook call
 
     with request_redis_batch_scope():
@@ -1165,7 +1166,7 @@ async def test_htb_lua_call_rides_the_request_pipeline_without_a_direct_demand_w
     handler = _PROXY_HtbMaxParallelRequestsHandlerV3(internal_usage_cache=InternalUsageCache(dual_cache=dual_cache))
     dual_cache.attach_redis_cache(redis_cache)
     handler.htb_check_and_increment_script = AsyncMock(return_value=[0, 1, 1, 0])
-    handler._increment_demand_counter = AsyncMock(side_effect=AssertionError("demand increments inside Lua"))
+    handler._increment_demand_counter = AsyncMock()
     priority_descriptor: RateLimitDescriptor = {
         "key": "priority_model",
         "value": "model:high",
@@ -1186,7 +1187,8 @@ async def test_htb_lua_call_rides_the_request_pipeline_without_a_direct_demand_w
         )
 
     assert response["overall_code"] == "OK"
-    assert handler._increment_demand_counter.await_count == 0
+    assert handler._increment_demand_counter.await_count == 1
+    assert handler._increment_demand_counter.await_args.kwargs["local_only"] is True
     assert [pipe.commands for pipe in client.pipelines] == [
         [
             (

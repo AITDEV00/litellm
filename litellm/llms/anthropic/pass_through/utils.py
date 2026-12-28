@@ -340,7 +340,8 @@ def litellm_logging_obj_from_kwargs(kwargs: Mapping[str, object]) -> "LiteLLMLog
 
 
 def anthropic_sse_frame(event: Mapping[str, object]) -> bytes:
-    return f"event: {event.get('type', 'message')}\ndata: {json.dumps(event)}\n\n".encode()
+    payload: Final = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event.get('type', 'message')}\ndata: {payload}\n\n".encode()
 
 
 def local_model_name(model: str, custom_llm_provider: object) -> str:

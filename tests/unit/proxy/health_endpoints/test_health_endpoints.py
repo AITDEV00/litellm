@@ -1861,12 +1861,18 @@ def test_health_backlog_includes_admission_control_stats(proxy_client):
     response = proxy_client.get("/health/backlog")
 
     assert response.status_code == 200, response.text
-    assert set(response.json()) == {
+    payload: Final = response.json()
+    assert set(payload) == {
+        "scope",
+        "worker_pid",
         "in_flight_requests",
         "admitted_requests",
         "queued_requests",
         "rejected_requests",
     }
+    assert payload["scope"] == "worker"
+    assert isinstance(payload["worker_pid"], int) and payload["worker_pid"] > 0
+    assert isinstance(payload["queued_requests"], int) and payload["queued_requests"] >= 0
 
 
 def test_health_readiness(proxy_client):

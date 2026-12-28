@@ -2304,7 +2304,7 @@ async def test_pass_through_request_preserves_caller_streaming_request_field(bod
                 assert captured_hook_data.get("is_streaming_request") == "caller-value"
                 assert captured_hook_data.get("stream") is body_stream
 
-                upstream_json = async_client.build_request.call_args.kwargs["json"]
+                upstream_json = json.loads(async_client.build_request.call_args.kwargs["content"])
                 assert upstream_json["is_streaming_request"] == "caller-value"
                 assert "litellm_server_streaming_classification" not in upstream_json
                 assert upstream_json["contents"] == request_body["contents"]
@@ -2363,7 +2363,7 @@ async def test_streaming_pass_through_drops_marker_after_hook_rebuilds_body_from
                     user_api_key_dict=MagicMock(team_id=None),
                 )
 
-                upstream_json = async_client.build_request.call_args.kwargs["json"]
+                upstream_json = json.loads(async_client.build_request.call_args.kwargs["content"])
                 assert upstream_json == request_body, upstream_json
 
 
@@ -10778,5 +10778,63 @@ async def test_build_json_request_streams_a_large_body_and_preserves_payload() -
     assert retry_response.status_code == 200
     assert transport.headers is not None
     assert transport.headers.get("content-type") == "application/json"
+    assert len(transport.bodies) == 2
+    assert all(json.loads(sent_body) == body for sent_body in transport.bodies)
+
+
+@pytest.mark.asyncio
+async def test_build_json_request_small_body_uses_serialized_content_and_replays() -> None:
+    body: Final = {"model": "gpt-5-mini", "messages": [{"role": "user", "content": "hello"}]}
+    transport: Final = _CapturingAsyncTransport()
+    async with httpx.AsyncClient(transport=transport) as client:
+        request, replay = HttpPassThroughEndpointHelpers.build_json_request(
+            client,
+            method="POST",
+            url=httpx.URL("http://upstream.test/v1/chat/completions"),
+            headers={"content-type": "application/json", "content-length": "999999"},
+            requested_query_params=None,
+            body=body,
+        )
+        assert replay is None
+        assert request.headers["content-length"] == str(len(request.content))
+        first = await client.send(request)
+        second = await client.send(request)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert transport.headers is not None
+    assert transport.headers.get("content-type") == "application/json"
+    assert len(transport.bodies) == 2
+    assert all(json.loads(sent_body) == body for sent_body in transport.bodies)
+
+
+@pytest.mark.asyncio
+async def test_build_json_request_without_spool_replays_large_body_through_reiterable_stream() -> None:
+    from litellm.proxy.common_utils.request_body_stream import (
+        INLINE_REPLAY_THRESHOLD_BYTES,
+        ReiterableJSONBody,
+    )
+
+    body: Final = {
+        "model": "gpt-5-mini",
+        "messages": [{"role": "user", "content": "x" * (INLINE_REPLAY_THRESHOLD_BYTES + 1)}],
+    }
+    transport: Final = _CapturingAsyncTransport()
+    async with httpx.AsyncClient(transport=transport) as client:
+        request, replay = HttpPassThroughEndpointHelpers.build_json_request(
+            client,
+            method="POST",
+            url=httpx.URL("http://upstream.test/v1/chat/completions"),
+            headers={"content-type": "application/json"},
+            requested_query_params=None,
+            body=body,
+            spool_replay=False,
+        )
+        assert isinstance(replay, ReiterableJSONBody)
+        first = await client.send(request)
+        second = await client.send(request)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
     assert len(transport.bodies) == 2
     assert all(json.loads(sent_body) == body for sent_body in transport.bodies)

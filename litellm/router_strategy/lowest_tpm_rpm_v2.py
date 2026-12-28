@@ -1,11 +1,12 @@
 #### What this does ####
 #   identifies lowest tpm deployment
+import math
 import random
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 
@@ -34,6 +35,30 @@ if TYPE_CHECKING:
     Span = _Span
 else:
     Span = Any
+
+
+def _deployment_limit(deployment: Mapping[str, object], field: Literal["tpm", "rpm"]) -> int | float | None:
+    for container in (deployment, deployment.get("litellm_params"), deployment.get("model_info")):
+        if isinstance(container, Mapping):
+            value = container.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return value
+    return None
+
+
+def _has_finite_deployment_limit(deployment: Mapping[str, object], field: Literal["tpm", "rpm"]) -> bool:
+    limit: Final = _deployment_limit(deployment, field)
+    return limit is not None and math.isfinite(limit)
+
+
+def _count_input_tokens(
+    messages: Sequence[Mapping[str, str]] | None, input: str | Sequence[str] | None
+) -> int:
+    try:
+        text = input if isinstance(input, str) or input is None else list(input)
+        return token_counter(messages=messages, text=text)
+    except Exception:  # noqa: BLE001  # tokenizer failures fall back to zero input tokens
+        return 0
 
 
 class RoutingArgs(LiteLLMPydanticObjectBase):
@@ -114,10 +139,13 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         Raises - RateLimitError if deployment over defined RPM limit
         """
         try:
+            deployment_rpm: Final = _deployment_limit(deployment, "rpm")
+            if deployment_rpm is None or not math.isfinite(deployment_rpm):
+                return deployment
+
             # ------------
             # Setup values
             # ------------
-
             dt: Final = get_utc_datetime()
             current_minute: Final = dt.strftime("%H-%M")
             model_id: Final = deployment.get("model_info", {}).get("id")
@@ -125,16 +153,6 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             rpm_key: Final = f"{model_id}:{deployment_name}:rpm:{current_minute}"
 
             local_result: Final = self.router_cache.get_cache(key=rpm_key, local_only=True)  # check local result first
-
-            deployment_rpm = None
-            if deployment_rpm is None:
-                deployment_rpm = deployment.get("rpm")
-            if deployment_rpm is None:
-                deployment_rpm = deployment.get("litellm_params", {}).get("rpm")
-            if deployment_rpm is None:
-                deployment_rpm = deployment.get("model_info", {}).get("rpm")
-            if deployment_rpm is None:
-                deployment_rpm = float("inf")
 
             if local_result is not None and local_result >= deployment_rpm:
                 raise litellm.RateLimitError(
@@ -194,6 +212,10 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         Raises - RateLimitError if deployment over defined RPM limit
         """
         try:
+            deployment_rpm: Final = _deployment_limit(deployment, "rpm")
+            if deployment_rpm is None or not math.isfinite(deployment_rpm):
+                return deployment
+
             # ------------
             # Setup values
             # ------------
@@ -207,15 +229,6 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
                 key=rpm_key, local_only=True
             )  # check local result first
 
-            deployment_rpm = None
-            if deployment_rpm is None:
-                deployment_rpm = deployment.get("rpm")
-            if deployment_rpm is None:
-                deployment_rpm = deployment.get("litellm_params", {}).get("rpm")
-            if deployment_rpm is None:
-                deployment_rpm = deployment.get("model_info", {}).get("rpm")
-            if deployment_rpm is None:
-                deployment_rpm = float("inf")
             if local_result is not None and local_result >= deployment_rpm:
                 raise litellm.RateLimitError(
                     message=f"Deployment over defined rpm limit={deployment_rpm}. current usage={local_result}",
@@ -403,32 +416,18 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             elif item_tpm is None:
                 continue  # skip if unhealthy deployment
 
-            _deployment_tpm = None
-            if _deployment_tpm is None:
-                _deployment_tpm = _deployment.get("tpm")
-            if _deployment_tpm is None:
-                _deployment_tpm = _deployment.get("litellm_params", {}).get("tpm")
-            if _deployment_tpm is None:
-                _deployment_tpm = _deployment.get("model_info", {}).get("tpm")
-            if _deployment_tpm is None:
-                _deployment_tpm = float("inf")
-
-            _deployment_rpm = None
-            if _deployment_rpm is None:
-                _deployment_rpm = _deployment.get("rpm")
-            if _deployment_rpm is None:
-                _deployment_rpm = _deployment.get("litellm_params", {}).get("rpm")
-            if _deployment_rpm is None:
-                _deployment_rpm = _deployment.get("model_info", {}).get("rpm")
-            if _deployment_rpm is None:
-                _deployment_rpm = float("inf")
-            if item_tpm + input_tokens > _deployment_tpm or (
-                (rpm_dict is not None and item in rpm_dict)
+            if (
+                (deployment_tpm := _deployment_limit(_deployment, "tpm")) is not None
+                and item_tpm + input_tokens > deployment_tpm
+            ) or (
+                rpm_dict is not None
+                and item in rpm_dict
                 and rpm_dict[item] is not None
-                and (rpm_dict[item] + 1 >= _deployment_rpm)
+                and (deployment_rpm := _deployment_limit(_deployment, "rpm")) is not None
+                and rpm_dict[item] + 1 >= deployment_rpm
             ):
                 continue
-            elif item_tpm == lowest_tpm:
+            if item_tpm == lowest_tpm:
                 potential_deployments.append(_deployment)
             elif item_tpm < lowest_tpm:
                 lowest_tpm = item_tpm
@@ -461,26 +460,21 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         for idx, key in enumerate(rpm_keys):
             rpm_dict[rpm_keys[idx].split(":")[0]] = rpm_values[idx]
 
-        try:
-            input_tokens = token_counter(messages=messages, text=input)
-        except Exception:
-            input_tokens = 0
+        any_finite_tpm_limit: Final = any(
+            _has_finite_deployment_limit(deployment, "tpm")
+            for deployment in healthy_deployments
+            if isinstance(deployment, Mapping)
+        )
+        input_tokens: Final = _count_input_tokens(messages, input) if any_finite_tpm_limit else 0
         verbose_router_logger.debug("input_tokens=%s", input_tokens)
         # -----------------------
         # Find lowest used model
         # ----------------------
-
-        if tpm_dict is None:  # base case - none of the deployments have been used
-            # initialize a tpm dict with {model_id: 0}
-            tpm_dict = {}
-            for deployment in healthy_deployments:
-                tpm_dict[deployment["model_info"]["id"]] = 0
-        else:
-            for d in healthy_deployments:
-                ## if healthy deployment not yet used
-                tpm_key = d["model_info"]["id"]
-                if tpm_key not in tpm_dict or tpm_dict[tpm_key] is None:
-                    tpm_dict[tpm_key] = 0
+        for deployment in healthy_deployments:
+            ## if healthy deployment not yet used
+            tpm_key = deployment["model_info"]["id"]
+            if tpm_key not in tpm_dict or tpm_dict[tpm_key] is None:
+                tpm_dict[tpm_key] = 0
 
         all_deployments: Final = tpm_dict
         potential_deployments: Final = self._return_potential_deployments(
@@ -495,6 +489,27 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             return random.choice(potential_deployments)
         else:
             return None
+
+    def _no_deployments_available_message(
+        self,
+        model_group: str,
+        healthy_deployments: Sequence[Mapping[str, object]],
+        tpm_values: Sequence | None,
+        rpm_values: Sequence | None,
+    ) -> str:
+        deployment_dict: Final = {}
+        for index, _deployment in enumerate(healthy_deployments):
+            model_info = _deployment.get("model_info")
+            deployment_id = model_info.get("id") if isinstance(model_info, Mapping) else None
+            tpm_limit = _deployment_limit(_deployment, "tpm")
+            rpm_limit = _deployment_limit(_deployment, "rpm")
+            deployment_dict[deployment_id] = {
+                "current_tpm": tpm_values[index] if tpm_values else 0,
+                "tpm_limit": tpm_limit if tpm_limit is not None else float("inf"),
+                "current_rpm": rpm_values[index] if rpm_values else 0,
+                "rpm_limit": rpm_limit if rpm_limit is not None else float("inf"),
+            }
+        return f"{RouterErrors.no_deployments_available.value}. Passed model={model_group}. Deployments={deployment_dict}"
 
     def usage_counter_keys(self, healthy_deployments: list) -> tuple[list[str], list[str]]:
         """The `<id>:<model>:tpm:<HH-MM>` and `<id>:<model>:rpm:<HH-MM>` counter keys selection reads."""
@@ -564,47 +579,13 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             assert deployment is not None
             return deployment
         except Exception:
-            ### GET THE DICT OF TPM / RPM + LIMITS PER DEPLOYMENT ###
-            deployment_dict: Final = {}
-            for index, _deployment in enumerate(healthy_deployments):
-                if isinstance(_deployment, dict):
-                    id = _deployment.get("model_info", {}).get("id")
-                    ### GET DEPLOYMENT TPM LIMIT ###
-                    _deployment_tpm = None
-                    if _deployment_tpm is None:
-                        _deployment_tpm = _deployment.get("tpm", None)
-                    if _deployment_tpm is None:
-                        _deployment_tpm = _deployment.get("litellm_params", {}).get("tpm", None)
-                    if _deployment_tpm is None:
-                        _deployment_tpm = _deployment.get("model_info", {}).get("tpm", None)
-                    if _deployment_tpm is None:
-                        _deployment_tpm = float("inf")
-
-                    ### GET CURRENT TPM ###
-                    current_tpm = tpm_values[index] if tpm_values else 0
-
-                    ### GET DEPLOYMENT TPM LIMIT ###
-                    _deployment_rpm = None
-                    if _deployment_rpm is None:
-                        _deployment_rpm = _deployment.get("rpm", None)
-                    if _deployment_rpm is None:
-                        _deployment_rpm = _deployment.get("litellm_params", {}).get("rpm", None)
-                    if _deployment_rpm is None:
-                        _deployment_rpm = _deployment.get("model_info", {}).get("rpm", None)
-                    if _deployment_rpm is None:
-                        _deployment_rpm = float("inf")
-
-                    ### GET CURRENT RPM ###
-                    current_rpm = rpm_values[index] if rpm_values else 0
-
-                    deployment_dict[id] = {
-                        "current_tpm": current_tpm,
-                        "tpm_limit": _deployment_tpm,
-                        "current_rpm": current_rpm,
-                        "rpm_limit": _deployment_rpm,
-                    }
             raise litellm.RateLimitError(
-                message=f"{RouterErrors.no_deployments_available.value}. Passed model={model_group}. Deployments={deployment_dict}",
+                message=self._no_deployments_available_message(
+                    model_group=model_group,
+                    healthy_deployments=healthy_deployments,
+                    tpm_values=tpm_values,
+                    rpm_values=rpm_values,
+                ),
                 llm_provider="",
                 model=model_group,
                 response=httpx.Response(
@@ -675,45 +656,11 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             assert deployment is not None
             return deployment
         except Exception:
-            ### GET THE DICT OF TPM / RPM + LIMITS PER DEPLOYMENT ###
-            deployment_dict: Final = {}
-            for index, _deployment in enumerate(healthy_deployments):
-                if isinstance(_deployment, dict):
-                    id = _deployment.get("model_info", {}).get("id")
-                    ### GET DEPLOYMENT TPM LIMIT ###
-                    _deployment_tpm = None
-                    if _deployment_tpm is None:
-                        _deployment_tpm = _deployment.get("tpm", None)
-                    if _deployment_tpm is None:
-                        _deployment_tpm = _deployment.get("litellm_params", {}).get("tpm", None)
-                    if _deployment_tpm is None:
-                        _deployment_tpm = _deployment.get("model_info", {}).get("tpm", None)
-                    if _deployment_tpm is None:
-                        _deployment_tpm = float("inf")
-
-                    ### GET CURRENT TPM ###
-                    current_tpm = tpm_values[index] if tpm_values else 0
-
-                    ### GET DEPLOYMENT TPM LIMIT ###
-                    _deployment_rpm = None
-                    if _deployment_rpm is None:
-                        _deployment_rpm = _deployment.get("rpm", None)
-                    if _deployment_rpm is None:
-                        _deployment_rpm = _deployment.get("litellm_params", {}).get("rpm", None)
-                    if _deployment_rpm is None:
-                        _deployment_rpm = _deployment.get("model_info", {}).get("rpm", None)
-                    if _deployment_rpm is None:
-                        _deployment_rpm = float("inf")
-
-                    ### GET CURRENT RPM ###
-                    current_rpm = rpm_values[index] if rpm_values else 0
-
-                    deployment_dict[id] = {
-                        "current_tpm": current_tpm,
-                        "tpm_limit": _deployment_tpm,
-                        "current_rpm": current_rpm,
-                        "rpm_limit": _deployment_rpm,
-                    }
             raise ValueError(
-                f"{RouterErrors.no_deployments_available.value}. Passed model={model_group}. Deployments={deployment_dict}"
+                self._no_deployments_available_message(
+                    model_group=model_group,
+                    healthy_deployments=healthy_deployments,
+                    tpm_values=tpm_values,
+                    rpm_values=rpm_values,
+                )
             )

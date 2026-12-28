@@ -79,6 +79,10 @@ class ServiceLogging(CustomLogger):
         if "prometheus_system" in litellm.service_callback:
             self.prometheusServicesLogger = PrometheusServicesLogger()
 
+    def is_configured(self) -> bool:
+        """Whether any service callback (or test harness counter) needs emitted events."""
+        return self.mock_testing or bool(litellm.service_callback)
+
     def _resolve_otel_service_logger(self, callback: object) -> _ServiceSpanLogger | None:
         """Resolve the OTel logger (legacy or V2) to emit a service span on.
 
@@ -173,6 +177,8 @@ class ServiceLogging(CustomLogger):
 
         if self.mock_testing:
             self.mock_testing_sync_success_hook += 1
+        elif not litellm.service_callback:
+            return
 
         self._dispatch_from_sync(
             lambda: self.async_service_success_hook(
@@ -202,6 +208,8 @@ class ServiceLogging(CustomLogger):
         """
         if self.mock_testing:
             self.mock_testing_sync_failure_hook += 1
+        elif not litellm.service_callback:
+            return
 
         self._dispatch_from_sync(
             lambda: self.async_service_failure_hook(
@@ -232,6 +240,8 @@ class ServiceLogging(CustomLogger):
         """
         if self.mock_testing:
             self.mock_testing_async_success_hook += 1
+        if not litellm.service_callback:
+            return
 
         payload: Final = ServiceLoggerPayload(
             is_error=False,
@@ -333,6 +343,8 @@ class ServiceLogging(CustomLogger):
         """
         if self.mock_testing:
             self.mock_testing_async_failure_hook += 1
+        if not litellm.service_callback:
+            return
 
         error_message = ""
         if isinstance(error, Exception):

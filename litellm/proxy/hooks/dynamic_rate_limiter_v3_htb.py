@@ -672,6 +672,7 @@ class _PROXY_DynamicRateLimitHandlerV3Htb(CustomLogger):
         self,
         model: str,
         priority: str | None,
+        model_group_info: ModelGroupInfo | None = None,
     ) -> list[RateLimitDescriptor]:
         """Create rate limit descriptors with normalized priority weights."""
         descriptors: list[RateLimitDescriptor] = []
@@ -679,11 +680,13 @@ class _PROXY_DynamicRateLimitHandlerV3Htb(CustomLogger):
         if litellm.priority_reservation is None:
             return descriptors
 
-        model_group_info: ModelGroupInfo | None = self.llm_router.get_model_group_info(model_group=model)
-        if model_group_info is None:
+        resolved_info: Final = (
+            model_group_info if model_group_info is not None else self.llm_router.cached_model_group_info(model)
+        )
+        if resolved_info is None:
             return descriptors
 
-        normalized_weights = self._normalize_priority_weights(model_group_info)
+        normalized_weights = self._normalize_priority_weights(resolved_info)
         priority_weight, priority_key = self._get_priority_allocation(
             model=model,
             priority=priority,
@@ -692,12 +695,12 @@ class _PROXY_DynamicRateLimitHandlerV3Htb(CustomLogger):
 
         rate_limit_config: RateLimitDescriptorRateLimitObject = {}
 
-        if model_group_info.tpm is not None:
-            reserved_tpm = int(model_group_info.tpm * priority_weight)
+        if resolved_info.tpm is not None:
+            reserved_tpm = int(resolved_info.tpm * priority_weight)
             rate_limit_config["tokens_per_unit"] = reserved_tpm
 
-        if model_group_info.rpm is not None:
-            reserved_rpm = int(model_group_info.rpm * priority_weight)
+        if resolved_info.rpm is not None:
+            reserved_rpm = int(resolved_info.rpm * priority_weight)
             rate_limit_config["requests_per_unit"] = reserved_rpm
 
         if rate_limit_config:
@@ -763,6 +766,7 @@ class _PROXY_DynamicRateLimitHandlerV3Htb(CustomLogger):
         priority_descriptors = self._create_priority_based_descriptors(
             model=model,
             priority=priority,
+            model_group_info=model_group_info,
         )
         if not priority_descriptors:
             return RateLimitResponse(overall_code="OK", statuses=[])
@@ -848,7 +852,7 @@ class _PROXY_DynamicRateLimitHandlerV3Htb(CustomLogger):
         if not model_group:
             return deployment
 
-        model_group_info: ModelGroupInfo | None = self.llm_router.get_model_group_info(model_group=model_group)
+        model_group_info: ModelGroupInfo | None = self.llm_router.cached_model_group_info(model_group)
         if model_group_info is None:
             return deployment
         if model_group_info.rpm is None and model_group_info.tpm is None:
@@ -929,7 +933,7 @@ class _PROXY_DynamicRateLimitHandlerV3Htb(CustomLogger):
             if not model_group:
                 return
 
-            model_group_info: Final = self.llm_router.get_model_group_info(model_group=model_group)
+            model_group_info: Final = self.llm_router.cached_model_group_info(model_group)
             if model_group_info is None or model_group_info.tpm is None or litellm.priority_reservation is None:
                 return
 

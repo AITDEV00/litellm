@@ -13122,6 +13122,149 @@ async def test_preflight_logging_drops_unsafe_or_unparsable_bodies(
 
 
 @pytest.mark.asyncio
+async def test_preflight_skips_limiter_for_a_cached_key_without_rate_limits_or_team() -> None:
+    from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-unlimited-preflight-key"
+    user_api_key_cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), models=["gpt-5.6"]),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+    limiter: Final = MagicMock()
+    limiter.raise_if_over_limit_before_body = AsyncMock()
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = limiter
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+    ):
+        result: Final = await _reject_from_headers_before_reading_body(
+            request=_request_whose_body_must_not_be_read(api_key),
+            api_key=f"Bearer {api_key}",
+            custom_litellm_key_header=None,
+            route="/v1/chat/completions",
+        )
+    assert result is None
+    assert proxy_logging_obj.get_proxy_hook.call_count == 0
+    limiter.raise_if_over_limit_before_body.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auth_builder_reuses_the_key_resolved_by_preflight() -> None:
+    from starlette.datastructures import URL
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body, user_api_key_auth_builder
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-preflight-reuse-key"
+    attrs: Final = _proxy_attrs_for_db_lookup()
+    attrs["general_settings"] = {}
+    limiter: Final = MagicMock()
+    limiter.raise_if_over_limit_before_body = AsyncMock()
+    attrs["proxy_logging_obj"].get_proxy_hook.return_value = limiter
+    attrs["proxy_logging_obj"].post_call_failure_hook = AsyncMock(return_value=None)
+    key: Final = UserAPIKeyAuth(token=hash_token(api_key), user_id="u1", models=["gpt-4o"], rpm_limit=100)
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    request._url = URL(url="/v1/chat/completions")
+    request._body = b'{"model": "gpt-4o", "messages": []}'
+    originals: Final = {name: getattr(proxy_server, name, None) for name in attrs}
+    try:
+        for name, value in attrs.items():
+            setattr(proxy_server, name, value)
+        with (
+            patch(
+                "litellm.proxy.auth.resolvers.store.IdentityStore._resolve_key",
+                new_callable=AsyncMock,
+                return_value=key,
+            ) as resolve_key,
+            patch("litellm.proxy.auth.auth_exception_handler.seed_request_identity"),
+        ):
+            await _reject_from_headers_before_reading_body(
+                request=request,
+                api_key=f"Bearer {api_key}",
+                custom_litellm_key_header=None,
+                route="/v1/chat/completions",
+            )
+            result: Final = await user_api_key_auth_builder(
+                request=request,
+                api_key=f"Bearer {api_key}",
+                azure_api_key_header="",
+                anthropic_api_key_header=None,
+                google_ai_studio_api_key_header=None,
+                azure_apim_header=None,
+                request_data={"model": "gpt-4o", "messages": []},
+            )
+        assert result.user_id == "u1"
+        assert resolve_key.await_count == 1
+    finally:
+        for name, value in originals.items():
+            setattr(proxy_server, name, value)
+
+
+@pytest.mark.asyncio
+async def test_auth_builder_fetches_a_cached_key_team_once_per_request() -> None:
+    from starlette.datastructures import URL
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-team-memo-key"
+    attrs: Final = _proxy_attrs_for_db_lookup()
+    attrs["general_settings"] = {}
+    attrs["proxy_logging_obj"].post_call_failure_hook = AsyncMock(return_value=None)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team-memo", rpm_limit=100)
+    key: Final = UserAPIKeyAuth(token=hash_token(api_key), user_id="u1", team_id="team-memo", models=["gpt-4o"])
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": "/v1/chat/completions"})
+    request._url = URL(url="/v1/chat/completions")
+    originals: Final = {name: getattr(proxy_server, name, None) for name in attrs}
+    try:
+        for name, value in attrs.items():
+            setattr(proxy_server, name, value)
+        with (
+            patch(
+                "litellm.proxy.auth.resolvers.store.IdentityStore._resolve_key",
+                new_callable=AsyncMock,
+                return_value=key,
+            ),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth.get_team_object",
+                new_callable=AsyncMock,
+                return_value=team,
+            ) as get_team,
+        ):
+            result: Final = await user_api_key_auth_builder(
+                request=request,
+                api_key=f"Bearer {api_key}",
+                azure_api_key_header="",
+                anthropic_api_key_header=None,
+                google_ai_studio_api_key_header=None,
+                azure_apim_header=None,
+                request_data={"model": "gpt-4o", "messages": []},
+            )
+        assert result.user_id == "u1"
+        get_team.assert_awaited_once()
+    finally:
+        for name, value in originals.items():
+            setattr(proxy_server, name, value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("post_checks", "common_checks", "enforce_key_models", "requested_model", "expect_denied"),
     [

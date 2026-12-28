@@ -456,6 +456,29 @@ async def test_lookup_rides_the_request_pipeline_when_one_is_open(monkeypatch: p
 
 
 @pytest.mark.asyncio
+async def test_teach_rides_the_request_pipeline_when_one_is_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inside a request scope, lineage writes join the request batch's SET pipeline
+    instead of issuing their own raw write."""
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    server = fakeredis.FakeServer()
+    cache = _make_cache(server)
+    store = SessionIdentityStore(cache=cache, ttl_seconds=3600, chunk_size_bytes=512)
+    chain = _long_chain()
+
+    async def _forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError("lineage write must join the request batch")
+
+    assert cache.redis_cache is not None
+    monkeypatch.setattr(cache.redis_cache, "async_raw_set_pipeline", _forbidden)
+    with request_redis_batch_scope():
+        assert await store.teach(chain=chain, session_id="sess-batch-write", model_group=MODEL, scope="s")
+
+    hit = await store.lookup(chain=chain, model_group=MODEL, scope="s")
+    assert _hit(hit).session_id == "sess-batch-write"
+
+
+@pytest.mark.asyncio
 async def test_lookup_falls_back_to_reader_for_cache_without_raw_api():
     """Test doubles and non-Redis caches without the public raw methods use the
     typed cache reader path."""

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -510,11 +511,11 @@ class AnthropicPassthroughLoggingHandler:
                     kwargs.setdefault("litellm_params", {})
                     kwargs["litellm_params"].update({"proxy_server_request": {"body": {"user": user}}})
 
-            # pretty print standard logging object
-            verbose_proxy_logger.debug(
-                "kwargs= %s",
-                json.dumps(kwargs, indent=4, default=str),
-            )
+            if verbose_proxy_logger.isEnabledFor(logging.DEBUG):
+                verbose_proxy_logger.debug(
+                    "kwargs= %s",
+                    json.dumps(kwargs, indent=4, default=str),
+                )
 
             litellm_model_response.id = response_id or logging_obj.litellm_call_id
             litellm_model_response.model = model

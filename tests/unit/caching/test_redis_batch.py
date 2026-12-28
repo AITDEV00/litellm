@@ -12,8 +12,10 @@ from typing import Any
 import pytest
 from redis.exceptions import NoScriptError
 
+import litellm
 from litellm._internal_context import current_service_target, service_target
 from litellm._service_logger import ServiceLogging
+from litellm.caching import redis_batch as batch_module
 from litellm.caching.redis_batch import (
     MIXED_PIPELINE_TARGET,
     RedisBatch,
@@ -167,6 +169,7 @@ async def test_pipeline_flush_reports_its_name_as_the_call_type_and_the_op_count
     async def record(**kwargs: Any) -> None:
         events.append(kwargs)
 
+    cache.service_logger_obj.mock_testing = True
     cache.service_logger_obj.async_service_success_hook = record  # pyright: ignore[reportAttributeAccessIssue]  # fake, records the hook call
     batch = RedisBatch(cache, name="request_redis_batch")
     got = batch.mget(["a:hit"])
@@ -178,6 +181,22 @@ async def test_pipeline_flush_reports_its_name_as_the_call_type_and_the_op_count
     (event,) = events
     assert event["call_type"] == "request_redis_batch"
     assert event["event_metadata"] == {"op_count": 2}
+
+
+@pytest.mark.asyncio
+async def test_batch_skips_stack_walk_and_service_task_without_callbacks(monkeypatch) -> None:
+    cache, _client = make()
+    cache.service_logger_obj = ServiceLogging()
+    monkeypatch.setattr(litellm, "service_callback", [])
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("disabled telemetry must not walk the stack or create a task")
+
+    monkeypatch.setattr(batch_module, "_get_call_stack_info", _boom)
+    monkeypatch.setattr(batch_module, "_pipeline_service_event", _boom)
+    monkeypatch.setattr(batch_module.asyncio, "create_task", _boom)
+    batch = RedisBatch(cache)
+    assert await batch.mget(["a:hit"]) == {"a:hit": {"k": "a:hit"}}
 
 
 @pytest.mark.asyncio
@@ -436,6 +455,7 @@ async def test_a_cluster_op_names_the_code_that_declared_it_not_its_wrappers() -
     wrappers there is only the event loop. Production reported ``_run_under_circuit_breaker <-
     wrapper``; the op carries the chain captured where it was declared and reports that."""
     cache = CallerRecordingClusterCache(FakeClient(replies))
+    cache.service_logger_obj.mock_testing = True
     batch = RedisBatch(cache)
     with service_target("auth_objects"):
         pending = _prefetch_auth_objects(batch)
@@ -453,6 +473,7 @@ async def _flush_and_record_service_events(
     async def record(**kwargs: object) -> None:
         events.append({**kwargs, "target": current_service_target()})
 
+    cache.service_logger_obj.mock_testing = True
     cache.service_logger_obj.async_service_success_hook = record  # pyright: ignore[reportAttributeAccessIssue]  # fake, records the hook call
     cache.service_logger_obj.async_service_failure_hook = record  # pyright: ignore[reportAttributeAccessIssue]  # fake, records the hook call
     await asyncio.gather(*results, return_exceptions=True)

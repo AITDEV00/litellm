@@ -2660,6 +2660,8 @@ class RedisUpdateBuffer:
         service: ServiceTypes,
         queue_size: int,
     ):
+        if not service_logger_obj.is_configured():
+            return
         asyncio.create_task(
             service_logger_obj.async_service_success_hook(
                 service=service,

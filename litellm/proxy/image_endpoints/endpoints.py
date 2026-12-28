@@ -6,7 +6,6 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, get_type_hints
 
-import meteorjson
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from pydantic import TypeAdapter
 
@@ -66,16 +65,73 @@ BRACKETED_FILE_FIELDS: Final = frozenset({IMAGE_ARRAY_FIELD, MASK_ARRAY_FIELD, M
 _UPLOAD_COPY_CHUNK_BYTES: Final = 1024 * 1024
 
 
+class _ReusableUploadFile(io.BytesIO):
+    def __init__(self, file_obj: io.BufferedIOBase, name: str | None, content_type: str | None) -> None:
+        super().__init__()
+        self._file: Final = file_obj
+        self.name: Final = name
+        self.content_type: Final = content_type
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        return self._file.read(-1 if size is None else size)
+
+    def readinto(  # pyright: ignore[reportIncompatibleMethodOverride]  # delegates to underlying stream
+        self, buffer: bytearray, /
+    ) -> int:
+        return self._file.readinto(buffer)
+
+    def seek(self, offset: int, whence: int = 0, /) -> int:
+        return self._file.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._file.tell()
+
+    def readable(self) -> bool:
+        return self._file.readable()
+
+    def seekable(self) -> bool:
+        return self._file.seekable()
+
+    def writable(self) -> bool:
+        return self._file.writable()
+
+    def flush(self) -> None:
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+    def getvalue(self) -> bytes:
+        position: Final = self._file.tell()
+        self._file.seek(0)
+        try:
+            return self._file.read()
+        finally:
+            self._file.seek(position)
+
+
+def _set_upload_metadata(body: io.BytesIO, upload: UploadFile) -> None:
+    setattr(body, "name", upload.filename)
+    setattr(body, "content_type", upload.content_type)
+
+
 async def uploadfile_to_bytesio(upload: UploadFile) -> io.BytesIO:
     """
-    Read a FastAPI UploadFile into a BytesIO and set .name so OpenAI SDK
-    infers filename/content-type correctly.
+    Expose a FastAPI UploadFile as a seekable body with .name/content_type set,
+    copying only when the backend file is not seekable.
     """
+    file_obj: Final = upload.file
+    if file_obj.seekable():
+        await upload.seek(0)
+        if isinstance(file_obj, io.BytesIO):
+            _set_upload_metadata(file_obj, upload)
+            return file_obj
+        return _ReusableUploadFile(file_obj, upload.filename, upload.content_type)
     buffer: Final = io.BytesIO()
     while chunk := await upload.read(_UPLOAD_COPY_CHUNK_BYTES):
         buffer.write(chunk)
     buffer.seek(0)
-    buffer.name = upload.filename
+    _set_upload_metadata(buffer, upload)
     return buffer
 
 
@@ -83,7 +139,7 @@ async def batch_to_bytesio(
     uploads: Sequence[UploadFile] | None,
 ) -> list[io.BytesIO] | None:
     """
-    Convert a sequence of UploadFiles to a list of BytesIO buffers, or None.
+    Convert a sequence of UploadFiles to seekable bodies, or None.
     """
     if not uploads:
         return None
@@ -121,6 +177,7 @@ async def image_generation(
         llm_router,
         proxy_config,
         proxy_logging_obj,
+        read_request_body,
         user_model,
         version,
     )
@@ -128,9 +185,8 @@ async def image_generation(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data = {"litellm_call_id": litellm_call_id}
     try:
-        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
-        data = meteorjson.loads(body) | data
+        parsed_body: Final = _REQUEST_FIELDS.validate_python(await read_request_body(request))
+        data = {**parsed_body, **data}
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(

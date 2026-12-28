@@ -41,8 +41,6 @@ patches:
       name: litellm-drain-token
       namespace: adeo-litellm
     path: drain-token.yaml
-  # PDB: one dev replica cannot drain with minAvailable: 1.
-  - path: pdb.yaml
   # Drop the base DB Secret from dev entirely. `nameSuffix` would otherwise
   # clone it as `litellm-db-credentials-dev` carrying PROD's connection string,
   # which the dev gateway then used to write to the prod database. Dev reads

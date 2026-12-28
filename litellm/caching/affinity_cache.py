@@ -81,6 +81,15 @@ def claim_affinity_pin_in_memory(
     return winner
 
 
+async def _local_pin_refresh_due(cache: DualCache, cache_key: str, ttl_seconds: int) -> bool:
+    in_memory: Final = cache.in_memory_cache
+    expires_at: Final = await in_memory.async_get_ttl(cache_key)
+    if expires_at is None:
+        return True
+    now: Final = in_memory._clock()  # pyright: ignore[reportPrivateUsage]  # InMemoryCache has no public clock accessor
+    return float(expires_at) - now <= ttl_seconds / 2
+
+
 def _decode_pin(value: str) -> object:
     try:
         return _PIN_JSON_ADAPTER.validate_json(value)
@@ -101,6 +110,16 @@ async def claim_affinity_pin(
     Eligible claims refresh the returned winner. Legacy deployment claims only refresh
     a matching candidate. Resolve Redis per call because the proxy attaches it lazily.
     """
+    local_pin: Final[object] = cast(  # cast-ok: InMemoryCache.get_cache returns an untyped object
+        object,
+        cache.in_memory_cache.get_cache(cache_key),  # pyright: ignore[reportUnknownMemberType]  # untyped cache method
+    )
+    if (
+        local_pin is not None
+        and _legacy_pin_matches(local_pin, pin_value)
+        and not await _local_pin_refresh_due(cache, cache_key, ttl_seconds)
+    ):
+        return local_pin
     redis_cache: Final = cache.redis_cache
     if redis_cache is not None:
         try:

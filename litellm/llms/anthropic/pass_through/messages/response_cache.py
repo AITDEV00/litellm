@@ -1,4 +1,3 @@
-import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast
@@ -26,15 +25,9 @@ if TYPE_CHECKING:
 
 _EMPTY_MAPPING: Final[Mapping[str, object]] = MappingProxyType({})
 
-_SSE_EVENT_BOUNDARY: Final = re.compile(r"(?<=\n\n)")
-
 
 def _decode(chunk: bytes | str) -> str:
     return chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
-
-
-def _split_sse_events(stream_text: str) -> tuple[str, ...]:
-    return tuple(event for event in _SSE_EVENT_BOUNDARY.split(stream_text) if event)
 
 
 class AnthropicMessagesStreamCacheWriter:
@@ -46,8 +39,12 @@ class AnthropicMessagesStreamCacheWriter:
         self.stream = stream
         self.caching_handler = caching_handler
         self._collected_stream: bytearray = bytearray()
+        self._collected_events: list[str] = []
         self._collected_byte_size: int = 0
         self._buffer_limit_exceeded: bool = False
+        self._saw_message_stop: bool = False
+        self._saw_provider_error: bool = False
+        self._decode_error: UnicodeDecodeError | None = None
         self.persisted = False
         self._hidden_params: dict[str, object] = dict(  # mutable-ok: callers stamp cache_key in here
             stream.hidden_params if isinstance(stream, AnthropicMessagesStreamingResponse) else _EMPTY_MAPPING
@@ -97,35 +94,75 @@ class AnthropicMessagesStreamCacheWriter:
             if max_response_bytes is not None and self._collected_byte_size + len(chunk_bytes) > max_response_bytes:
                 self._buffer_limit_exceeded = True
                 self._collected_stream.clear()
+                self._collected_events.clear()
                 self._collected_byte_size = 0
+                self._saw_message_stop = False
+                self._saw_provider_error = False
+                self._decode_error = None
             else:
-                self._collected_stream.extend(chunk_bytes)
                 self._collected_byte_size += len(chunk_bytes)
+                self._buffer_stream_bytes(chunk_bytes)
         return chunk
 
     async def aclose(self) -> None:
-        await aclose_if_supported(self.stream)
+        try:
+            await aclose_if_supported(self.stream)
+        finally:
+            if not self.persisted:
+                self._collected_stream.clear()
+                self._collected_events.clear()
+
+    def _buffer_stream_bytes(self, chunk_bytes: bytes) -> None:
+        self._collected_stream.extend(chunk_bytes)
+        while (boundary := self._collected_stream.find(b"\n\n")) != -1:
+            frame = bytes(self._collected_stream[: boundary + 2])
+            del self._collected_stream[: boundary + 2]
+            self._observe_stream_frame(frame)
+
+    def _observe_stream_frame(self, frame: bytes) -> None:
+        if b"message_stop" in frame and is_message_stop_chunk(frame):
+            self._saw_message_stop = True
+        if b"error" in frame and is_provider_error_chunk(frame):
+            self._saw_provider_error = True
+        if self._decode_error is not None:
+            return
+        try:
+            self._collected_events.append(frame.decode("utf-8"))
+        except UnicodeDecodeError as e:
+            self._decode_error = e
+
+    def _flush_pending_frame(self) -> None:
+        if not self._collected_stream:
+            return
+        frame: Final = bytes(self._collected_stream)
+        self._collected_stream.clear()
+        self._observe_stream_frame(frame)
 
     def _persist(self) -> None:
         cache: Final = litellm.cache
         if self.persisted or cache is None:
             return
-        if not self._buffer_limit_exceeded:
-            collected_stream_bytes: Final = bytes(self._collected_stream)
-            if not is_message_stop_chunk(collected_stream_bytes) or is_provider_error_chunk(collected_stream_bytes):
-                return
+        self._flush_pending_frame()
+        if not self._buffer_limit_exceeded and (not self._saw_message_stop or self._saw_provider_error):
+            self._collected_events.clear()
+            return
         self.persisted = True
 
         if not self.caching_handler.should_store_result_in_cache(
             original_function=self.caching_handler.original_function,
             kwargs=self.caching_handler.request_kwargs,
         ):
+            self._collected_events.clear()
             return
         if self._buffer_limit_exceeded:
+            self._collected_events.clear()
             record_cache_write_skip("max_response_bytes")
             verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
             return
-        collected_stream_bytes = bytes(self._collected_stream)
+        if self._decode_error is not None:
+            self._collected_events.clear()
+            verbose_logger.exception("Anthropic Messages stream cache write failed: %s", self._decode_error)
+            return
         preset_cache_key: Final = self.caching_handler.preset_cache_key
         cache_key_override: Final[Mapping[str, object]] = (
             MappingProxyType({"cache_key": preset_cache_key}) if preset_cache_key is not None else _EMPTY_MAPPING
@@ -134,11 +171,8 @@ class AnthropicMessagesStreamCacheWriter:
             {**self.caching_handler.request_kwargs, **cache_key_override}
         )
 
-        try:
-            events: Final = _split_sse_events(collected_stream_bytes.decode("utf-8"))
-        except UnicodeDecodeError as e:
-            verbose_logger.exception("Anthropic Messages stream cache write failed: %s", e)
-            return
+        events: Final = tuple(self._collected_events)
+        self._collected_events.clear()
         cached_payload: Final = {CACHED_STREAM_EVENTS_KEY: events}
         if is_response_without_output(cached_payload):
             verbose_logger.debug("LiteLLM Cache: not caching a stream with no content blocks")

@@ -174,6 +174,38 @@ async def test_streaming_cache_writer_stops_buffering_at_max_response_bytes(loca
 
 
 @pytest.mark.asyncio
+async def test_streaming_cache_writer_keeps_exact_max_response_bytes_boundary(local_cache) -> None:
+    class _CacheWriterHandler:
+        original_function = "anthropic_messages"
+        request_kwargs: Dict[str, Any] = {}
+        preset_cache_key = None
+
+        @staticmethod
+        def should_store_result_in_cache(original_function: str, kwargs: Dict[str, Any]) -> bool:
+            return False
+
+    total_bytes = sum(len(chunk) for chunk in STREAM_EVENTS)
+    local_cache.max_response_bytes = total_bytes
+    exact_writer = AnthropicMessagesStreamCacheWriter(
+        _byte_stream(STREAM_EVENTS),
+        cast(LLMCachingHandler, _CacheWriterHandler()),
+    )
+    assert [chunk async for chunk in exact_writer] == STREAM_EVENTS
+    assert exact_writer._collected_byte_size == total_bytes
+    assert exact_writer._buffer_limit_exceeded is False
+
+    local_cache.max_response_bytes = total_bytes - 1
+    over_writer = AnthropicMessagesStreamCacheWriter(
+        _byte_stream(STREAM_EVENTS),
+        cast(LLMCachingHandler, _CacheWriterHandler()),
+    )
+    assert [chunk async for chunk in over_writer] == STREAM_EVENTS
+    assert over_writer._buffer_limit_exceeded is True
+    assert over_writer._collected_byte_size == 0
+    assert over_writer._collected_events == []
+
+
+@pytest.mark.asyncio
 async def test_streaming_cache_is_not_shared_with_non_streaming(local_cache, request_kwargs, monkeypatch):
     fake_handler = _CountingHandler([_byte_stream(STREAM_EVENTS), _anthropic_response("msg_2", "ALPHA")])
     monkeypatch.setattr(handler, "anthropic_messages_handler", fake_handler)

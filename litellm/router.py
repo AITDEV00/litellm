@@ -1565,6 +1565,7 @@ class Router:
         # ``id()``-reuse risk after GC). See
         # ``litellm.proxy.auth.auth_checks._is_model_cost_zero``.
         self._zero_cost_cache: dict[str, bool] = {}
+        self._deployment_usage_limit_cache: dict[tuple[str, str, int], bool] = {}  # mutable-ok: per-router usage-limit cache
         self._scheduled_pricing_version: int = refresh_scheduled_pricing()
         uncached_deployment_info: Final = self.get_deployment_model_info
 
@@ -9448,7 +9449,11 @@ class Router:
             model_group: Final = metadata.get("model_group", None)
             model_info: Final = litellm_params.get("model_info", {}) or {}
             deployment_id: Final = model_info.get("id", None)
-            if model_group is None or deployment_id is None or self.get_deployment(model_id=str(deployment_id)) is None:
+            if (
+                model_group is None
+                or deployment_id is None
+                or str(deployment_id) not in self.model_id_to_deployment_index_map
+            ):
                 return
 
             # Always track deployment successes for cooldown logic, regardless of TPM/RPM limits
@@ -9544,31 +9549,66 @@ class Router:
                 )
         return keys[0]
 
+    @staticmethod
+    def _raw_deployment_has_usage_limits(raw_deployment: Mapping[str, object]) -> bool:
+        litellm_params: Final = raw_deployment.get("litellm_params")
+        model_info: Final = raw_deployment.get("model_info")
+        containers: Final = (
+            raw_deployment,
+            litellm_params if isinstance(litellm_params, Mapping) else {},
+            model_info if isinstance(model_info, Mapping) else {},
+        )
+        for container in containers:
+            if any(container.get(field) is not None for field in ("tpm", "rpm", "itpm", "otpm")):
+                return True
+        return False
+
+    def _deployment_usage_limits_from_raw(
+        self, raw_deployment: Deployment | Mapping[str, object] | None, model_group: str
+    ) -> bool:
+        if raw_deployment is None:
+            return False
+        raw_mapping: Final = raw_deployment.model_dump() if isinstance(raw_deployment, BaseModel) else raw_deployment
+        if self._raw_deployment_has_usage_limits(raw_mapping):
+            return True
+        deployment_info: Final = (
+            raw_deployment if isinstance(raw_deployment, Deployment) else Deployment(**raw_mapping)
+        )
+        try:
+            deployment_model_info: Final = self.get_router_model_info(
+                deployment=deployment_info,
+                received_model_name=model_group,
+            )
+        except Exception:  # noqa: BLE001  # queued model-info failure means no usage limits
+            return False
+        return deployment_model_info.get("tpm", None) is not None or deployment_model_info.get("rpm", None) is not None
+
+    def _cached_deployment_has_usage_limits(
+        self, deployment_id: str, model_group: str, schedule_version: int
+    ) -> bool:
+        cache_key: Final = (deployment_id, model_group, schedule_version)
+        cached: Final = self._deployment_usage_limit_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result: Final = self._deployment_usage_limits_from_raw(
+            self.get_model_info(id=deployment_id), model_group
+        )
+        self._deployment_usage_limit_cache[cache_key] = result
+        return result
+
+    def _deployment_has_usage_limits(self, deployment_id: str, model_group: str) -> bool:
+        return self._cached_deployment_has_usage_limits(
+            deployment_id, model_group, self.refresh_scheduled_price_caches()
+        )
+
     def _deployment_usage_keys(
         self, deployment_id: str, deployment_name: str | None, model_group: str
     ) -> tuple[str, str] | None:
-        deployment_info: Final = self.get_deployment(model_id=deployment_id)
-        if deployment_info is None:
-            return None
-        deployment_model_info: Final = self.get_router_model_info(
-            deployment=deployment_info,
-            received_model_name=model_group,
-        )
-        configured_limits: Final = (
-            deployment_info.get("tpm", None),
-            deployment_info.get("rpm", None),
-            deployment_info.litellm_params.tpm,
-            deployment_info.litellm_params.rpm,
-            deployment_model_info.get("tpm", None),
-            deployment_model_info.get("rpm", None),
-        )
         ## Nothing to track only when neither tpm/rpm nor itpm/otpm limits are
         ## set. IO deployments still record TPM/RPM usage here so TPM-aware
         ## routing strategies see their real load in mixed model groups; their
         ## itpm/otpm enforcement runs separately in ModelRateLimitingCheck.
-        if all(limit is None for limit in configured_limits) and not deployment_has_io_token_limits(
-            deployment_info.model_dump()
-        ):
+        if not self._deployment_has_usage_limits(deployment_id, model_group):
             return None
 
         current_minute: Final = get_utc_datetime().strftime("%H-%M")  # use the same timezone regardless of system clock
@@ -12573,16 +12613,11 @@ class Router:
             (d for d in (_configured_model_info(m).get("description") for m in model_list) if isinstance(d, str)),
             None,
         )
+        pattern_matches_model_group: Final = bool(model_list) and self.pattern_router.route(model_group) is not None
         for model in model_list:
-            is_match = False
-            if (
-                "model_name" in model
-                and model["model_name"] == model_group
-                or "model_name" in model
-                and self.pattern_router.route(model_group) is not None
-            ):  # exact match
-                is_match = True
-
+            is_match = "model_name" in model and (
+                model["model_name"] == model_group or pattern_matches_model_group
+            )
             if not is_match:
                 continue
             # model in model group found #
@@ -13865,6 +13900,7 @@ class Router:
         result and bypass budget enforcement.
         """
         self._cached_get_model_group_info.cache_clear()
+        self._deployment_usage_limit_cache.clear()
         self.cached_deployment_model_info.cache_clear()
         self._ptu_share_teams.cache_clear()
         self._cached_team_ptu_ceiling.cache_clear()
@@ -15416,12 +15452,13 @@ class Router:
             await self._async_override_selector_pre_call_check(
                 strategy, strategy_selector, deployment, parent_otel_span
             )
-            verbose_router_logger.info(
-                "get_available_deployment for model: %s, Selected deployment: %s for model: %s",
-                model,
-                self.print_deployment(deployment),
-                model,
-            )
+            if verbose_router_logger.isEnabledFor(logging.INFO):
+                verbose_router_logger.info(
+                    "get_available_deployment for model: %s, Selected deployment: %s for model: %s",
+                    model,
+                    self.print_deployment(deployment),
+                    model,
+                )
 
             end_time: Final = time.time()
             _duration: Final = end_time - start_time
@@ -15582,11 +15619,12 @@ class Router:
                 strategy, strategy_selector, deployment, parent_otel_span
             )
 
-            verbose_router_logger.info(
-                "async_get_available_deployment_for_pass_through model: %s, selected deployment: %s",
-                model,
-                self.print_deployment(deployment),
-            )
+            if verbose_router_logger.isEnabledFor(logging.INFO):
+                verbose_router_logger.info(
+                    "async_get_available_deployment_for_pass_through model: %s, selected deployment: %s",
+                    model,
+                    self.print_deployment(deployment),
+                )
 
             end_time: Final = time.perf_counter()
             _duration: Final = end_time - start_time
@@ -16393,12 +16431,13 @@ class Router:
                 model_ids=model_ids,
             )
         self._override_selector_pre_call_check(strategy, strategy_selector, deployment)
-        verbose_router_logger.info(
-            "get_available_deployment for model: %s, Selected deployment: %s for model: %s",
-            model,
-            self.print_deployment(deployment),
-            model,
-        )
+        if verbose_router_logger.isEnabledFor(logging.INFO):
+            verbose_router_logger.info(
+                "get_available_deployment for model: %s, Selected deployment: %s for model: %s",
+                model,
+                self.print_deployment(deployment),
+                model,
+            )
         phase_event(_DEPLOYMENT_SELECTED_EVENT, pick_attributes)
         return deployment
 
@@ -16561,11 +16600,12 @@ class Router:
             )
         self._override_selector_pre_call_check(strategy, strategy_selector, deployment)
 
-        verbose_router_logger.info(
-            "get_available_deployment_for_pass_through model: %s, selected deployment: %s",
-            model,
-            self.print_deployment(deployment),
-        )
+        if verbose_router_logger.isEnabledFor(logging.INFO):
+            verbose_router_logger.info(
+                "get_available_deployment_for_pass_through model: %s, selected deployment: %s",
+                model,
+                self.print_deployment(deployment),
+            )
         return deployment
 
     def _filter_cooldown_deployments(

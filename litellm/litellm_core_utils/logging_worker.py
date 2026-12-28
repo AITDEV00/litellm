@@ -26,6 +26,14 @@ from litellm.constants import (
 _CALLBACK_DEADLINE: Final[contextvars.ContextVar[float | None]] = contextvars.ContextVar(
     "logging_callback_deadline", default=None
 )
+_QUEUE_FULL_LOG_COOLDOWN_SECONDS: Final = 30.0
+
+
+def _current_loop_time() -> float:
+    try:
+        return asyncio.get_running_loop().time()
+    except RuntimeError:
+        return 0.0
 
 
 def optional_callback_budget(maximum: float, *, fraction: float = 0.25) -> float:
@@ -79,6 +87,8 @@ class LoggingWorker:
         self._bound_loop: asyncio.AbstractEventLoop | None = None
         self._last_aggressive_clear_time: float = 0.0
         self._aggressive_clear_in_progress: bool = False
+        self._last_queue_full_log_time: float = float("-inf")
+        self._suppressed_queue_full_count: int = 0
         self._timeout_total: int = 0
         self._timeout_burst_count: int = 0
         self._timeout_last_callback: str | None = None
@@ -92,6 +102,17 @@ class LoggingWorker:
 
     def _untrack_dequeued(self, task: LoggingTask) -> None:
         self._dequeued_tasks.pop(id(task), None)
+
+    def _requeue_dequeued_on_cancel(self, queue: "asyncio.Queue[LoggingTask]", task: LoggingTask) -> None:
+        self._untrack_dequeued(task)
+        try:
+            queue.task_done()
+        except ValueError:
+            pass
+        try:
+            queue.put_nowait(task)
+        except asyncio.QueueFull:
+            task["coroutine"].close()
 
     def _unstarted_dequeued_tasks(self) -> tuple[LoggingTask, ...]:
         return tuple(
@@ -247,18 +268,22 @@ class LoggingWorker:
                 return
 
             while True:
-                # Acquire semaphore before removing task from queue to prevent
-                # unbounded growth of waiting tasks
-                await self._sem.acquire()
+                task = await queue.get()
+                self._track_dequeued(task)
                 try:
-                    task = await queue.get()
-                    self._track_dequeued(task)
+                    await self._sem.acquire()
+                except asyncio.CancelledError:
+                    self._requeue_dequeued_on_cancel(queue, task)
+                    raise
+                try:
                     # Track each spawned coroutine so we can cancel on shutdown.
                     processing_task = asyncio.create_task(self._process_log_task(task, self._sem, queue))
                     self._running_tasks.add(processing_task)
                     processing_task.add_done_callback(self._running_tasks.discard)
                 except Exception:
                     # If task creation fails, release semaphore to prevent deadlock
+                    self._untrack_dequeued(task)
+                    queue.task_done()
                     self._sem.release()
                     raise
 
@@ -282,8 +307,25 @@ class LoggingWorker:
             self._queue.put_nowait(task)
         except asyncio.QueueFull:
             # Queue is full - handle it appropriately
-            verbose_logger.exception("LoggingWorker queue is full")
+            self._log_queue_full_throttled()
             self._handle_queue_full(task)
+
+    def _log_queue_full_throttled(self) -> None:
+        now: Final = _current_loop_time()
+        if now - self._last_queue_full_log_time >= _QUEUE_FULL_LOG_COOLDOWN_SECONDS:
+            suppressed: Final = self._suppressed_queue_full_count
+            self._suppressed_queue_full_count = 0
+            self._last_queue_full_log_time = now
+            if suppressed:
+                verbose_logger.warning(
+                    "LoggingWorker queue is full; suppressed %d queue-full logs in the last %ss",
+                    suppressed,
+                    _QUEUE_FULL_LOG_COOLDOWN_SECONDS,
+                )
+            else:
+                verbose_logger.warning("LoggingWorker queue is full")
+        else:
+            self._suppressed_queue_full_count += 1
 
     def _should_start_aggressive_clear(self) -> bool:
         """
@@ -443,6 +485,9 @@ class LoggingWorker:
         if self._queue is None:
             return
 
+        sem: Final = self._sem
+        if sem is not None:
+            await sem.acquire()
         try:
             await asyncio.wait_for(
                 self._create_callback_task(task),
@@ -454,17 +499,18 @@ class LoggingWorker:
         finally:
             self._untrack_dequeued(task)
             self._queue.task_done()
+            if sem is not None:
+                sem.release()
 
     async def _process_extracted_tasks(self, tasks: list[LoggingTask]) -> None:
-        """
-        Process tasks that were extracted from the queue to make room.
-        Processes them concurrently without semaphore limits for maximum speed.
-        """
+        """Process extracted queue-overflow tasks in bounded concurrent batches."""
         if not tasks or self._queue is None:
             return
 
-        # Process all tasks concurrently for maximum speed
-        await asyncio.gather(*[self._process_single_task(task) for task in tasks])
+        batch_size: Final = max(1, self.concurrency)
+        for start in range(0, len(tasks), batch_size):
+            batch = tasks[start : start + batch_size]
+            await asyncio.gather(*[self._process_single_task(task) for task in batch])
 
     def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, None, None]) -> None:
         """

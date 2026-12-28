@@ -117,6 +117,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 )
 from litellm.proxy.common_utils.request_body_stream import (
     INLINE_REPLAY_THRESHOLD_BYTES,
+    ReiterableJSONBody,
     ReplayableJSONBody,
     bounded_json_dumps,
 )
@@ -550,10 +551,19 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         )
 
     @staticmethod
-    def _use_replayable_json_stream(body: Mapping[str, object] | None) -> bool:
+    def _serialize_small_json_body(body: Mapping[str, object] | None) -> str | None:
         if body is None:
-            return False
-        return bounded_json_dumps(body, max_chars=INLINE_REPLAY_THRESHOLD_BYTES, default=str) is None
+            return None
+        return bounded_json_dumps(body, max_chars=INLINE_REPLAY_THRESHOLD_BYTES, default=str)
+
+    @staticmethod
+    def _json_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
+        json_headers: Final = {
+            key: value for key, value in headers.items() if key.lower() not in ("content-length", "transfer-encoding")
+        }
+        if not any(key.lower() == "content-type" for key in json_headers):
+            json_headers["content-type"] = "application/json"
+        return json_headers
 
     @staticmethod
     def build_json_request(
@@ -564,23 +574,35 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         headers: Mapping[str, str],
         requested_query_params: Mapping[str, str] | None,
         body: Mapping[str, object] | None,
-    ) -> tuple[httpx.Request, ReplayableJSONBody | None]:
-        if not HttpPassThroughEndpointHelpers._use_replayable_json_stream(body):
+        spool_replay: bool = True,
+    ) -> tuple[httpx.Request, ReplayableJSONBody | ReiterableJSONBody | None]:
+        serialized_small_body: Final = HttpPassThroughEndpointHelpers._serialize_small_json_body(body)
+        if serialized_small_body is not None:
+            return (
+                async_client.build_request(
+                    method,
+                    url,
+                    headers=HttpPassThroughEndpointHelpers._json_request_headers(headers),
+                    params=requested_query_params,
+                    content=serialized_small_body.encode("utf-8"),
+                ),
+                None,
+            )
+        if body is None:
             return (
                 async_client.build_request(
                     method,
                     url,
                     headers=headers,
                     params=requested_query_params,
-                    json=body,
+                    json=None,
                 ),
                 None,
             )
-        replay: Final = ReplayableJSONBody(body)
-        streaming_headers: Final = {
-            key: value for key, value in headers.items() if key.lower() not in ("content-length", "transfer-encoding")
-        }
-        streaming_headers.setdefault("content-type", "application/json")
+        replay: Final[ReplayableJSONBody | ReiterableJSONBody] = (
+            ReplayableJSONBody(body) if spool_replay else ReiterableJSONBody(body)
+        )
+        streaming_headers: Final = HttpPassThroughEndpointHelpers._json_request_headers(headers)
         try:
             request: Final = async_client.build_request(
                 method,
@@ -590,7 +612,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 content=replay,
             )
         except BaseException:
-            replay.close()
+            if isinstance(replay, ReplayableJSONBody):
+                replay.close()
             raise
         return request, replay
 
@@ -605,6 +628,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         body: Mapping[str, object] | None,
         stream: bool = False,
         validate_redirects: bool = False,
+        spool_replay: bool | None = None,
     ) -> httpx.Response:
         request, replay = HttpPassThroughEndpointHelpers.build_json_request(
             async_client,
@@ -613,13 +637,14 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             headers=headers,
             requested_query_params=requested_query_params,
             body=body,
+            spool_replay=validate_redirects if spool_replay is None else spool_replay,
         )
         try:
             return await _send_with_redirect_check(
                 async_client, request, stream=stream, validate_redirects=validate_redirects
             )
         finally:
-            if replay is not None:
+            if isinstance(replay, ReplayableJSONBody):
                 replay.close()
 
     @staticmethod

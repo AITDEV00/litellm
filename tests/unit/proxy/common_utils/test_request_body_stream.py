@@ -40,6 +40,13 @@ async def test_aiter_json_bytes_matches_json_dumps() -> None:
     assert b"".join(chunks) == json.dumps(_COMPLEX_VALUE).encode("utf-8")
 
 
+def test_iter_json_bytes_matches_json_dumps_for_many_small_encoder_parts() -> None:
+    value: Final = {"model": "gpt-4.1-mini", "parts": list(range(500)), "flags": [True, False, None] * 50}
+    chunks: Final = tuple(iter_json_bytes(value, chunk_size=29))
+    assert b"".join(chunks) == json.dumps(value).encode("utf-8")
+    assert max(len(chunk) for chunk in chunks) <= 29
+
+
 def test_iter_json_bytes_keeps_a_large_string_in_bounded_chunks() -> None:
     value: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "x" * 10_000}]}
     chunks: Final = tuple(iter_json_bytes(value, chunk_size=1024))

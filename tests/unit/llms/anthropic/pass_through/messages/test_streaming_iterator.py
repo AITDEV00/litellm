@@ -1347,6 +1347,20 @@ def test_anthropic_messages_response_as_sse_events_no_content_blocks():
     assert [event_type for event_type, _ in decoded] == ["message_start", "message_delta", "message_stop"]
 
 
+def test_anthropic_sse_framing_helpers_emit_compact_utf8_json():
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import _sse_event
+
+    payload = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "café"}}
+    expected = (
+        'event: content_block_delta\n'
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"café"}}\n\n'
+    ).encode()
+    assert _sse_event("content_block_delta", payload) == expected
+
+    iterator = _make_iterator("compact-sse")
+    assert iterator._convert_chunk_to_sse_format(payload) == expected
+
+
 class _RecordingLoggingWorker:
     def __init__(self):
         self.enqueued = []

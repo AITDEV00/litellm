@@ -2274,3 +2274,42 @@ def test_accumulator_served_texts_is_incremental_across_byte_boundaries() -> Non
         accumulator.observe(raw[offset : offset + 3])
 
     assert accumulator.served_texts() == served_stream_output_texts(frames) == ("caf\u00e9",)
+
+
+def test_stream_accumulator_simple_text_fast_path_preserves_metadata_usage_and_finish_reason() -> None:
+    first: Final = ModelResponseStream(
+        id="chatcmpl-fast",
+        created=42,
+        model="gpt-4o",
+        object="chat.completion.chunk",
+        system_fingerprint="fp_fast",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=""), finish_reason=None)],
+    )
+    first._hidden_params["provider_response_model"] = "provider-model"
+    second: Final = ModelResponseStream(
+        id="chatcmpl-fast",
+        created=42,
+        model="gpt-4o",
+        object="chat.completion.chunk",
+        service_tier="default",
+        choices=[StreamingChoices(index=0, delta=Delta(content="Hello"), finish_reason="stop")],
+        usage=Usage(prompt_tokens=4, completion_tokens=2, total_tokens=6),
+    )
+
+    accumulator: Final = StreamAccumulator()
+    accumulator.observe(first)
+    accumulator.observe(second)
+    response: Final = accumulator.build()
+
+    assert accumulator.served_texts() == ("Hello",)
+    assert accumulator.content_text() == "Hello"
+    assert response is not None
+    assert response.id == "chatcmpl-fast"
+    assert response.system_fingerprint == "fp_fast"
+    assert response.choices[0].message.role == "assistant"
+    assert response.choices[0].message.content == "Hello"
+    assert response.choices[0].finish_reason == "stop"
+    assert response.usage.prompt_tokens == 4
+    assert response.usage.completion_tokens == 2
+    assert response.usage.total_tokens == 6
+    assert response._hidden_params["provider_response_model"] == "provider-model"

@@ -61,6 +61,31 @@ async def test_priority_requests_use_htb_allocation_instead_of_deployment_limits
     assert result == TPM_DEPLOYMENT
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_check", [False, True])
+async def test_pre_call_check_skips_redis_for_a_non_finite_tpm_limit(async_check: bool) -> None:
+    mock_cache: Final = MagicMock()
+    mock_cache.get_cache = MagicMock()
+    mock_cache.async_get_cache = AsyncMock()
+    mock_cache.increment_cache = MagicMock()
+    mock_cache.async_increment_cache = AsyncMock()
+    check: Final = ModelRateLimitingCheck(dual_cache=mock_cache)
+    deployment: Final = {
+        "tpm": float("inf"),
+        "litellm_params": {"model": "gpt-4"},
+        "model_info": {"id": "infinite-tpm"},
+        "model_name": "test-model",
+    }
+    if async_check:
+        await check.async_pre_call_check(deployment)
+        mock_cache.async_get_cache.assert_not_awaited()
+        mock_cache.async_increment_cache.assert_not_awaited()
+    else:
+        check.pre_call_check(deployment)
+        mock_cache.get_cache.assert_not_called()
+        mock_cache.increment_cache.assert_not_called()
+
+
 class TestModelRateLimitingCheck:
     """Test the ModelRateLimitingCheck class directly."""
 
@@ -384,8 +409,9 @@ class TestModelRateLimitingCheckAsync:
 
     @pytest.mark.asyncio
     async def test_async_log_success_event_increments_cache(self):
-        """Test that async_log_success_event correctly increments the cache."""
+        """Test that async_log_success_event increments through the post-call pipeline."""
         mock_cache = MagicMock()
+        mock_cache.async_increment_cache_post_call = AsyncMock()
         mock_cache.async_increment_cache = AsyncMock()
         check = ModelRateLimitingCheck(dual_cache=mock_cache)
 
@@ -399,11 +425,85 @@ class TestModelRateLimitingCheckAsync:
 
         await check.async_log_success_event(kwargs, None, None, None)
 
-        # Verify async_increment_cache was called
-        mock_cache.async_increment_cache.assert_called_once()
-        _, kwarg_params = mock_cache.async_increment_cache.call_args
+        mock_cache.async_increment_cache_post_call.assert_awaited_once()
+        _, kwarg_params = mock_cache.async_increment_cache_post_call.call_args
         assert "test-id:gpt-4:tpm:" in kwarg_params["key"]
         assert kwarg_params["value"] == 50
+        mock_cache.async_increment_cache.assert_not_awaited()
+
+    @pytest.mark.parametrize("async_check", [False, True])
+    async def test_log_success_event_skips_tpm_counting_without_a_finite_tpm_limit(self, async_check: bool) -> None:
+        mock_cache: Final = MagicMock()
+        mock_cache.increment_cache = MagicMock()
+        mock_cache.async_increment_cache_post_call = AsyncMock()
+        check: Final = ModelRateLimitingCheck(dual_cache=mock_cache)
+        kwargs: Final = {
+            "litellm_params": {"model": "gpt-4", "tpm": float("inf")},
+            "standard_logging_object": {
+                "model_id": "test-id",
+                "total_tokens": 50,
+                "hidden_params": {"litellm_model_name": "gpt-4"},
+            },
+        }
+        if async_check:
+            await check.async_log_success_event(kwargs, None, None, None)
+            mock_cache.async_increment_cache_post_call.assert_not_awaited()
+        else:
+            check.log_success_event(kwargs, None, None, None)
+            mock_cache.increment_cache.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "limit_container",
+        [
+            {"tpm": 1000},
+            {"model_info": {"id": "test-id", "tpm": 1000}},
+        ],
+        ids=["top-level-tpm", "model-info-tpm"],
+    )
+    @pytest.mark.parametrize("async_check", [False, True])
+    async def test_log_success_event_counts_tpm_from_any_deployment_limit_location(
+        self, limit_container: dict[str, object], async_check: bool
+    ) -> None:
+        mock_cache: Final = MagicMock()
+        mock_cache.increment_cache = MagicMock()
+        mock_cache.async_increment_cache_post_call = AsyncMock()
+        check: Final = ModelRateLimitingCheck(dual_cache=mock_cache)
+        kwargs: Final = {
+            "litellm_params": {"model": "gpt-4"},
+            **limit_container,
+            "standard_logging_object": {
+                "model_id": "test-id",
+                "total_tokens": 50,
+                "hidden_params": {"litellm_model_name": "gpt-4"},
+            },
+        }
+        if async_check:
+            await check.async_log_success_event(kwargs, None, None, None)
+            mock_cache.async_increment_cache_post_call.assert_awaited_once()
+        else:
+            check.log_success_event(kwargs, None, None, None)
+            mock_cache.increment_cache.assert_called_once()
+
+    def test_log_success_event_defers_to_the_v2_tpm_logging_handler(self) -> None:
+        from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2
+
+        v2_handler: Final = MagicMock(spec=LowestTPMLoggingHandler_v2)
+        mock_cache: Final = MagicMock()
+        check: Final = ModelRateLimitingCheck(dual_cache=mock_cache)
+        litellm.callbacks.append(v2_handler)
+        try:
+            kwargs: Final = {
+                "litellm_params": {"model": "gpt-4", "tpm": 1000},
+                "standard_logging_object": {
+                    "model_id": "test-id",
+                    "total_tokens": 50,
+                    "hidden_params": {"litellm_model_name": "gpt-4"},
+                },
+            }
+            check.log_success_event(kwargs, None, None, None)
+        finally:
+            litellm.callbacks.remove(v2_handler)
+        mock_cache.increment_cache.assert_not_called()
 
 
 class TestRouterWithEnforceModelRateLimits:

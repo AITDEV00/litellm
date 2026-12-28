@@ -1,5 +1,6 @@
 import os
 import sys
+from typing import Final
 
 import pytest
 
@@ -346,3 +347,18 @@ class TestBuildTransactionTTFT:
         assert tx["ttft_seconds_sum"] == 0.0
         assert tx["ttft_seconds_min"] is None
         assert sum(tx["ttft_histogram_counts"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_model_rollup_queue_skips_gauge_task_without_service_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    import litellm.proxy.db.db_transaction_queue.model_performance_rollup_update_queue as queue_module
+
+    monkeypatch.setattr(litellm, "service_callback", [])
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("queue telemetry must be skipped without configured callbacks")
+
+    monkeypatch.setattr(queue_module.asyncio, "create_task", _boom)
+    result: Final = await ModelPerformanceRollupUpdateQueue()._emit_new_item_added_to_queue_event(queue_size=1)
+    assert result is None

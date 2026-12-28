@@ -26,6 +26,7 @@ a single authoritative pipeline; teaching is best-effort, failures are logged.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -36,8 +37,9 @@ import meteorjson
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.caching.redis_batch import active_request_redis_batch
+from litellm.caching.redis_batch import RedisBatch, active_request_redis_batch
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError
+from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.constants import SESSION_IDENTITY_CACHE_KEY_PREFIX
 from litellm.router_utils.session_identity.config import DEFAULT_CHUNK_SIZE_BYTES
 from litellm.router_utils.session_identity.lineage import (
@@ -154,14 +156,30 @@ class SessionIdentityStore:
     def _reader(self) -> LineageCacheReader | None:
         return self._redis if self._redis is not None else self._memory
 
+    def _request_batch(self) -> RedisBatch | None:
+        if isinstance(self._redis, RedisCache) and not isinstance(self._redis, RedisClusterCache):
+            return active_request_redis_batch(self._redis)
+        return None
+
     async def _write(self, cache_list: tuple[WriteEntry, ...]) -> None:
         """Persist ``cache_list`` to the active backend, raising on failure.
 
-        Redis: raw client pipeline under the cache's circuit breaker, raising on
-        any per-command error. In-memory: its own pipeline, which propagates.
-        Either path surfaces failure, unlike the DualCache wrapper."""
+        Redis: the request batch's SET pipeline when one is open (standalone
+        clients only, where per-command errors surface), else the raw client
+        pipeline, both under the cache's circuit breaker. In-memory: its own
+        pipeline, which propagates. Either path surfaces failure, unlike the
+        DualCache wrapper."""
         raw_writer: Final = self._raw_redis_writer
         if raw_writer is not None:
+            request_batch: Final = self._request_batch()
+            if request_batch is not None:
+                await asyncio.gather(
+                    *(
+                        request_batch.set(key, value, ttl=self.ttl_seconds)
+                        for key, value, _serialized in cache_list
+                    )
+                )
+                return
             entries: Final = tuple((key, serialized, self.ttl_seconds) for key, _value, serialized in cache_list)
             await raw_writer.async_raw_set_pipeline(entries=entries)
         elif self._redis is not None:
@@ -190,11 +208,7 @@ class SessionIdentityStore:
         if active_reader is None or not chain:
             return LineageLookupMiss()
         raw_reader: Final = self._raw_redis_reader
-        request_batch: Final = (
-            active_request_redis_batch(self._redis)
-            if active_reader is self._redis and isinstance(self._redis, RedisCache)
-            else None
-        )
+        request_batch: Final = self._request_batch() if active_reader is self._redis else None
         total: Final = len(chain)
         for hi in range(total, 0, -_LOOKUP_BATCH):
             lo = max(0, hi - _LOOKUP_BATCH)

@@ -13,6 +13,7 @@ import time
 import types
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Final
@@ -187,13 +188,31 @@ def test_dev_drain_token_patch_cannot_overwrite_prod_secret() -> None:
     assert documents[0]["metadata"]["name"] != "litellm-drain-token"
 
 
-def test_dev_pdb_can_disrupt_its_single_replica(prod: dict[str, dict], dev: dict[str, dict]) -> None:
-    prod_pdb = prod["PodDisruptionBudget/litellm-proxy-pdb"]["spec"]
-    dev_pdb = dev["PodDisruptionBudget/litellm-proxy-pdb-dev"]["spec"]
-    assert prod_pdb["minAvailable"] == 1
-    assert "maxUnavailable" not in prod_pdb
-    assert dev_pdb["maxUnavailable"] == 1
-    assert "minAvailable" not in dev_pdb
+def test_pdbs_allow_only_one_disruption_and_keep_five_prod_pods(prod: dict[str, dict], dev: dict[str, dict]) -> None:
+    prod_pdb = prod["PodDisruptionBudget/litellm-proxy-pdb"]
+    dev_pdb = dev["PodDisruptionBudget/litellm-proxy-pdb-dev"]
+    for pdb in (prod_pdb, dev_pdb):
+        spec = pdb["spec"]
+        assert spec["maxUnavailable"] == 1
+        assert "minAvailable" not in spec
+
+    def _allowed_disruptions(spec: dict, total_replicas: int, healthy: int) -> int:
+        desired_healthy = spec.get("minAvailable", total_replicas - spec["maxUnavailable"])
+        return max(0, healthy - desired_healthy)
+
+    prod_replicas = prod["Deployment/litellm-proxy"]["spec"]["replicas"]
+    assert _allowed_disruptions(prod_pdb["spec"], prod_replicas, prod_replicas) == 1
+    assert prod_replicas - 1 >= 5
+    assert _allowed_disruptions(prod_pdb["spec"], prod_replicas, prod_replicas - 1) == 0
+    dev_replicas = dev["Deployment/litellm-proxy-dev"]["spec"]["replicas"]
+    assert _allowed_disruptions(dev_pdb["spec"], dev_replicas, dev_replicas) == 1
+
+    for docs, deployment_key, pdb_key in (
+        (prod, "Deployment/litellm-proxy", "PodDisruptionBudget/litellm-proxy-pdb"),
+        (dev, "Deployment/litellm-proxy-dev", "PodDisruptionBudget/litellm-proxy-pdb-dev"),
+    ):
+        pod_labels = docs[deployment_key]["spec"]["template"]["metadata"]["labels"]
+        assert docs[pdb_key]["spec"]["selector"]["matchLabels"] == pod_labels
 
 
 def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], dev: dict[str, dict]) -> None:
@@ -222,12 +241,20 @@ def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], d
         container = first_container(docs[f"Deployment/{name}"])
         command = container["command"]
         assert command[command.index("--num_workers") + 1] == "8"
-        assert command[command.index("--granian_workers_lifetime") + 1] == "43200"
+        assert "--granian_workers_lifetime" not in command, (
+            "worker lifetime recycling bypasses /health/drain and can cut active streams"
+        )
         assert command[command.index("--granian_backlog") + 1] == "4096"
         assert command[command.index("--granian_backpressure") + 1] == "512"
         env = env_entries(container)
         assert env["AIOHTTP_CONNECTOR_LIMIT_PER_HOST"]["value"] == "320"
         assert env["AIOHTTP_CONNECTOR_LIMIT"]["value"] == "640"
+
+
+def test_session_identity_shadow_teach_is_disabled(prod: dict[str, dict], dev: dict[str, dict]) -> None:
+    for docs, name in ((prod, "litellm-proxy"), (dev, "litellm-proxy-dev")):
+        env = env_entries(first_container(docs[f"Deployment/{name}"]))
+        assert env["SESSION_IDENTITY_SHADOW_TEACH"]["value"] == "false"
 
 
 def test_gateway_capacity_shape_matches_ten_thousand_target(prod: dict[str, dict]) -> None:
@@ -261,7 +288,21 @@ def test_gateway_capacity_shape_matches_ten_thousand_target(prod: dict[str, dict
     assert liveness_probe["failureThreshold"] == 5
 
 
-def test_prod_postgres_connection_budget_has_headroom(prod: dict[str, dict]) -> None:
+@dataclass(frozen=True, slots=True)
+class _ProdPostgresBudget:
+    base: int
+    surge: int
+    token_auth_collector: int
+
+    def demands(self) -> tuple[tuple[str, int], ...]:
+        return (
+            ("base", self.base),
+            ("surge", self.surge),
+            ("token-auth collector", self.token_auth_collector),
+        )
+
+
+def _prod_postgres_budget(prod: dict[str, dict]) -> _ProdPostgresBudget:
     deployment: Final = prod["Deployment/litellm-proxy"]
     replicas: Final = deployment["spec"]["replicas"]
     container: Final = first_container(deployment)
@@ -274,18 +315,6 @@ def test_prod_postgres_connection_budget_has_headroom(prod: dict[str, dict]) -> 
     writer_limit: Final = config["general_settings"]["database_connection_pool_limit"]
     assert isinstance(writer_limit, int)
 
-    cluster_path: Final = Path(__file__).resolve().parents[2] / "deploy" / "prod" / "litellm-postgres-cluster.yaml"
-    cluster: Final = yaml.safe_load(cluster_path.read_text())
-    max_connections: Final = int(cluster["spec"]["postgresql"]["parameters"]["max_connections"])
-
-    # Postgres reserves 3 connections for superusers unless the cluster lowers it.
-    usable_connections: Final = max_connections - 3
-
-    # Budget terms documented in the 10k SSOT: each pod's PgBouncer caps
-    # upstream connections at max_db_connections (PgBouncerSettings default), the
-    # MCP broker holds 4, non-gateway workloads reserve 25, and failover
-    # reserves 50. Token-auth collectors can add 4 direct connections per pod
-    # when IAM/Azure token auth bypasses PgBouncer.
     pgbouncer_source = Path(__file__).resolve().parents[3] / "litellm" / "proxy" / "db" / "pgbouncer.py"
     pgbouncer_text = pgbouncer_source.read_text()
     pgbouncer_field = re.search(r"max_db_connections: int = Field\(default=(\d+)", pgbouncer_text)
@@ -310,15 +339,55 @@ def test_prod_postgres_connection_budget_has_headroom(prod: dict[str, dict]) -> 
         (replicas + 1) * pgbouncer_upstream_per_pod + broker_connections + non_gateway_reserve + failover_reserve
     )
     token_auth_demand: Final = surge_demand + (replicas + 1) * collector_direct_per_pod
-    for label, demand in (
-        ("base", base_demand),
-        ("surge", surge_demand),
-        ("token-auth collector", token_auth_demand),
-    ):
+    return _ProdPostgresBudget(
+        base=base_demand,
+        surge=surge_demand,
+        token_auth_collector=token_auth_demand,
+    )
+
+
+def test_prod_postgres_connection_budget_has_headroom(prod: dict[str, dict]) -> None:
+    cluster_path: Final = Path(__file__).resolve().parents[2] / "deploy" / "prod" / "litellm-postgres-cluster.yaml"
+    cluster: Final = yaml.safe_load(cluster_path.read_text())
+    max_connections: Final = int(cluster["spec"]["postgresql"]["parameters"]["max_connections"])
+    usable_connections: Final = max_connections - 3
+
+    demands: Final = _prod_postgres_budget(prod)
+    for label, demand in demands.demands():
         assert demand < usable_connections, (
             f"prod {label} Postgres demand {demand} leaves no headroom under "
             f"{usable_connections} usable connections (max_connections={max_connections})"
         )
+
+
+def test_live_postgres_max_connections_200_is_insufficient_until_500_restart_window(
+    prod: dict[str, dict],
+) -> None:
+    """The captured live prod cluster still runs 200; the six-pod budget requires the 500 window."""
+    committed_cluster: Final = yaml.safe_load(
+        (Path(__file__).resolve().parents[2] / "deploy" / "prod" / "litellm-postgres-cluster.yaml").read_text()
+    )
+    committed_max: Final = int(committed_cluster["spec"]["postgresql"]["parameters"]["max_connections"])
+    live_cluster: Final = yaml.safe_load(
+        (
+            Path(__file__).resolve().parents[2]
+            / "deploy"
+            / "rollback"
+            / "prod-live-20261228"
+            / "cluster_adeo-litellm-postgres.yaml"
+        ).read_text()
+    )
+    live_max: Final = int(live_cluster["spec"]["postgresql"]["parameters"]["max_connections"])
+    assert live_max < committed_max
+
+    demands: Final = _prod_postgres_budget(prod)
+    live_usable: Final = live_max - 3
+    committed_usable: Final = committed_max - 3
+    assert demands.base >= live_usable, (
+        f"captured live max_connections={live_max} ({live_usable} usable) cannot cover base demand "
+        f"{demands.base}; preflight must reject it until the {committed_max} restart window"
+    )
+    assert all(demand < committed_usable for _label, demand in demands.demands())
 
 
 def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: dict[str, dict]) -> None:

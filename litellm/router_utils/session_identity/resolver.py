@@ -24,7 +24,7 @@ to turn 2. The success callback is therefore unnecessary and removed.
 Explicit/header ids short-circuit before request projection and chain building
 so the common case does no hashing work. Shadow teaching of their history is
 controlled by ``SessionIdentityConfig.shadow_teach`` (from
-``SESSION_IDENTITY_SHADOW_TEACH``, default on to preserve baseline id recovery).
+``SESSION_IDENTITY_SHADOW_TEACH``, default off).
 
 The hook never mutates ``data``: it returns a new dict carrying the updated
 metadata bucket (copy-on-write). Covers only the OpenAI chat surface

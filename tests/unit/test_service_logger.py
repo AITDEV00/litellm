@@ -325,6 +325,41 @@ async def test_only_redis_service_spans_carry_the_ambient_key_family(monkeypatch
     }
 
 
+@pytest.mark.asyncio
+async def test_async_service_hooks_skip_payload_when_no_callbacks(monkeypatch):
+    import litellm._service_logger as service_logger_module
+
+    monkeypatch.setattr(litellm, "service_callback", [])
+
+    class _ExplodingPayload:
+        def __init__(self, **kwargs):
+            raise AssertionError("no payload should be built without configured callbacks")
+
+    monkeypatch.setattr(service_logger_module, "ServiceLoggerPayload", _ExplodingPayload)
+    service_logger = ServiceLogging()
+    assert service_logger.is_configured() is False
+
+    await service_logger.async_service_success_hook(
+        service=ServiceTypes.REDIS,
+        call_type="async_get_cache",
+        duration=0.01,
+    )
+    await service_logger.async_service_failure_hook(
+        service=ServiceTypes.REDIS,
+        call_type="async_get_cache",
+        duration=0.01,
+        error="boom",
+    )
+
+
+def test_service_logging_is_configured_for_callbacks_and_mock_testing(monkeypatch):
+    monkeypatch.setattr(litellm, "service_callback", [])
+    assert ServiceLogging().is_configured() is False
+    assert ServiceLogging(mock_testing=True).is_configured() is True
+    monkeypatch.setattr(litellm, "service_callback", ["prometheus_system"])
+    assert ServiceLogging().is_configured() is True
+
+
 def _in_memory_provider(exporter: InMemorySpanExporter) -> TracerProvider:
     provider: Final = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))

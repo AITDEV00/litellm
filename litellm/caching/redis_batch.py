@@ -10,7 +10,6 @@ a cluster pipeline is per node anyway and the existing per-operation paths alrea
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
@@ -34,6 +33,7 @@ from litellm.caching.redis_cache import (
     _get_call_stack_info,  # pyright: ignore[reportPrivateUsage]  # same caller chain every RedisCache method reports
     _run_under_circuit_breaker,  # pyright: ignore[reportPrivateUsage]  # same health signal as every RedisCache method
     log_redis_failure,
+    lua_script_sha1,
 )
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.types.services import ServiceTypes
@@ -65,12 +65,14 @@ class _Op(Generic[_T]):
 
     __slots__ = ("caller", "future", "settled_hooks", "target")
 
-    def __init__(self) -> None:
+    def __init__(self, redis_cache: RedisCache) -> None:
         self.future: Final[asyncio.Future[_T]] = asyncio.get_running_loop().create_future()
         self.future.add_done_callback(_mark_retrieved)
         self.settled_hooks: Final[list[SettledHook[_T]]] = []  # mutable-ok: append-only registry
         self.target: Final = current_service_target()
-        self.caller: Final = _get_call_stack_info()
+        self.caller: Final = (
+            _get_call_stack_info() if redis_cache.service_logger_obj.is_configured() else None
+        )
 
     async def run_settled_hooks(self) -> None:
         for hook in self.settled_hooks:
@@ -132,7 +134,7 @@ class _MGet(_Op[Mapping[str, object]]):
     __slots__ = ("_keys", "_redis_cache")
 
     def __init__(self, redis_cache: RedisCache, keys: Sequence[str]) -> None:
-        super().__init__()
+        super().__init__(redis_cache)
         self._redis_cache: Final = redis_cache
         self._keys: Final[tuple[str, ...]] = tuple(dict.fromkeys(keys))
 
@@ -166,9 +168,9 @@ class _Script(_Op[object]):
         keys: Sequence[str],
         args: Sequence[_ScriptArg],
     ) -> None:
-        super().__init__()
+        super().__init__(redis_cache)
         self._redis_cache: Final = redis_cache
-        self._sha: Final = hashlib.sha1(source.encode()).hexdigest()  # noqa: S324  # EVALSHA identifies scripts by SHA-1
+        self._sha: Final = lua_script_sha1(source)
         self._run: Final = run
         self._keys: Final[tuple[str, ...]] = tuple(keys)
         self._args: Final[tuple[_ScriptArg, ...]] = tuple(args)
@@ -189,7 +191,7 @@ class _Increment(_Op[float]):
     __slots__ = ("_key", "_redis_cache", "_ttl", "_value")
 
     def __init__(self, redis_cache: RedisCache, key: str, value: float, ttl: int | None) -> None:
-        super().__init__()
+        super().__init__(redis_cache)
         self._redis_cache: Final = redis_cache
         self._key: Final = key
         self._value: Final = value
@@ -222,7 +224,7 @@ class _Set(_Op[None]):
     __slots__ = ("_key", "_redis_cache", "_ttl", "_value")
 
     def __init__(self, redis_cache: RedisCache, key: str, value: object, ttl: float | None) -> None:
-        super().__init__()
+        super().__init__(redis_cache)
         self._redis_cache: Final = redis_cache
         self._key: Final = key
         self._value: Final = value
@@ -250,7 +252,7 @@ class _Delete(_Op[None]):
     __slots__ = ("_key", "_redis_cache")
 
     def __init__(self, redis_cache: RedisCache, key: str) -> None:
-        super().__init__()
+        super().__init__(redis_cache)
         self._redis_cache: Final = redis_cache
         self._key: Final = key
 
@@ -369,7 +371,11 @@ class RedisBatch:
 
     async def _flush_pipeline(self, ops: Sequence[_Op[object]]) -> None:
         start_time: Final = time.time()
-        target, metadata = _pipeline_service_event(ops)
+        service_event: Final = (
+            _pipeline_service_event(ops)
+            if self.redis_cache.service_logger_obj.is_configured()
+            else None
+        )
         widths: list[int] = []  # mutable-ok: filled while enqueuing
 
         async def run() -> list[object]:
@@ -382,32 +388,36 @@ class RedisBatch:
             replies: Final = await _run_under_circuit_breaker(self.redis_cache._circuit_breaker, self.name, run)  # pyright: ignore[reportPrivateUsage]  # same breaker as the cache's own methods
         except Exception as e:  # noqa: BLE001  # each declaring caller applies its own Redis fallback
             log_redis_failure(verbose_logger, logging.WARNING, f"{self.name}: pipeline of {len(ops)} ops failed", e)
+            if service_event is not None:
+                target, metadata = service_event
+                with service_target(target):
+                    asyncio.create_task(
+                        self.redis_cache.service_logger_obj.async_service_failure_hook(
+                            service=ServiceTypes.REDIS,
+                            duration=time.time() - start_time,
+                            error=e,
+                            call_type=self.name,
+                            start_time=start_time,
+                            end_time=time.time(),
+                            event_metadata=metadata,
+                        )
+                    )
+            for op in ops:
+                op.future.set_exception(e)
+            return
+        if service_event is not None:
+            target, metadata = service_event
             with service_target(target):
                 asyncio.create_task(
-                    self.redis_cache.service_logger_obj.async_service_failure_hook(
+                    self.redis_cache.service_logger_obj.async_service_success_hook(
                         service=ServiceTypes.REDIS,
                         duration=time.time() - start_time,
-                        error=e,
                         call_type=self.name,
                         start_time=start_time,
                         end_time=time.time(),
                         event_metadata=metadata,
                     )
                 )
-            for op in ops:
-                op.future.set_exception(e)
-            return
-        with service_target(target):
-            asyncio.create_task(
-                self.redis_cache.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=time.time() - start_time,
-                    call_type=self.name,
-                    start_time=start_time,
-                    end_time=time.time(),
-                    event_metadata=metadata,
-                )
-            )
         retries: list[Awaitable[None]] = []  # mutable-ok: collected while slicing replies
         offset = 0
         for op, width in zip(ops, widths):

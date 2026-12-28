@@ -78,6 +78,7 @@ def test_tpm_rpm_updated():
         "model_name": model_group,
         "litellm_params": {"model": deployment},
         "model_info": {"id": deployment_id},
+        "rpm": 10,
     }
 
     start_time = time.time()
@@ -100,6 +101,75 @@ def test_tpm_rpm_updated():
 
 
 # test_tpm_rpm_updated()
+
+
+@pytest.mark.usefixtures("restore_verbose_logger_level")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_check", [False, True])
+@pytest.mark.parametrize("rpm_limit", [pytest.param(None, id="absent"), pytest.param(float("inf"), id="infinite")])
+async def test_pre_call_check_skips_rpm_increment_without_finite_rpm_limit(
+    async_check: bool, rpm_limit: float | None
+) -> None:
+    test_cache: Final = DualCache()
+    lowest_tpm_logger: Final = LowestTPMLoggingHandler(router_cache=test_cache)
+    deployment: Final = {
+        "model_name": "gpt-3.5-turbo",
+        "litellm_params": {"model": "azure/gpt-4.1-mini"},
+        "model_info": {"id": "1234"},
+        "tpm": 1000,
+        **({"rpm": rpm_limit} if rpm_limit is not None else {}),
+    }
+    if async_check:
+        await lowest_tpm_logger.async_pre_call_check(deployment=deployment, parent_otel_span=None)
+    else:
+        lowest_tpm_logger.pre_call_check(deployment=deployment)
+    current_minute: Final = get_utc_datetime().strftime("%H-%M")
+    rpm_key: Final = f"1234:azure/gpt-4.1-mini:rpm:{current_minute}"
+    assert test_cache.get_cache(key=rpm_key) is None
+
+
+@pytest.mark.usefixtures("restore_verbose_logger_level")
+def test_common_checks_skips_token_counter_without_finite_tpm_limit() -> None:
+    strategy: Final = LowestTPMLoggingHandler(router_cache=DualCache())
+    deployment: Final = {
+        "model_name": "gpt-3.5-turbo",
+        "litellm_params": {"model": "azure/gpt-4.1-mini"},
+        "model_info": {"id": "1234"},
+    }
+    with patch("litellm.router_strategy.lowest_tpm_rpm_v2.token_counter", side_effect=AssertionError("unused")):
+        selected: Final = strategy._common_checks_available_deployment(
+            model_group="gpt-3.5-turbo",
+            healthy_deployments=[deployment],
+            tpm_keys=[],
+            tpm_values=[],
+            rpm_keys=[],
+            rpm_values=[],
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    assert selected == deployment
+
+
+@pytest.mark.usefixtures("restore_verbose_logger_level")
+def test_common_checks_counts_tokens_when_a_finite_tpm_limit_exists() -> None:
+    strategy: Final = LowestTPMLoggingHandler(router_cache=DualCache())
+    deployment: Final = {
+        "model_name": "gpt-3.5-turbo",
+        "litellm_params": {"model": "azure/gpt-4.1-mini"},
+        "model_info": {"id": "1234"},
+        "tpm": 1000,
+    }
+    with patch("litellm.router_strategy.lowest_tpm_rpm_v2.token_counter", return_value=42) as token_counter_mock:
+        selected: Final = strategy._common_checks_available_deployment(
+            model_group="gpt-3.5-turbo",
+            healthy_deployments=[deployment],
+            tpm_keys=[],
+            tpm_values=[],
+            rpm_keys=[],
+            rpm_values=[],
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    token_counter_mock.assert_called_once()
+    assert selected == deployment
 
 
 @pytest.mark.usefixtures("restore_verbose_logger_level")

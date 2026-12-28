@@ -85,6 +85,8 @@ from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretField
 
 
 class _HealthBacklogResponse(TypedDict):
+    scope: ReadOnly[Literal["worker"]]
+    worker_pid: ReadOnly[int]
     in_flight_requests: ReadOnly[int]
     admitted_requests: ReadOnly[int]
     queued_requests: ReadOnly[int]
@@ -2003,15 +2005,19 @@ async def health_readiness_details(response: Response):
 )
 async def health_backlog():
     """
-    Returns the number of HTTP requests currently in-flight on this uvicorn worker.
+    Returns the in-flight and admission counters for the single worker process
+    that served this request.
 
-    Use this to measure per-pod queue depth. A high value means the worker is
-    processing many concurrent requests — requests arriving now will have to wait
-    for the event loop to get to them, adding latency before LiteLLM even starts
-    its own timer.
+    Granian load-balances connections across worker processes, so a call reaches
+    one worker and its counters are that worker's, never a pod or fleet total.
+    ``scope`` and ``worker_pid`` identify the sample. To aggregate across
+    workers and pods, sum the multiprocess Prometheus series
+    (``litellm_in_flight_requests`` and ``litellm_admission_*``).
     """
     stats: Final = get_admission_control_stats()
     response: Final[_HealthBacklogResponse] = {
+        "scope": "worker",
+        "worker_pid": os.getpid(),
         "in_flight_requests": get_in_flight_requests(),
         "admitted_requests": stats.admitted,
         "queued_requests": stats.queued,

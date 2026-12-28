@@ -50,25 +50,26 @@ def _iter_chunked_bytes(data: bytes, chunk_size: int) -> Iterator[bytes]:
 def iter_json_bytes(value: object, *, chunk_size: int = JSON_STREAM_CHUNK_BYTES) -> Iterator[bytes]:
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
-    pending = b""  # rebind-ok: streaming chunk carryover buffer
+    pending: Final = bytearray()
     for part in json.JSONEncoder().iterencode(value):
         encoded = part.encode("utf-8")
         if not encoded:
             continue
+        if len(pending) + len(encoded) < chunk_size:
+            pending.extend(encoded)
+            continue
         if pending:
             needed = chunk_size - len(pending)
-            if len(encoded) < needed:
-                pending += encoded
-                continue
-            yield pending + encoded[:needed]
+            pending.extend(encoded[:needed])
+            yield bytes(pending)
+            pending.clear()
             encoded = encoded[needed:]
-            pending = b""
         if len(encoded) >= chunk_size:
             yield from _iter_chunked_bytes(encoded, chunk_size)
         elif encoded:
-            pending = encoded
+            pending.extend(encoded)
     if pending:
-        yield pending
+        yield bytes(pending)
 
 
 async def aiter_json_bytes(value: object, *, chunk_size: int = JSON_STREAM_CHUNK_BYTES) -> AsyncIterator[bytes]:

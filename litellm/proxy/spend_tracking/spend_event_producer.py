@@ -18,14 +18,21 @@ the writer stuck mid-send, only an event whose bytes are still in the producer's
 the unavailable policy; the connection is aborted first so the sidecar discards the truncated line
 instead of also counting it. Events from one uvicorn worker are handled in the order it produced them;
 events from different workers interleave, exactly like the in-process callbacks do today.
+
+Each worker exports ``litellm_collector_queue_depth`` and the queued/sent/fallback/dropped event
+counters, and logs availability transitions instead of repeating the same warning on every retry.
 """
+
+from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Final, Literal, TypeAlias
+from functools import lru_cache
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field
@@ -33,14 +40,97 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from litellm._logging import verbose_proxy_logger
 
+if TYPE_CHECKING:
+    from prometheus_client import CollectorRegistry
+
 COLLECTOR_ENV_PREFIX: Final = "LITELLM_COLLECTOR_"
 COLLECTOR_JOB_ROLE: Final = "collector"
 DEFAULT_COLLECTOR_ADDRESS: Final = "unix:///var/run/litellm/collector.sock"
 RECONNECT_BACKOFF_SECONDS: Final = 1.0
 DROP_LOG_EVERY: Final = 1000
+QUEUE_DEPTH_METRIC: Final = "litellm_collector_queue_depth"
 
 UnavailablePolicy: TypeAlias = Literal["fallback", "drop"]
 PublishOutcome: TypeAlias = Literal["queued", "fallback", "dropped"]
+EventOutcome: TypeAlias = Literal["queued", "sent", "fallback", "dropped"]
+ProducerState: TypeAlias = Literal["unknown", "connected", "unavailable", "overloaded", "closing"]
+
+
+class _GaugeLike(Protocol):
+    def set(self, amount: float) -> None: ...
+
+
+class _CounterLike(Protocol):
+    def inc(self, amount: float = 1) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class CollectorProducerMetrics:
+    queue_depth: _GaugeLike
+    queued_events: _CounterLike
+    sent_events: _CounterLike
+    fallback_events: _CounterLike
+    dropped_events: _CounterLike
+
+    def set_queue_depth(self, depth: int) -> None:
+        self.queue_depth.set(float(depth))
+
+    def record_event(self, outcome: EventOutcome) -> None:
+        match outcome:
+            case "queued":
+                self.queued_events.inc()
+            case "sent":
+                self.sent_events.inc()
+            case "fallback":
+                self.fallback_events.inc()
+            case "dropped":
+                self.dropped_events.inc()
+
+
+def create_collector_producer_metrics(registry: CollectorRegistry | None = None) -> CollectorProducerMetrics | None:
+    """Register the producer metrics on ``registry`` (the default registry when omitted)."""
+    try:
+        from prometheus_client import REGISTRY, Counter, Gauge
+    except ImportError:
+        return None
+    target: Final = registry if registry is not None else REGISTRY
+    queue_depth_mode: Final = "livesum" if "PROMETHEUS_MULTIPROC_DIR" in os.environ else "all"
+    try:
+        return CollectorProducerMetrics(
+            queue_depth=Gauge(
+                QUEUE_DEPTH_METRIC,
+                "Spend events buffered by this collector producer",
+                multiprocess_mode=queue_depth_mode,
+                registry=target,
+            ),
+            queued_events=Counter(
+                "litellm_collector_events_queued_total",
+                "Spend events queued for the collector sidecar",
+                registry=target,
+            ),
+            sent_events=Counter(
+                "litellm_collector_events_sent_total",
+                "Spend events written to the collector sidecar",
+                registry=target,
+            ),
+            fallback_events=Counter(
+                "litellm_collector_events_fallback_total",
+                "Spend events run in-process because the collector sidecar was unavailable",
+                registry=target,
+            ),
+            dropped_events=Counter(
+                "litellm_collector_events_dropped_total",
+                "Spend events dropped because the collector sidecar was unavailable",
+                registry=target,
+            ),
+        )
+    except ValueError:
+        return None
+
+
+@lru_cache(maxsize=1)
+def _default_collector_producer_metrics() -> CollectorProducerMetrics | None:
+    return create_collector_producer_metrics()
 
 
 class CollectorSettings(BaseSettings):
@@ -113,7 +203,7 @@ async def open_collector_connection(
 
 def build_spend_event_producer(
     settings: CollectorSettings, fallback: Callable[[bytes], Awaitable[None]]
-) -> "SpendEventProducer | None":
+) -> SpendEventProducer | None:
     """The gateway producer for these settings, or ``None`` when the pipeline stays in-process."""
     if not settings.produces:
         return None
@@ -153,6 +243,7 @@ class SpendEventProducerStats:
     fallback: int
     dropped: int
     connected: bool
+    queue_depth: int
 
 
 class SpendEventProducer:
@@ -169,6 +260,7 @@ class SpendEventProducer:
         open_connection: Callable[
             [CollectorAddress, float], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]
         ] = open_collector_connection,
+        metrics_factory: Callable[[], CollectorProducerMetrics | None] | None = None,
     ) -> None:
         self._address = address
         self._on_unavailable = on_unavailable
@@ -177,6 +269,10 @@ class SpendEventProducer:
         self._fallback = fallback
         self._clock = clock
         self._open_connection = open_connection
+        self._metrics_factory: Final = metrics_factory or _default_collector_producer_metrics
+        self._metrics: CollectorProducerMetrics | None = None
+        self._metrics_initialized = False
+        self._state: ProducerState = "unknown"
         self._queue: asyncio.Queue[bytes] | None = None
         self._writer_task: asyncio.Task[None] | None = None
         self._connection: _Connection | None = None
@@ -195,18 +291,60 @@ class SpendEventProducer:
             fallback=self._fallback_count,
             dropped=self._dropped,
             connected=self._connection is not None,
+            queue_depth=self._queue.qsize() if self._queue is not None else 0,
+        )
+
+    def _get_metrics(self) -> CollectorProducerMetrics | None:
+        if not self._metrics_initialized:
+            self._metrics_initialized = True
+            self._metrics = self._metrics_factory()
+        return self._metrics
+
+    def _record_event(self, outcome: EventOutcome) -> None:
+        metrics: Final = self._get_metrics()
+        if metrics is not None:
+            metrics.record_event(outcome)
+
+    def _update_queue_depth(self) -> None:
+        metrics: Final = self._get_metrics()
+        if metrics is not None:
+            queue: Final = self._queue
+            metrics.set_queue_depth(queue.qsize() if queue is not None else 0)
+
+    def _set_state(self, state: ProducerState, reason: str) -> None:
+        previous: Final = self._state
+        if previous == state:
+            return
+        self._state = state
+        if state == "connected":
+            verbose_proxy_logger.info(
+                "collector: state %s -> connected (%s). stats=%s", previous, reason, self.stats()
+            )
+            return
+        verbose_proxy_logger.warning(
+            "collector: state %s -> %s (%s); applying %s policy. stats=%s",
+            previous,
+            state,
+            reason,
+            self._on_unavailable,
+            self.stats(),
         )
 
     async def publish(self, line: bytes) -> PublishOutcome:
         """Hand one serialized event to the writer task, or apply the unavailable policy right away."""
         if self._closing or self._clock() < self._next_connect_at:
-            return await self._unavailable(line, "sidecar unreachable")
+            reason: Final = "shutdown" if self._closing else "sidecar unreachable"
+            self._set_state("unavailable", reason)
+            return await self._unavailable(line, reason)
         queue: Final = self._ensure_writer()
         try:
             queue.put_nowait(line)
         except asyncio.QueueFull:
+            self._set_state("overloaded", "buffer full")
             return await self._unavailable(line, "buffer full")
         self._queued += 1
+        self._record_event("queued")
+        self._update_queue_depth()
         return "queued"
 
     async def close(self, drain_timeout: float) -> None:
@@ -233,6 +371,7 @@ class SpendEventProducer:
             await self._unavailable(unsent, "shutdown")
         while not queue.empty():
             await self._unavailable(queue.get_nowait(), "shutdown")
+        self._update_queue_depth()
 
     def _take_unsent(self) -> bytes | None:
         """The in-flight event if any of its bytes never left this process, aborting the half-written connection."""
@@ -258,6 +397,7 @@ class SpendEventProducer:
     async def _run_writer(self, queue: asyncio.Queue[bytes]) -> None:
         while True:
             line = await queue.get()
+            self._update_queue_depth()
             try:
                 await self._send(line)
             finally:
@@ -277,10 +417,14 @@ class SpendEventProducer:
             self._in_flight = None
             await self._disconnect()
             self._next_connect_at = self._clock() + RECONNECT_BACKOFF_SECONDS
+            self._set_state("unavailable", f"write failed: {error}")
             await self._unavailable(line, f"write failed: {error}")
             return
         self._in_flight = None
         self._sent += 1
+        self._record_event("sent")
+        if self._state != "connected":
+            self._set_state("connected", "event sent")
 
     async def _connect(self) -> _Connection | None:
         if self._connection is not None and self._connection.alive:
@@ -292,17 +436,10 @@ class SpendEventProducer:
             reader, writer = await self._open_connection(self._address, self._connect_timeout)
         except (ConnectionError, OSError, asyncio.TimeoutError) as error:
             self._next_connect_at = self._clock() + RECONNECT_BACKOFF_SECONDS
-            verbose_proxy_logger.warning(
-                "collector: cannot reach %s (%s); applying %s policy for %.0fs. stats=%s",
-                self._address,
-                error,
-                self._on_unavailable,
-                RECONNECT_BACKOFF_SECONDS,
-                self.stats(),
-            )
+            self._set_state("unavailable", f"cannot reach {self._address}: {error}")
             return None
         self._connection = _Connection(reader=reader, writer=writer)
-        verbose_proxy_logger.info("collector: connected to %s. stats=%s", self._address, self.stats())
+        self._set_state("connected", f"connected to {self._address}")
         return self._connection
 
     async def _disconnect(self) -> None:
@@ -319,6 +456,7 @@ class SpendEventProducer:
     async def _unavailable(self, line: bytes, reason: str) -> PublishOutcome:
         if self._on_unavailable == "fallback":
             self._fallback_count += 1
+            self._record_event("fallback")
             fallback: Final = asyncio.ensure_future(self._run_fallback(line, reason))
             try:
                 await asyncio.shield(fallback)
@@ -327,6 +465,7 @@ class SpendEventProducer:
                 raise
             return "fallback"
         self._dropped += 1
+        self._record_event("dropped")
         if self._dropped % DROP_LOG_EVERY == 1:
             verbose_proxy_logger.warning("collector: dropping spend event (%s). stats=%s", reason, self.stats())
         return "dropped"

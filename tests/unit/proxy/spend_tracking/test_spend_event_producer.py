@@ -1,11 +1,15 @@
 import asyncio
+import logging
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Final
 
 import pytest
 import uvloop
+from prometheus_client import CollectorRegistry
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.spend_tracking.spend_event_producer import (
     AddressError,
     CollectorAddress,
@@ -14,6 +18,7 @@ from litellm.proxy.spend_tracking.spend_event_producer import (
     TcpAddress,
     UnixAddress,
     build_spend_event_producer,
+    create_collector_producer_metrics,
     open_collector_connection,
     parse_collector_address,
 )
@@ -121,6 +126,8 @@ def _producer(
     open_connection: Callable[
         [CollectorAddress, float], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]
     ] = open_collector_connection,
+    metrics_factory=None,
+    clock=time.monotonic,
 ) -> SpendEventProducer:
     return SpendEventProducer(
         address=UnixAddress(path=str(path)),
@@ -129,6 +136,8 @@ def _producer(
         connect_timeout=1.0,
         fallback=fallback,
         open_connection=open_connection,
+        metrics_factory=metrics_factory,
+        clock=clock,
     )
 
 
@@ -357,3 +366,110 @@ async def test_close_flushes_buffered_events_then_refuses_new_ones(tmp_path: Pat
     assert after_close == "fallback"
     assert fallback.lines == [b"late\n"]
     assert producer.stats().connected is False
+
+
+def _sample(registry: CollectorRegistry, name: str) -> float:
+    value: Final = registry.get_sample_value(name)
+    assert value is not None, f"missing metric sample {name}"
+    return value
+
+
+@pytest.mark.asyncio
+async def test_producer_exposes_queue_depth_and_fallback_metrics(tmp_path: Path):
+    registry: Final = CollectorRegistry()
+    metrics: Final = create_collector_producer_metrics(registry=registry)
+    assert metrics is not None
+    fallback: Final = _Fallback()
+    producer: Final = _producer(
+        tmp_path / "missing.sock", fallback, metrics_factory=lambda: metrics
+    )
+    assert await producer.publish(b"event-1\n") == "queued"
+    await asyncio.sleep(0.05)
+    assert await producer.publish(b"event-2\n") == "fallback"
+    await producer.close(drain_timeout=5.0)
+
+    assert fallback.lines == [b"event-1\n", b"event-2\n"]
+    assert _sample(registry, "litellm_collector_queue_depth") == 0.0
+    assert _sample(registry, "litellm_collector_events_queued_total") == 1.0
+    assert _sample(registry, "litellm_collector_events_sent_total") == 0.0
+    assert _sample(registry, "litellm_collector_events_fallback_total") == 2.0
+    assert _sample(registry, "litellm_collector_events_dropped_total") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_producer_exposes_dropped_metrics_under_drop_policy(tmp_path: Path):
+    registry: Final = CollectorRegistry()
+    metrics: Final = create_collector_producer_metrics(registry=registry)
+    assert metrics is not None
+    producer: Final = _producer(
+        tmp_path / "missing.sock",
+        _Fallback(),
+        on_unavailable="drop",
+        metrics_factory=lambda: metrics,
+    )
+    assert await producer.publish(b"event-1\n") == "queued"
+    await asyncio.sleep(0.05)
+    assert await producer.publish(b"event-2\n") == "dropped"
+    await producer.close(drain_timeout=5.0)
+
+    assert _sample(registry, "litellm_collector_events_dropped_total") == 2.0
+    assert _sample(registry, "litellm_collector_events_fallback_total") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_producer_queue_depth_gauge_tracks_buffered_events(tmp_path: Path):
+    registry: Final = CollectorRegistry()
+    metrics: Final = create_collector_producer_metrics(registry=registry)
+    assert metrics is not None
+    async with _Sidecar(tmp_path / "spend.sock") as sidecar:
+        producer: Final = _producer(
+            sidecar.path,
+            _Fallback(),
+            metrics_factory=lambda: metrics,
+            open_connection=_open_with_stalled_drain,
+        )
+        for index in range(3):
+            assert await producer.publish(f"event-{index}\n".encode()) == "queued"
+        await asyncio.sleep(0.1)
+        assert _sample(registry, "litellm_collector_queue_depth") == 2.0
+        await producer.close(drain_timeout=0.2)
+    assert _sample(registry, "litellm_collector_queue_depth") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_producer_logs_availability_transitions_once_per_change(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    now: Final = [0.0]  # mutable-ok: test advances the injected clock
+    fallback: Final = _Fallback()
+    producer: Final = _producer(
+        tmp_path / "spend.sock",
+        fallback,
+        metrics_factory=lambda: None,
+        clock=lambda: now[0],
+    )
+    with caplog.at_level(logging.INFO, logger=verbose_proxy_logger.name):
+        assert await producer.publish(b"event-1\n") == "queued"
+        await asyncio.sleep(0.05)
+        assert await producer.publish(b"event-2\n") == "fallback"
+        await asyncio.sleep(0.05)
+        async with _Sidecar(tmp_path / "spend.sock") as sidecar:
+            now[0] = 2.0
+            assert await producer.publish(b"event-3\n") == "queued"
+            await asyncio.sleep(0.05)
+            await producer.close(drain_timeout=5.0)
+
+    assert fallback.lines == [b"event-1\n", b"event-2\n"]
+    assert sidecar.lines == [b"event-3\n"]
+    warnings: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "state unknown -> unavailable" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    connected: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO and "-> connected" in record.getMessage()
+    ]
+    assert len(connected) == 1

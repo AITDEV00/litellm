@@ -235,11 +235,11 @@ async def test_inferred_id_creates_affinity_pin_end_to_end(dual_cache):
 
 
 @pytest.mark.asyncio
-async def test_explicit_id_shadow_taught_by_default_and_recovered(dual_cache, monkeypatch):
-    """A client that sends an explicit session id gets its history taught under
-    that id by default; a later request that drops the id recovers the SAME id."""
-    monkeypatch.delenv("SESSION_IDENTITY_SHADOW_TEACH", raising=False)
-    resolver = _resolver(dual_cache)
+async def test_explicit_id_shadow_taught_when_enabled_and_recovered(dual_cache):
+    """When shadow teaching is explicitly enabled, a client that sends an explicit
+    session id gets its history taught under that id; a later request that drops
+    the id recovers the SAME id."""
+    resolver = _resolver(dual_cache, shadow_teach=True)
     assert resolver.config.shadow_teach is True
     out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "ABC"}})
     assert out1["metadata"]["session_id"] == "ABC"  # explicit id passes through
@@ -255,9 +255,9 @@ async def test_explicit_id_shadow_taught_by_default_and_recovered(dual_cache, mo
 
 @pytest.mark.asyncio
 async def test_header_session_id_shadow_taught_and_recovered(dual_cache):
-    """A header session id also shadows its history by default, so dropping the
-    header later recovers the same id from lineage."""
-    resolver = _resolver(dual_cache)
+    """With shadow teaching enabled, a header session id also shadows its history,
+    so dropping the header later recovers the same id from lineage."""
+    resolver = _resolver(dual_cache, shadow_teach=True)
     out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "x-litellm-session-id": "header-ABC"})
     assert "metadata" not in out1
 
@@ -273,7 +273,7 @@ async def test_header_session_id_shadow_taught_and_recovered(dual_cache):
 async def test_oversize_explicit_id_is_not_shadow_taught(dual_cache):
     """An explicit id above the size cap is not written into lineage, so a later
     id-less request cannot recover it (and keys do not store huge id copies)."""
-    resolver = _resolver(dual_cache)
+    resolver = _resolver(dual_cache, shadow_teach=True)
     huge = "x" * 5000
     out1 = await _hook(resolver, {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": huge}})
     assert out1["metadata"]["session_id"] == huge
@@ -290,7 +290,7 @@ async def test_oversize_explicit_id_is_not_shadow_taught(dual_cache):
 @pytest.mark.asyncio
 async def test_explicit_shadow_teach_store_failure_is_isolated(dual_cache, monkeypatch):
     """A failing shadow-teach write must never block or alter an explicit-id request."""
-    resolver = _resolver(dual_cache)
+    resolver = _resolver(dual_cache, shadow_teach=True)
 
     async def _failing_teach_authoritative(*args, **kwargs):
         raise RuntimeError("store unavailable")
@@ -311,7 +311,7 @@ async def test_explicit_shadow_teach_preparation_failure_is_isolated(dual_cache,
         raise RuntimeError("projection failed")
 
     monkeypatch.setattr(resolver_module, "project_request", _boom)
-    resolver = _resolver(dual_cache)
+    resolver = _resolver(dual_cache, shadow_teach=True)
     data = {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "ABC"}}
     out = await _hook(resolver, data)
     assert out is data
@@ -362,7 +362,8 @@ async def test_explicit_metadata_id_short_circuits_projection_and_chain(dual_cac
 
     monkeypatch.setattr(resolver_module, "project_request", _boom)
     monkeypatch.setattr(resolver_module, "build_chain", _boom)
-    resolver = _resolver(dual_cache, shadow_teach=False)
+    resolver = _resolver(dual_cache)
+    assert resolver.config.shadow_teach is False
     data = {"model": MODEL, "messages": _big_messages(), "metadata": {"session_id": "client-owned"}}
     out = await _hook(resolver, data)
     assert out is data
@@ -380,7 +381,7 @@ async def test_header_session_id_short_circuits_without_mutating_metadata(dual_c
 
     monkeypatch.setattr(resolver_module, "project_request", _boom)
     monkeypatch.setattr(resolver_module, "build_chain", _boom)
-    resolver = _resolver(dual_cache, shadow_teach=False)
+    resolver = _resolver(dual_cache)
 
     normalized = {"model": MODEL, "messages": _big_messages(), "litellm_session_id": "from-header"}
     out = await _hook(resolver, normalized)
@@ -395,8 +396,8 @@ async def test_header_session_id_short_circuits_without_mutating_metadata(dual_c
 
 @pytest.mark.asyncio
 async def test_explicit_id_shadow_teach_can_be_disabled_by_env(dual_cache, monkeypatch):
-    """SESSION_IDENTITY_SHADOW_TEACH=false opts out: an explicit id is not
-    taught, so a later id-less request does not recover it."""
+    """SESSION_IDENTITY_SHADOW_TEACH=false (the default) opts out: an explicit id
+    is not taught, so a later id-less request does not recover it."""
     monkeypatch.setenv("SESSION_IDENTITY_SHADOW_TEACH", "false")
     resolver = _resolver(dual_cache)
     assert resolver.config.shadow_teach is False

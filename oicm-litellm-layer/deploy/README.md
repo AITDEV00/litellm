@@ -73,7 +73,19 @@ Before any prod apply, run the read-only preflight checks:
 python3 scripts/guarded_apply.py prod --check-only   # fails closed without approval
 kubectl kustomize deploy/overlays/prod | kubectl apply --dry-run=server -f -
 kubectl diff -k deploy/overlays/prod   # exit 1 means a diff was found
+LIVE_MAX=$(kubectl -n adeo-litellm get cluster adeo-litellm-postgres \
+  -o jsonpath='{.spec.postgresql.parameters.max_connections}')
+test "$LIVE_MAX" -ge 500 || {
+  echo "blocked: live Postgres max_connections=$LIVE_MAX; 200 is insufficient for the six-pod budget until the 500 restart window"
+  exit 1
+}
 ```
+
+Live `max_connections: 200` is insufficient for the production connection
+budget: the six-pod base demand is 199 upstream connections against 197 usable
+(200 minus 3 superuser reserve), so a rollout must wait for the planned
+`max_connections: 500` restart and backup window or measured headroom rather
+than treating 200 as acceptable.
 
 The dev guard allows dev applies without the prod approval variables
 (`--check-apply-guard dev` exits 0).
@@ -136,6 +148,19 @@ per worker and queues 64 requests (`max_queued_requests_per_worker: 64`,
 bounded by `--granian_backlog 4096` and `--granian_backpressure 512`. Health and
 metrics paths stay exempt. The six-pod deployment runs `maxSurge: 0` and
 `maxUnavailable: 1`, leaving five pods and 12,800 admission slots during rollout.
+The PodDisruptionBudget uses `maxUnavailable: 1`, so a node drain evicts one pod
+at a time and keeps five healthy; there is no `--granian_workers_lifetime`
+recycle because a worker recycle bypasses `/health/drain` and can cut active
+streams. `SESSION_IDENTITY_SHADOW_TEACH=false` disables shadow teaching in both
+environments.
+
+`/health/backlog` reports counters for the single worker process that served the
+request (`scope: "worker"`, `worker_pid`), not a pod or fleet aggregate; use the
+multiprocess Prometheus series (`litellm_in_flight_requests`,
+`litellm_admission_*`) to aggregate across workers and pods. The collector
+producer exports `litellm_collector_queue_depth` and the
+`litellm_collector_events_{queued,sent,fallback,dropped}_total` counters, and logs
+availability transitions once per change instead of on every retry.
 
 `general_settings.model_max_parallel_requests` can cap a model group across
 every worker and replica. The v3 limiter turns an entry into a `model` descriptor
@@ -172,15 +197,19 @@ password secret. The Postgres manifest requests 2 CPU / 8Gi memory and limits
 8 CPU / 16Gi with `shared_buffers 4GB`, `effective_cache_size 12GB`, and
 `max_connections 500`. That static parameter waits for the planned restart and
 backup window and is not part of the gateway overlay. Live prod still reports
-`max_connections` 200 and the legacy `litellm-redis-config` ConfigMap reports
-`maxmemory 512mb`; the rollback package pins those live values, so reconcile the
-drift before any rollout that expects the committed values.
+`max_connections` 200, which is insufficient for the six-pod budget and blocks
+rollout until the 500 restart window or measured preflight headroom; the legacy
+`litellm-redis-config` ConfigMap reports `maxmemory 512mb` and the rollback
+package pins those live values, so reconcile the drift before any rollout that
+expects the committed values.
 
 Connection budget: `database_connection_pool_limit: 6` keeps each worker's
 Prisma pool to loopback PgBouncer at 6, or 48 client connections per eight-worker
 pod. PgBouncer's `max_db_connections=20` caps upstream connections to Postgres at
-20 per pod, so 6 pods use at most 120; a `maxSurge: 0` / `maxUnavailable: 1`
-rollout runs five pods and uses at most 100, well under the 500 ceiling.
+20 per pod, so 6 pods use at most 120. The base demand is 199 upstream
+connections (120 PgBouncer plus broker 4, non-gateway reserve 25, and failover
+reserve 50) against 497 usable under `max_connections 500`; live `200` leaves
+only 197 usable and is therefore insufficient until the 500 window.
 
 | Capacity item | Value |
 |---|---|
@@ -195,6 +224,7 @@ rollout runs five pods and uses at most 100, well under the 500 ceiling.
 | Prisma pool per worker | 6 |
 | PgBouncer upstream connections per pod | 20 |
 | Postgres `max_connections` (manifest) | 500 |
+| Postgres `max_connections` (live prod) | 200, insufficient until the 500 restart window |
 
 Each pod also runs the collector sidecar at request 500m / 1Gi, limit 1 / 2Gi.
 The production image, replica count, Redis config, and Postgres static parameter
@@ -266,8 +296,9 @@ server-side dry-run on each standalone file during preflight, then apply
 `deploy/prod/litellm-redis-cache.yaml`, `deploy/prod/litellm-redis-coordination.yaml`,
 and finally the gateway overlay. The legacy `litellm-redis` stays untouched as
 the rollback target. The Postgres `max_connections: 500` change is a separate
-planned restart-and-backup window; the current `200` setting still covers the
-gateway's PgBouncer budget, but do not expect `500` until that window runs.
+planned restart-and-backup window; live `200` is insufficient for the six-pod
+connection budget and blocks rollout until that window runs or measured
+preflight proves adequate headroom.
 
 ## Image pins
 
@@ -520,9 +551,10 @@ the release-created objects are listed in `release-created.txt` and remain for
 optional explicit cleanup with no automatic delete or prune. The captured CNPG
 `Cluster` restores config/spec only, not data; a parameter change such as
 `max_connections` can restart the Postgres primary. Live prod reports
-`max_connections` 200 while the committed manifest says 500, and the package
-captures the live 200 baseline; reconcile that drift in a planned restart window
-before a release that expects 500. Restoring configuration does not undo Prisma
+`max_connections` 200 while the committed manifest says 500; 200 is insufficient
+for the six-pod connection budget and the package captures the live 200 baseline,
+so rollout is blocked until the planned 500 restart window or measured preflight
+proves adequate headroom. Restoring configuration does not undo Prisma
 migrations; check the newest `_prisma_migrations` row against the capture
 timestamp first. No prod rollout without explicit user approval.
 
@@ -565,9 +597,11 @@ overlay:
 python -m pytest tests/deploy/ -q
 ```
 
-Dev's PodDisruptionBudget uses `maxUnavailable: 1` instead of the base
-`minAvailable: 1`, because a single dev replica cannot drain with
-`minAvailable: 1`. Prod keeps `minAvailable: 1`.
+Dev inherits the base PodDisruptionBudget's `maxUnavailable: 1`, which lets a
+single dev replica drain; prod's six replicas allow one voluntary disruption and
+keep five healthy. The base Deployment does not set
+`--granian_workers_lifetime` because Granian's recycle path bypasses
+`/health/drain`.
 
 The CNPG cluster manifests in `deploy/prod/litellm-postgres-cluster.yaml` and
 `deploy/dev/litellm-postgres-dev-cluster.yaml` carry two distinct parameter

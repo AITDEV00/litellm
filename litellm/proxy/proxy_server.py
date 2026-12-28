@@ -13000,9 +13000,7 @@ async def moderations(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data: dict = {"litellm_call_id": litellm_call_id}
     try:
-        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
-        data = meteorjson.loads(body) | data
+        data = (await read_request_body(request=request)) | data
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -13120,9 +13118,7 @@ async def audio_speech(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data: dict = {"litellm_call_id": litellm_call_id}
     try:
-        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
-        data = meteorjson.loads(body) | data
+        data = (await read_request_body(request=request)) | data
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -13975,9 +13971,7 @@ async def create_assistant(
     global proxy_logging_obj
     data = {}  # ensure data always dict
     try:
-        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
-        data = meteorjson.loads(body)
+        data = await read_request_body(request=request)
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -14275,9 +14269,7 @@ async def add_messages(
     global proxy_logging_obj
     data: dict = {}
     try:
-        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
-        data = meteorjson.loads(body)
+        data = await read_request_body(request=request)
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -14425,8 +14417,7 @@ async def run_thread(
     global proxy_logging_obj
     data: dict = {}
     try:
-        body: Final = await request.body()
-        data = meteorjson.loads(body)
+        data = await read_request_body(request=request)
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
             data=data,

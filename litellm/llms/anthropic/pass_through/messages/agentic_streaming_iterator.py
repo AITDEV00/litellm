@@ -15,14 +15,15 @@ execute it.
 """
 
 import asyncio
+import codecs
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_KEEPALIVE_PING_BYTES
-from litellm.litellm_core_utils.core_helpers import loads_json_object
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -54,27 +55,49 @@ async def _anext_or_none(iterator: AsyncIterator) -> bytes | None:
 # ---------------------------------------------------------------------------
 
 
-def _parse_sse_events(raw: bytes) -> list[tuple]:
-    """Return a list of (event_type, parsed_data_dict) from raw SSE bytes."""
-    text: Final = raw.decode("utf-8", errors="replace")
-    lines: Final = text.split("\n")
-    events: Final[list[tuple]] = []
-    current_event_type: str | None = None
+def _parse_sse_line(
+    line: str, current_event_type: str | None
+) -> tuple[str | None, tuple[str, dict[str, object]] | None]:
+    stripped: Final = line.strip()
+    if stripped.startswith("event:"):
+        return stripped[len("event:") :].strip(), None
+    if not stripped.startswith("data:"):
+        return current_event_type, None
+    named_event_type: Final = current_event_type
+    loaded: Final = loads_json_object(stripped[len("data:") :])
+    if loaded is None:
+        return None, None
+    data: Final = cast("dict[str, object]", loaded)  # cast-ok: loads_json_object returns a JSON object mapping
+    raw_event_type: Final = named_event_type or data.get("type", "")
+    event_type: Final = raw_event_type if isinstance(raw_event_type, str) else ""
+    return None, (event_type, data)
 
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("event:"):
-            current_event_type = stripped[len("event:") :].strip()
+
+def _iter_sse_events_from_chunks(raw_chunks: Sequence[bytes]) -> Iterator[tuple[str, dict[str, object]]]:
+    decoder: Final = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pending: str = ""  # rebind-ok: line carryover across transport chunks
+    current_event_type: str | None = None  # rebind-ok: SSE event-name state across lines
+    for raw in raw_chunks:
+        if not (decoded := decoder.decode(raw)):
             continue
-        if not stripped.startswith("data:"):
-            continue
-        named_event_type = current_event_type
-        current_event_type = None
-        data = loads_json_object(stripped[len("data:") :])
-        if data is None:
-            continue
-        events.append((named_event_type or data.get("type", ""), data))
-    return events
+        pending += decoded
+        while (newline := pending.find("\n")) != -1:
+            current_event_type, event = _parse_sse_line(pending[:newline], current_event_type)
+            pending = pending[newline + 1 :]
+            if event is not None:
+                yield event
+    pending += decoder.decode(b"", final=True) + "\n"
+    for pending_line in pending.split("\n"):
+        current_event_type, event = _parse_sse_line(pending_line, current_event_type)
+        if event is not None:
+            yield event
+
+
+def _parse_sse_events(  # pyright: ignore[reportUnusedFunction]  # tests exercise this parser directly
+    raw: bytes,
+) -> list[tuple[str, dict[str, object]]]:
+    """Return a list of (event_type, parsed_data_dict) from raw SSE bytes."""
+    return list(_iter_sse_events_from_chunks((raw,)))
 
 
 def _handle_message_start(data: dict, response: dict) -> None:
@@ -215,6 +238,7 @@ class AgenticAnthropicStreamingIterator:
         self._follow_up_chunk_task: asyncio.Task | None = None
         self._replay_index = 0
         self._error_emitted = False
+        self._held_server_fulfilled_tool_use: bool | None = None
 
     @property
     def has_buffered_provider_output(self) -> bool:
@@ -310,17 +334,25 @@ class AgenticAnthropicStreamingIterator:
     def _buffer_holds_server_fulfilled_tool_use(self) -> bool:
         if not self._server_fulfilled_tool_names:
             return False
-        started_blocks: Final = (
-            data.get("content_block")
-            for event_type, data in _parse_sse_events(b"".join(self._collected_bytes))
-            if event_type == "content_block_start"
-        )
-        return any(
-            isinstance(block, dict)
-            and block.get("type") == "tool_use"
-            and block.get("name") in self._server_fulfilled_tool_names
-            for block in started_blocks
-        )
+        cached: Final = self._held_server_fulfilled_tool_use
+        if cached is not None:
+            return cached
+        found: Final = self._scan_server_fulfilled_tool_use()
+        if self._stream_exhausted:
+            self._held_server_fulfilled_tool_use = found
+        return found
+
+    def _scan_server_fulfilled_tool_use(self) -> bool:
+        for event_type, data in _iter_sse_events_from_chunks(self._collected_bytes):
+            if event_type != "content_block_start":
+                continue
+            if (
+                (block := as_str_mapping(data.get("content_block"))) is not None
+                and block.get("type") == "tool_use"
+                and block.get("name") in self._server_fulfilled_tool_names
+            ):
+                return True
+        return False
 
     @staticmethod
     async def _settle_task(task: asyncio.Task | None) -> None:
@@ -400,6 +432,9 @@ class AgenticAnthropicStreamingIterator:
                 self._model,
                 str(e),
             )
+        finally:
+            if not self._hold_back:
+                self._collected_bytes.clear()
 
     @staticmethod
     def _rebuild_anthropic_response_from_sse(
@@ -416,8 +451,6 @@ class AgenticAnthropicStreamingIterator:
         - message_delta   -> stop_reason, output usage
         - message_stop    -> end
         """
-        events: Final = _parse_sse_events(b"".join(raw_bytes))
-
         content: Final[list[dict[str, object]]] = []
         response: Final[dict[str, object]] = {
             "id": "",
@@ -432,7 +465,7 @@ class AgenticAnthropicStreamingIterator:
         content_blocks: Final[dict[int, dict[str, object]]] = {}
         saw_message_start = False
 
-        for event_type, data in events:
+        for event_type, data in _iter_sse_events_from_chunks(raw_bytes):
             if event_type == "message_start":
                 saw_message_start = True
                 _handle_message_start(data, response)

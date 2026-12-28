@@ -200,7 +200,7 @@ def _exception_left_unconsumed(queue: "asyncio.Queue[bytes | None | BaseExceptio
 
 
 def _sse_event(event_type: str, payload: Mapping[str, object]) -> bytes:
-    return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n".encode()
+    return f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
 
 
 def _incomplete_stream_error_sse_event() -> bytes:
@@ -586,7 +586,9 @@ class BaseAnthropicMessagesStreamingIterator:
         """
         if isinstance(chunk, dict):
             event_type: Final[str] = str(chunk.get("type", "message"))
-            payload: Final = f"event: {event_type}\ndata: {json.dumps(chunk)}\n\n"
+            payload: Final = (
+                f"event: {event_type}\ndata: {json.dumps(chunk, ensure_ascii=False, separators=(',', ':'))}\n\n"
+            )
             return payload.encode()
         else:
             # For non-dict chunks, return as is

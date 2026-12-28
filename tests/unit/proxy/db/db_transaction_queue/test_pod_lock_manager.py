@@ -471,3 +471,18 @@ async def test_acquire_lock_own_lock_not_reentrant(pod_lock_manager, mock_redis)
 
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job", allow_reentrant=False) is False
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job") is True
+
+
+@pytest.mark.asyncio
+async def test_pod_lock_events_skip_tasks_without_service_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    import litellm.proxy.db.db_transaction_queue.pod_lock_manager as pod_lock_module
+
+    monkeypatch.setattr(litellm, "service_callback", [])
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("pod lock telemetry must be skipped without configured callbacks")
+
+    monkeypatch.setattr(pod_lock_module.asyncio, "create_task", _boom)
+    assert PodLockManager._emit_acquired_lock_event(cronjob_id="job", pod_id="pod") is None
+    assert PodLockManager._emit_released_lock_event(cronjob_id="job", pod_id="pod") is None

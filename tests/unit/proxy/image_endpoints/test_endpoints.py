@@ -141,10 +141,30 @@ async def test_image_generation_prompt_rerouting(monkeypatch):
     assert response.headers.get("x-callback-test") == "value"
 
 
+def _snapshot_upload_body(body: io.BytesIO) -> io.BytesIO:
+    snapshot: Final = io.BytesIO(body.getvalue())
+    snapshot.name = body.name
+    snapshot.content_type = getattr(body, "content_type", None)
+    return snapshot
+
+
+def _snapshot_upload_field(value: Any) -> Any:
+    if isinstance(value, list) and all(isinstance(item, io.BytesIO) for item in value):
+        return [_snapshot_upload_body(item) for item in value]
+    if isinstance(value, io.BytesIO):
+        return _snapshot_upload_body(value)
+    return value
+
+
 def _image_edit_client(monkeypatch, captured: Dict[str, Any]) -> TestClient:
     class CaptureProcessing:
         def __init__(self, data: Dict[str, Any]) -> None:
-            captured.update(data)
+            captured.update(
+                {
+                    key: _snapshot_upload_field(value) if key in ("image", "mask", "markup") else value
+                    for key, value in data.items()
+                }
+            )
 
         async def base_process_llm_request(self, **_: Any) -> Dict[str, Any]:
             return {"data": [{"b64_json": "aGk="}]}
@@ -1463,7 +1483,7 @@ def test_an_image_rejected_after_serving_keeps_its_spend_under_the_served_model_
 
 
 @pytest.mark.asyncio
-async def test_uploadfile_to_bytesio_copies_in_chunks_and_rewinds() -> None:
+async def test_uploadfile_to_bytesio_reuses_seekable_file_without_copying() -> None:
     class _TrackingBuffer(io.BytesIO):
         def __init__(self, data: bytes) -> None:
             super().__init__(data)
@@ -1475,12 +1495,75 @@ async def test_uploadfile_to_bytesio_copies_in_chunks_and_rewinds() -> None:
 
     payload: Final = b"\x89PNG\r\n\x1a\ntree"
     tracked: Final = _TrackingBuffer(payload)
-    upload: Final = FastAPIUploadFile(file=tracked, filename="tree.png")
+    upload: Final = FastAPIUploadFile(
+        file=tracked,
+        filename="tree.png",
+        headers={"content-type": "image/png"},
+    )
+
+    buffer: Final = await endpoints.uploadfile_to_bytesio(upload)
+
+    assert buffer is tracked
+    assert buffer.getvalue() == payload
+    assert buffer.name == "tree.png"
+    assert buffer.content_type == "image/png"
+    assert buffer.tell() == 0
+    assert not tracked.read_sizes
+
+
+@pytest.mark.asyncio
+async def test_uploadfile_to_bytesio_wraps_seekable_file_without_attributes() -> None:
+    import tempfile
+
+    payload: Final = b"\x89PNG\r\n\x1a\ntree"
+    tracked: Final = tempfile.SpooledTemporaryFile()
+    tracked.write(payload)
+    tracked.seek(0)
+    upload: Final = FastAPIUploadFile(
+        file=tracked,
+        filename="tree.png",
+        headers={"content-type": "image/png"},
+    )
+
+    buffer: Final = await endpoints.uploadfile_to_bytesio(upload)
+
+    assert isinstance(buffer, io.BytesIO)
+    assert buffer.getvalue() == payload
+    assert buffer.name == "tree.png"
+    assert buffer.content_type == "image/png"
+    assert buffer.tell() == 0
+    assert tracked.tell() == 0
+    assert buffer.read(3) == payload[:3]
+    assert tracked.tell() == 3
+
+
+@pytest.mark.asyncio
+async def test_uploadfile_to_bytesio_copies_nonseekable_in_chunks_and_rewinds() -> None:
+    class _NonSeekableTrackingBuffer(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.read_sizes: list[int] = []
+
+        def seekable(self) -> bool:
+            return False
+
+        def read(self, size: int = -1) -> bytes:
+            self.read_sizes.append(size)
+            return super().read(size)
+
+    payload: Final = b"\x89PNG\r\n\x1a\ntree"
+    tracked: Final = _NonSeekableTrackingBuffer(payload)
+    upload: Final = FastAPIUploadFile(
+        file=tracked,
+        filename="tree.png",
+        headers={"content-type": "image/png"},
+    )
 
     buffer: Final = await endpoints.uploadfile_to_bytesio(upload)
 
     assert buffer.getvalue() == payload
     assert buffer.name == "tree.png"
+    assert buffer.content_type == "image/png"
     assert buffer.tell() == 0
     assert tracked.read_sizes
     assert all(size > 0 for size in tracked.read_sizes)

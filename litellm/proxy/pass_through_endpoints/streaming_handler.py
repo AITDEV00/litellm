@@ -1,3 +1,4 @@
+import codecs
 import traceback
 from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
@@ -608,9 +609,17 @@ class PassThroughStreamingHandler:
         # errors="replace" so a stream cut mid-multibyte-sequence (client disconnect)
         # still decodes and logs the usage events already received, instead of raising
         # and dropping the whole request from SpendLogs
-        combined_str: Final = b"".join(raw_bytes).decode("utf-8", errors="replace")
-
-        # Split by newlines and filter out empty lines
-        lines: Final = [line.strip() for line in combined_str.split("\n") if line.strip()]
-
+        decoder: Final = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        lines: list[str] = []  # mutable-ok: logging handlers require list[str]
+        pending: str = ""  # rebind-ok: line carryover across transport chunks
+        for raw in raw_bytes:
+            if not (decoded := decoder.decode(raw)):
+                continue
+            pending += decoded
+            while (newline := pending.find("\n")) != -1:
+                if stripped := pending[:newline].strip():
+                    lines.append(stripped)
+                pending = pending[newline + 1 :]
+        pending += decoder.decode(b"", final=True)
+        lines.extend(stripped for pending_line in pending.split("\n") if (stripped := pending_line.strip()))
         return lines

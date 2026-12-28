@@ -9,6 +9,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta
+from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -96,6 +97,37 @@ async def test_verified_premium_priority_counters_roll_over_at_midnight(
     assert all(
         after[key] == int(current.timestamp()) for key in before if key.endswith(":window") and ":demand:" not in key
     )
+
+
+@pytest.mark.asyncio
+async def test_pre_call_check_uses_cached_model_group_info(
+    monkeypatch: pytest.MonkeyPatch, verified_license: LicenseCheck
+) -> None:
+    monkeypatch.setattr(litellm, "priority_reservation", {"high": 0.5})
+    model: Final = "cached-model-group-info"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": model,
+                "litellm_params": {
+                    "model": "openai/cached-model-group-info",
+                    "api_key": "test-key",
+                    "api_base": "http://localhost/test",
+                    "rpm": 10,
+                },
+            }
+        ]
+    )
+    router.cached_model_group_info(model)
+    handler: Final = DynamicRateLimitHandler(
+        internal_usage_cache=DualCache(),
+        license_verifier=verified_license,
+    )
+    handler.update_variables(llm_router=router)
+    with patch.object(router, "get_model_group_info", side_effect=AssertionError("rebuilt model group info")):
+        deployment: Final = {"model_name": model}
+        result: Final = await handler.async_pre_call_check(deployment=deployment, parent_otel_span=None)
+    assert result == deployment
 
 
 @pytest.mark.asyncio

@@ -40,8 +40,6 @@ spec:
             - "--run_granian"
             - "--num_workers"
             - "8"
-            - "--granian_workers_lifetime"
-            - "43200"
             - "--granian_backlog"
             - "4096"
             - "--granian_backpressure"

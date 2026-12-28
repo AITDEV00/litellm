@@ -11,8 +11,9 @@ is logged the first time such a deployment is seen.
 """
 
 import contextlib
+import math
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 
@@ -51,6 +52,16 @@ else:
     Span = Any
 
 
+def _as_mapping(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _v2_tpm_counter_active() -> bool:
+    from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2
+
+    return any(isinstance(callback, LowestTPMLoggingHandler_v2) for callback in litellm.callbacks)
+
+
 class RoutingArgs:
     ttl: int = 60  # 1min (RPM/TPM expire key)
 
@@ -71,6 +82,7 @@ class ModelRateLimitingCheck(CustomLogger):
         # model_ids already warned about itpm/otpm + tpm/rpm on the same deployment,
         # so the warning is logged once per deployment rather than per request.
         self._io_token_conflict_warned_ids: set[str] = set()
+        self._known_model_tpm_finite: dict[str, bool] = {}  # mutable-ok: per-deployment finite-TPM lookup cache
 
     def _warn_io_token_and_tpm_rpm_coexist_once(self, deployment: dict) -> None:
         tpm_limit, rpm_limit = self._get_deployment_limits(deployment)
@@ -105,7 +117,21 @@ class ModelRateLimitingCheck(CustomLogger):
                 parent_otel_span=parent_otel_span,
             )
 
-    def _get_deployment_limits(self, deployment: dict) -> tuple[int | None, int | None]:
+    @staticmethod
+    def _deployment_limit(deployment: Mapping[str, object], field: Literal["tpm", "rpm"]) -> int | float | None:
+        for container in (
+            deployment,
+            _as_mapping(deployment.get("litellm_params")),
+            _as_mapping(deployment.get("model_info")),
+        ):
+            value = container.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return value
+        return None
+
+    def _get_deployment_limits(
+        self, deployment: Mapping[str, object]
+    ) -> tuple[int | float | None, int | float | None]:
         """
         Extract TPM and RPM limits from a deployment configuration.
 
@@ -117,23 +143,43 @@ class ModelRateLimitingCheck(CustomLogger):
         Returns:
             Tuple of (tpm_limit, rpm_limit)
         """
-        # Check top-level
-        tpm = deployment.get("tpm")
-        rpm = deployment.get("rpm")
+        return self._deployment_limit(deployment, "tpm"), self._deployment_limit(deployment, "rpm")
 
-        # Check litellm_params
-        if tpm is None:
-            tpm = deployment.get("litellm_params", {}).get("tpm")
-        if rpm is None:
-            rpm = deployment.get("litellm_params", {}).get("rpm")
+    @staticmethod
+    def _is_finite_limit(limit: float | None) -> bool:
+        return limit is not None and math.isfinite(limit)
 
-        # Check model_info
-        if tpm is None:
-            tpm = deployment.get("model_info", {}).get("tpm")
-        if rpm is None:
-            rpm = deployment.get("model_info", {}).get("rpm")
+    def _finite_deployment_limits(
+        self, deployment: Mapping[str, object]
+    ) -> tuple[int | float | None, int | float | None]:
+        raw_tpm_limit, raw_rpm_limit = self._get_deployment_limits(deployment)
+        tpm_limit: Final = raw_tpm_limit if self._is_finite_limit(raw_tpm_limit) else None
+        rpm_limit: Final = raw_rpm_limit if self._is_finite_limit(raw_rpm_limit) else None
+        model_id: Final = _as_mapping(deployment.get("model_info")).get("id")
+        if model_id is not None:
+            self._known_model_tpm_finite[str(model_id)] = tpm_limit is not None
+        return tpm_limit, rpm_limit
 
-        return tpm, rpm
+    def _should_count_tpm(self, kwargs: Mapping[str, object]) -> bool:
+        if _v2_tpm_counter_active():
+            return False
+        standard_logging_object: Final = kwargs.get("standard_logging_object")
+        model_id: Final = (
+            standard_logging_object.get("model_id")
+            if isinstance(standard_logging_object, Mapping)
+            else kwargs.get("model_id")
+        )
+        if model_id is not None:
+            known: Final = self._known_model_tpm_finite.get(str(model_id))
+            if known is not None:
+                return known
+        if not (
+            "tpm" in kwargs
+            or isinstance(kwargs.get("litellm_params"), Mapping)
+            or isinstance(kwargs.get("model_info"), Mapping)
+        ):
+            return True
+        return self._is_finite_limit(self._deployment_limit(kwargs, "tpm"))
 
     def _get_cache_keys(self, deployment: dict, current_minute: str) -> tuple[str, str]:
         """Get the cache keys for TPM and RPM tracking."""
@@ -184,7 +230,7 @@ class ModelRateLimitingCheck(CustomLogger):
                 )
                 io_reservation_made = True
 
-            tpm_limit, rpm_limit = self._get_deployment_limits(deployment)
+            tpm_limit, rpm_limit = self._finite_deployment_limits(deployment)
 
             # If no limits are set, allow the request
             if tpm_limit is None and rpm_limit is None:
@@ -270,7 +316,7 @@ class ModelRateLimitingCheck(CustomLogger):
                 )
                 io_reservation_made = True
 
-            tpm_limit, rpm_limit = self._get_deployment_limits(deployment)
+            tpm_limit, rpm_limit = self._finite_deployment_limits(deployment)
 
             # If no limits are set, allow the request
             if tpm_limit is None and rpm_limit is None:
@@ -390,8 +436,15 @@ class ModelRateLimitingCheck(CustomLogger):
 
             if not model or not total_tokens:
                 return
+            if not self._should_count_tpm(kwargs):
+                return
 
-            await self._async_count_tokens(f"{model_id}", f"{model}", int(total_tokens))
+            await self._async_count_tokens(
+                f"{model_id}",
+                f"{model}",
+                int(total_tokens),
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
+            )
 
         except Exception as e:
             verbose_router_logger.debug("Error in ModelRateLimitingCheck.async_log_success_event: %s", e)
@@ -399,10 +452,18 @@ class ModelRateLimitingCheck(CustomLogger):
     def _tpm_key(self, model_id: str, model: str) -> str:
         return f"{model_id}:{model}:tpm:{get_utc_datetime().strftime('%H-%M')}"
 
-    async def _async_count_tokens(self, model_id: str, model: str, tokens: int) -> None:
+    async def _async_count_tokens(
+        self,
+        model_id: str,
+        model: str,
+        tokens: int,
+        parent_otel_span: Span | None = None,
+    ) -> None:
         tpm_key: Final = self._tpm_key(model_id, model)
         verbose_router_logger.debug("[TPM TRACKING] Incrementing %s by %s", tpm_key, tokens)
-        await self.dual_cache.async_increment_cache(key=tpm_key, value=tokens, ttl=RoutingArgs.ttl)
+        await self.dual_cache.async_increment_cache_post_call(
+            key=tpm_key, value=tokens, ttl=RoutingArgs.ttl, parent_otel_span=parent_otel_span
+        )
 
     def _count_tokens(self, model_id: str, model: str, tokens: int) -> None:
         self.dual_cache.increment_cache(key=self._tpm_key(model_id, model), value=tokens, ttl=RoutingArgs.ttl)
@@ -422,7 +483,13 @@ class ModelRateLimitingCheck(CustomLogger):
                 await async_io_token_refund_failure(self.dual_cache, kwargs, parent_otel_span=parent_otel_span)
                 return
             await async_io_token_reconcile_success(self.dual_cache, kwargs, None, parent_otel_span=parent_otel_span)
-            await self._async_count_tokens(billed.deployment_id, billed.deployment_name, billed.tokens)
+            if self._should_count_tpm(kwargs):
+                await self._async_count_tokens(
+                    billed.deployment_id,
+                    billed.deployment_name,
+                    billed.tokens,
+                    parent_otel_span=parent_otel_span,
+                )
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(self, kwargs, response_obj, start_time, end_time):
@@ -458,6 +525,8 @@ class ModelRateLimitingCheck(CustomLogger):
 
             if not model or not total_tokens:
                 return
+            if not self._should_count_tpm(kwargs):
+                return
 
             self._count_tokens(f"{model_id}", f"{model}", int(total_tokens))
 
@@ -475,4 +544,5 @@ class ModelRateLimitingCheck(CustomLogger):
             if kwargs.get("call_type") in SETTLED_BY_THE_ASYNC_FAILURE_HOOK:
                 return
             io_token_reconcile_success(self.dual_cache, kwargs, None)
-            self._count_tokens(billed.deployment_id, billed.deployment_name, billed.tokens)
+            if self._should_count_tpm(kwargs):
+                self._count_tokens(billed.deployment_id, billed.deployment_name, billed.tokens)

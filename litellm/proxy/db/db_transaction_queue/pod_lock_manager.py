@@ -196,6 +196,8 @@ end
 
     @staticmethod
     def _emit_acquired_lock_event(cronjob_id: str, pod_id: str):
+        if not service_logger_obj.is_configured():
+            return
         asyncio.create_task(
             service_logger_obj.async_service_success_hook(
                 service=ServiceTypes.POD_LOCK_MANAGER,
@@ -210,6 +212,8 @@ end
 
     @staticmethod
     def _emit_released_lock_event(cronjob_id: str, pod_id: str):
+        if not service_logger_obj.is_configured():
+            return
         asyncio.create_task(
             service_logger_obj.async_service_success_hook(
                 service=ServiceTypes.POD_LOCK_MANAGER,

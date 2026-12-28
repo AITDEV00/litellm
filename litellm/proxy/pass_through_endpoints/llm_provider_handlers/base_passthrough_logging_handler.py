@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
@@ -140,11 +141,11 @@ class BasePassthroughLoggingHandler(ABC):
                 status="success",
             )
 
-            # pretty print standard logging object
-            verbose_proxy_logger.debug(
-                "standard_logging_object= %s",
-                json.dumps(standard_logging_object, indent=4),
-            )
+            if verbose_proxy_logger.isEnabledFor(logging.DEBUG):
+                verbose_proxy_logger.debug(
+                    "standard_logging_object= %s",
+                    json.dumps(standard_logging_object, indent=4),
+                )
             kwargs["standard_logging_object"] = standard_logging_object
 
             # set litellm_call_id to logging response object

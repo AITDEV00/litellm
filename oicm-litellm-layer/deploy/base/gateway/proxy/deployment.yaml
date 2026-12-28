@@ -162,6 +162,8 @@ spec:
               value: "86400"
             - name: SESSION_IDENTITY_CHUNK_SIZE_BYTES
               value: "16384"
+            - name: SESSION_IDENTITY_SHADOW_TEACH
+              value: "false"
             # Rollout window: keep the legacy dual-read path enabled in both
             # environments until every gateway pod has rolled forward to the
             # chunked session-identity store.
@@ -209,12 +211,6 @@ spec:
             - "--run_granian"
             - "--num_workers"
             - "8"
-            # Recycle each granian worker after 12h. Anything that only
-            # ratchets per process (prisma engine high-water marks, arena
-            # fragmentation) is reclaimed on recycle instead of accumulating
-            # for the pod's lifetime.
-            - "--granian_workers_lifetime"
-            - "43200"
             - "--granian_backlog"
             - "4096"
             # Backpressure must exceed admission in-flight + queue (320 + 64).

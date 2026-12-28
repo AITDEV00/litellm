@@ -404,21 +404,60 @@ class TestLoggingWorker:
 
     @pytest.mark.asyncio
     async def test_queue_full_handling(self, logging_worker):
-        """Test that queue full condition is handled gracefully."""
+        """Test that queue full condition is handled gracefully and throttled."""
         # Create a worker with very small queue size
         small_worker = LoggingWorker(timeout=1.0, max_queue_size=2)
         small_worker._ensure_queue()
 
-        # Mock verbose_logger to capture exception messages
         with patch("litellm.litellm_core_utils.logging_worker.verbose_logger") as mock_logger:
-            # Fill the queue beyond capacity
             mock_coro = AsyncMock()
             for _ in range(5):  # More than max_queue_size of 2
                 small_worker.enqueue(mock_coro())
 
-            # Should have logged queue full exceptions
-            exception_calls = [call for call in mock_logger.exception.call_args_list if "queue is full" in str(call)]
-            assert len(exception_calls) > 0
+            assert mock_logger.exception.call_count == 0
+            warning_calls: Final = [call for call in mock_logger.warning.call_args_list if "queue is full" in str(call)]
+            assert len(warning_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_queue_full_log_cooldown_reports_suppressed_count(self):
+        from litellm.litellm_core_utils.logging_worker import _QUEUE_FULL_LOG_COOLDOWN_SECONDS
+
+        worker: Final = LoggingWorker(timeout=1.0, max_queue_size=2)
+        worker._ensure_queue()
+        with patch("litellm.litellm_core_utils.logging_worker.verbose_logger") as mock_logger:
+            result: Final = worker._log_queue_full_throttled()
+            assert result is None
+            worker._log_queue_full_throttled()
+            worker._log_queue_full_throttled()
+            assert len(mock_logger.warning.call_args_list) == 1
+
+            worker._last_queue_full_log_time -= _QUEUE_FULL_LOG_COOLDOWN_SECONDS
+            worker._log_queue_full_throttled()
+            assert len(mock_logger.warning.call_args_list) == 2
+            assert mock_logger.warning.call_args_list[1].args[1] == 2
+
+    @pytest.mark.asyncio
+    async def test_extracted_overflow_tasks_respect_concurrency_batches_and_semaphore(self):
+        worker: Final = LoggingWorker(timeout=5.0, max_queue_size=16, concurrency=2)
+        worker._ensure_queue()
+        worker._sem = asyncio.Semaphore(2)
+        assert worker._queue is not None
+        running: Final = 0
+        max_running: Final = 0
+
+        async def tracked() -> None:
+            nonlocal running, max_running
+            running += 1  # rebind-ok: test concurrency counter
+            max_running = max(max_running, running)  # rebind-ok: test concurrency counter
+            await asyncio.sleep(0.01)
+            running -= 1  # rebind-ok: test concurrency counter
+
+        for _ in range(8):
+            worker.enqueue(tracked())
+        extracted: Final = worker._extract_tasks_from_queue()
+        assert len(extracted) == 8
+        await worker._process_extracted_tasks(extracted)
+        assert max_running <= 2
 
     @pytest.mark.asyncio
     async def test_context_propagation(self, logging_worker):

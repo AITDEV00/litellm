@@ -2452,3 +2452,20 @@ async def test_same_batch_restored_envelopes_merge_overlapping_rows_without_summ
     assert buffer.ledger_batch_id_for_key(REDIS_UPDATE_BUFFER_KEY) == "batch-1"
     await buffer.ack_spend_buffer_entries(REDIS_UPDATE_BUFFER_KEY)
     assert await client.xlen(_UPDATE_STREAM_KEY) == 0
+
+
+@pytest.mark.asyncio
+async def test_redis_update_buffer_skips_gauge_task_without_service_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    import litellm.proxy.db.db_transaction_queue.redis_update_buffer as buffer_module
+    from litellm.types.services import ServiceTypes
+
+    monkeypatch.setattr(litellm, "service_callback", [])
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("buffer telemetry must be skipped without configured callbacks")
+
+    monkeypatch.setattr(buffer_module.asyncio, "create_task", _boom)
+    buffer: Final = RedisUpdateBuffer(redis_cache=None)
+    result: Final = await buffer._emit_new_item_added_to_redis_buffer_event(ServiceTypes.REDIS_SPEND_UPDATE_QUEUE, 1)
+    assert result is None

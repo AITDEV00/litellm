@@ -31,7 +31,6 @@ from litellm.caching.caching import (
     S3Cache,
     record_cache_write_skip,
     response_cache_phase,
-    response_payload_lower_bound_bytes,
 )
 from litellm.constants import CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS, RESPONSE_CACHE_EXCLUDED_PROVIDERS
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
@@ -1214,19 +1213,7 @@ class LLMCachingHandler:
                         )
                     )
                 else:
-                    max_response_bytes: Final = getattr(cache, "max_response_bytes", None)
-                    if (
-                        max_response_bytes is not None
-                        and response_payload_lower_bound_bytes(cacheable_result) > max_response_bytes
-                    ):
-                        record_cache_write_skip("max_response_bytes")
-                        verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
-                        return
                     result_json: Final = cacheable_result.model_dump_json(exclude_unset=True)
-                    if max_response_bytes is not None and len(result_json.encode("utf-8")) > max_response_bytes:
-                        record_cache_write_skip("max_response_bytes")
-                        verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
-                        return
                     create_cache_write_task(
                         lambda: cache.async_add_cache(
                             result_json,

@@ -170,6 +170,8 @@ class DailySpendUpdateQueue(BaseUpdateQueue):
         self,
         queue_size: int | None = None,
     ):
+        if not service_logger_obj.is_configured():
+            return
         asyncio.create_task(
             service_logger_obj.async_service_success_hook(
                 service=ServiceTypes.IN_MEMORY_DAILY_SPEND_UPDATE_QUEUE,

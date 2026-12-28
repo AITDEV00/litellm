@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import math
 import time
 import types
 from collections.abc import Iterator
@@ -115,6 +116,145 @@ async def test_redis_client_init_with_socket_timeout(monkeypatch, redis_no_ping,
     client = redis_cache.init_async_client()
     assert client is not None
     assert client.connection_pool.connection_kwargs["socket_timeout"] == 1.0
+
+
+class _ClosableAsyncClient:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_redis_async_client_is_cached_for_worker_lifetime_and_closed_after_eviction(monkeypatch):
+    from litellm.caching.evicted_client_closer import EvictedClientCloser
+    from litellm.caching.llm_caching_handler import LLMClientCache
+
+    client = _ClosableAsyncClient()
+    pool = MagicMock()
+    client_cache = LLMClientCache(
+        max_size_in_memory=1,
+        evicted_client_closer=EvictedClientCloser(grace_seconds=0),
+    )
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", client_cache)
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+
+    with (
+        patch("litellm._redis.get_redis_client", return_value=MagicMock()),
+        patch("litellm._redis.get_redis_connection_pool", return_value=pool),
+        patch("litellm._redis.get_redis_async_client", return_value=client) as get_async_client,
+    ):
+        redis_cache = RedisCache()
+        assert redis_cache.init_async_client() is client
+        assert redis_cache.init_async_client() is client
+
+    get_async_client.assert_called_once()
+    (ttl_expiry,) = client_cache.ttl_dict.values()
+    assert math.isinf(ttl_expiry)
+
+    client_cache.set_cache("other", object(), loop_bound=False, ttl=1)
+    await asyncio.sleep(0.05)
+    assert client.closed is True
+
+
+@pytest.mark.asyncio
+async def test_lua_script_executor_is_cached_for_worker_lifetime(monkeypatch):
+    from litellm.caching.llm_caching_handler import LLMClientCache
+
+    client_cache = LLMClientCache(max_size_in_memory=10)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", client_cache)
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+
+    registered_script = AsyncMock(return_value="ok")
+    mock_client = MagicMock()
+    mock_client.register_script = MagicMock(return_value=registered_script)
+    with (
+        patch("litellm._redis.get_redis_client", return_value=MagicMock()),
+        patch.object(RedisCache, "_setup_health_pings"),
+    ):
+        redis_cache = RedisCache()
+        with patch.object(redis_cache, "init_async_client", return_value=mock_client):
+            script = redis_cache.async_register_script("return 'worker lifetime'")
+            assert await script(keys=["k"], args=[1]) == "ok"
+            assert await script(keys=["k"], args=[1]) == "ok"
+
+    mock_client.register_script.assert_called_once_with("return 'worker lifetime'")
+    (ttl_expiry,) = client_cache.ttl_dict.values()
+    assert math.isinf(ttl_expiry)
+
+
+def test_lua_script_sha1_caches_by_source(monkeypatch):
+    from litellm.caching import redis_cache as redis_cache_module
+
+    redis_cache_module.lua_script_sha1.cache_clear()
+    real_sha1 = redis_cache_module.hashlib.sha1
+    calls = 0
+
+    def counting_sha1(data: bytes):
+        nonlocal calls
+        calls += 1
+        return real_sha1(data)
+
+    monkeypatch.setattr(redis_cache_module.hashlib, "sha1", counting_sha1)
+    try:
+        first = redis_cache_module.lua_script_sha1("return 1")
+        assert redis_cache_module.lua_script_sha1("return 1") == first
+        assert redis_cache_module.lua_script_sha1("return 2") != first
+    finally:
+        redis_cache_module.lua_script_sha1.cache_clear()
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_async_cache_call_skips_service_telemetry_without_callbacks(monkeypatch):
+    from litellm.caching import redis_cache as redis_cache_module
+
+    monkeypatch.setattr(litellm, "service_callback", [])
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    fake_client = AsyncMock()
+    fake_client.get = AsyncMock(return_value=None)
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("disabled telemetry must not walk the call stack or schedule a task")
+
+    with (
+        patch("litellm._redis.get_redis_client", return_value=MagicMock()),
+        patch.object(RedisCache, "_setup_health_pings"),
+    ):
+        redis_cache = RedisCache()
+        redis_cache.service_logger_obj = ServiceLogging()
+        monkeypatch.setattr(redis_cache_module, "_get_call_stack_info", _boom)
+        monkeypatch.setattr(redis_cache_module.asyncio, "create_task", _boom)
+        with patch.object(redis_cache, "init_async_client", return_value=fake_client):
+            assert await redis_cache.async_get_cache("k") is None
+
+
+@pytest.mark.asyncio
+async def test_async_cache_call_emits_service_event_when_callback_configured(monkeypatch):
+    monkeypatch.setattr(litellm, "service_callback", [object()])
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    fake_client = AsyncMock()
+    fake_client.get = AsyncMock(return_value=None)
+    events: list[dict[str, object]] = []
+
+    async def record(**kwargs: object) -> None:
+        events.append(kwargs)
+
+    with (
+        patch("litellm._redis.get_redis_client", return_value=MagicMock()),
+        patch.object(RedisCache, "_setup_health_pings"),
+    ):
+        redis_cache = RedisCache()
+        service_logger = redis_cache.service_logger_obj
+        service_logger.async_service_success_hook = record  # pyright: ignore[reportAttributeAccessIssue]  # fake
+        with patch.object(redis_cache, "init_async_client", return_value=fake_client):
+            assert await redis_cache.async_get_cache("k") is None
+    await asyncio.gather(*(t for t in asyncio.all_tasks() if t is not asyncio.current_task()))
+
+    (event,) = events
+    assert event["call_type"] == "async_get_cache"
+    assert event["caller"] == "test_async_cache_call_emits_service_event_when_callback_configured"
 
 
 @pytest.mark.asyncio

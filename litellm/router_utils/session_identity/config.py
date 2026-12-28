@@ -9,8 +9,9 @@ the same pydantic-settings parsing everywhere, including ``shadow_teach``
 
 ``shadow_teach`` teaches the history of requests that carry an explicit
 metadata or header session id, so a later request that drops that id recovers
-the same affinity identity. It defaults to true to preserve the baseline
-behavior; set ``SESSION_IDENTITY_SHADOW_TEACH=false`` to opt out.
+the same affinity identity. It defaults to false: an explicit id returns
+without projection or chain hashing; set ``SESSION_IDENTITY_SHADOW_TEACH=true``
+to opt in to shadow teaching during rollout.
 
 TTL must outlive the deployment-affinity pin (86400s in the prod/dev yaml): a
 shorter lineage TTL makes the resolver forget "history -> session id" while the
@@ -24,11 +25,10 @@ other's keys with the wrong chunking.
 
 ``legacy_dual_read`` (``SESSION_IDENTITY_LEGACY_DUAL_READ``, default false)
 opts into a second lookup against pre-versioning legacy keys, for a rolling
-deploy from a pod that wrote them. It is a transition-only flag: remove the
-legacy dual-read path and this setting after the rollout window closes
-(planned removal 2027-01-31). Conversations first taught under a new chunk
-size are only visible to pods with the same chunk size, so finish the rollout
-before relying on old-config pods to recover ids minted by new pods. Records
+deploy from a pod that wrote them. It must stay enabled in deployment manifests
+until every pod writes 16384-byte chunks, because conversations on old pods are
+only visible under the legacy keys; remove the legacy dual-read path and this
+setting after the rollout window closes (planned removal 2027-01-31). Records
 carrying a different format version or chunk size, and mismatched records on a
 versioned key, are ignored.
 """
@@ -47,7 +47,7 @@ class SessionIdentityConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SESSION_IDENTITY_", frozen=True)
 
     enabled: bool = False
-    shadow_teach: bool = True
+    shadow_teach: bool = False
     legacy_dual_read: bool = False
     chunk_size_bytes: int = Field(default=DEFAULT_CHUNK_SIZE_BYTES, ge=256, le=16384)
     ttl_seconds: int = Field(default=SESSION_IDENTITY_DEFAULT_TTL_SECONDS, ge=60)

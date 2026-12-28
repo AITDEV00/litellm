@@ -219,6 +219,8 @@ class ModelPerformanceRollupUpdateQueue(BaseUpdateQueue):
         self,
         queue_size: Optional[int] = None,
     ):
+        if not service_logger_obj.is_configured():
+            return
         asyncio.create_task(
             service_logger_obj.async_service_success_hook(
                 service=ServiceTypes.IN_MEMORY_MODEL_PERFORMANCE_ROLLUP_UPDATE_QUEUE,

@@ -497,6 +497,42 @@ class TestRebuildAnthropicResponse:
         result = AgenticAnthropicStreamingIterator._rebuild_anthropic_response_from_sse([])
         assert result is None
 
+    def test_should_rebuild_across_chunks_split_mid_line_and_mid_utf8(self):
+        raw = b"".join(
+            f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+            for event_type, data in (
+                (
+                    "message_start",
+                    {
+                        "type": "message_start",
+                        "message": {"id": "msg_split", "model": "claude", "usage": {"input_tokens": 1}},
+                    },
+                ),
+                (
+                    "content_block_start",
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                ),
+                (
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "café"},
+                    },
+                ),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ("message_stop", {"type": "message_stop"}),
+            )
+        )
+        split_at = raw.index("é".encode("utf-8")) + 1
+        chunks = [raw[: split_at - 7], raw[split_at - 7 : split_at], raw[split_at:]]
+
+        result = AgenticAnthropicStreamingIterator._rebuild_anthropic_response_from_sse(chunks)
+
+        assert result is not None
+        assert result["id"] == "msg_split"
+        assert result["content"] == [{"type": "text", "text": "café"}]
+
     def test_should_handle_multi_event_chunks(self):
         """When multiple SSE events arrive in a single bytes chunk."""
         combined = b"".join(_build_simple_text_stream())
@@ -612,6 +648,7 @@ class TestAgenticStreamingIteratorPhase1:
         assert len(collected) == len(chunks)
         for orig, got in zip(chunks, collected):
             assert orig == got
+        assert iterator._collected_bytes == []
 
         mock_handler._call_agentic_completion_hooks.assert_awaited_once()
 

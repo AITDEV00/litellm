@@ -11,7 +11,7 @@ from litellm.proxy._types import (
     Litellm_EntityType,
     SpendUpdateQueueItem,
 )
-from typing import get_args
+from typing import Final, get_args
 
 from litellm.proxy._types import BaseDailySpendTransaction
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
@@ -592,3 +592,19 @@ async def test_optional_metric_missing_from_an_older_payload_still_aggregates(
     assert updates[0][test_key]["autorouter_savings_spend"] == pytest.approx(0.25)
     assert updates[0][test_key]["total_response_time_ms"] == 900
     assert updates[0][test_key]["timed_requests"] == 1
+
+
+@pytest.mark.asyncio
+async def test_daily_queue_skips_gauge_task_without_service_callbacks(
+    daily_spend_update_queue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm.proxy.db.db_transaction_queue.daily_spend_update_queue as queue_module
+
+    monkeypatch.setattr(litellm, "service_callback", [])
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("queue telemetry must be skipped without configured callbacks")
+
+    monkeypatch.setattr(queue_module.asyncio, "create_task", _boom)
+    result: Final = await daily_spend_update_queue._emit_new_item_added_to_queue_event(queue_size=1)
+    assert result is None

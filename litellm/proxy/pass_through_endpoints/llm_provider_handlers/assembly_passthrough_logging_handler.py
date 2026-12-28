@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import time
 import urllib.parse
 from datetime import datetime
@@ -99,7 +100,8 @@ class AssemblyAIPassthroughLoggingHandler:
         from ..pass_through_endpoints import pass_through_endpoint_logging
 
         model: Final = response_body.get("speech_model", "")
-        verbose_proxy_logger.debug("response body %s", json.dumps(response_body, indent=4))
+        if verbose_proxy_logger.isEnabledFor(logging.DEBUG):
+            verbose_proxy_logger.debug("response body %s", json.dumps(response_body, indent=4))
         kwargs["model"] = model
         kwargs["custom_llm_provider"] = "assemblyai"
         response_cost: float | None = None
@@ -110,10 +112,11 @@ class AssemblyAIPassthroughLoggingHandler:
         transcript_response: Final = self._poll_assembly_for_transcript_response(
             transcript_id=transcript_id, url_route=url_route
         )
-        verbose_proxy_logger.debug(
-            "finished polling assembly for transcript response- got transcript response %s",
-            json.dumps(transcript_response, indent=4),
-        )
+        if verbose_proxy_logger.isEnabledFor(logging.DEBUG):
+            verbose_proxy_logger.debug(
+                "finished polling assembly for transcript response- got transcript response %s",
+                json.dumps(transcript_response, indent=4),
+            )
         if transcript_response:
             cost: Final = self.get_cost_for_assembly_transcript(
                 speech_model=model,
@@ -135,13 +138,12 @@ class AssemblyAIPassthroughLoggingHandler:
             "passthrough_logging_payload"
         )
 
-        verbose_proxy_logger.debug(
-            "standard_passthrough_logging_object %s",
-            json.dumps(passthrough_logging_payload, indent=4),
-        )
-
-        # pretty print standard logging object
-        verbose_proxy_logger.debug("standard_logging_object= %s", json.dumps(standard_logging_object, indent=4))
+        if verbose_proxy_logger.isEnabledFor(logging.DEBUG):
+            verbose_proxy_logger.debug(
+                "standard_passthrough_logging_object %s",
+                json.dumps(passthrough_logging_payload, indent=4),
+            )
+            verbose_proxy_logger.debug("standard_logging_object= %s", json.dumps(standard_logging_object, indent=4))
         logging_obj.model_call_details["model"] = model
         logging_obj.model_call_details["custom_llm_provider"] = "assemblyai"
         logging_obj.model_call_details["response_cost"] = response_cost

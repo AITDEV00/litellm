@@ -111,8 +111,10 @@ Stateful rollback caveats:
   makes CNPG reconcile the cluster, and a postmaster-context or static parameter
   change such as `max_connections` can restart the Postgres primary. The live
   cluster reports `max_connections: "200"` while the committed manifest says
-  `"500"`; the package captures live 200, and that drift must be reconciled in a
-  planned restart window before a release that expects 500. PVC expansion cannot
+  `"500"`; 200 is insufficient for the six-pod connection budget (199 base
+  demand against 197 usable), so the release is blocked until the planned 500
+  restart window or measured preflight proves adequate headroom. The package
+  captures the live 200 baseline. PVC expansion cannot
   be shrunk by a later apply; use the Postgres recovery runbook for data rebuilds.
 - Restoring configuration does not undo Prisma migrations. Compare the newest
   `_prisma_migrations` row with the package capture timestamp and verify the
@@ -160,8 +162,16 @@ For a read-only prod preflight, run
 `python3 scripts/guarded_apply.py prod --check-only` (it fails closed without
 approval), then `kubectl kustomize deploy/overlays/prod | kubectl apply
 --dry-run=server -f -` and `kubectl diff -k deploy/overlays/prod` (exit 1 means
-a diff was found). See [deploy/README.md](../../deploy/README.md) for the full
-approval flow.
+a diff was found). Also check live Postgres `max_connections`: it must be at
+least 500 before the six-pod rollout, because live 200 is insufficient for the
+199-connection base budget until the planned restart window:
+
+```bash
+kubectl -n adeo-litellm get cluster adeo-litellm-postgres \
+  -o jsonpath='{.spec.postgresql.parameters.max_connections}{"\n"}'
+```
+
+See [deploy/README.md](../../deploy/README.md) for the full approval flow.
 
 The rustfs bootstrap Job is never part of the main overlays. Apply the main
 overlay first (it creates the referenced ConfigMap and credentials Secret),

@@ -57,6 +57,24 @@ async def test_spend_queue_gauge_tracks_enqueue_aggregation_and_drain(
 
 
 @pytest.mark.asyncio
+async def test_spend_queue_skips_gauge_task_without_service_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.db.db_transaction_queue.spend_update_queue as queue_module
+
+    monkeypatch.setattr(litellm, "service_callback", [])
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("queue telemetry must be skipped without configured callbacks")
+
+    monkeypatch.setattr(queue_module.asyncio, "create_task", _boom)
+    queue: Final = SpendUpdateQueue()
+    update: Final = SpendUpdateQueueItem(
+        entity_type=Litellm_EntityType.USER, entity_id="queue-user", response_cost=0.5
+    )
+    await queue.add_update(update)
+    assert queue.update_queue.qsize() == 1
+
+
+@pytest.mark.asyncio
 async def test_spend_queue_gauge_tracks_partial_flush(monkeypatch: pytest.MonkeyPatch) -> None:
     import litellm.proxy.db.db_transaction_queue.base_update_queue as base_queue_module
 

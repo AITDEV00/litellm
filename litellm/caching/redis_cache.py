@@ -212,6 +212,18 @@ _LUA_COUNT: Final = TypeAdapter(int)
 _LUA_OPTIONAL_TOTAL: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _OPTIONAL_COUNTS: Final = TypeAdapter(tuple[int | None, ...])
 
+_REDIS_CLIENT_CACHE_TTL_SECONDS: Final = float("inf")
+
+
+@functools.lru_cache(maxsize=1024)
+def lua_script_sha1(source: str) -> str:
+    return hashlib.sha1(source.encode()).hexdigest()  # noqa: S324  # EVALSHA identifies scripts by SHA-1
+
+
+@functools.lru_cache(maxsize=1024)
+def _script_cache_digest(source: str) -> str:
+    return hashlib.sha256(source.encode()).hexdigest()[:16]
+
 
 def _decoded_counts(values: Sequence[bytes | str | None]) -> tuple[int | None, ...]:
     return _OPTIONAL_COUNTS.validate_python(
@@ -914,6 +926,104 @@ class RedisCache(BaseCache):
     def _admit_async_call(self, call: Callable[[], Awaitable[_RedisCallResult]]) -> Awaitable[_RedisCallResult]:
         return call()
 
+    def _emit_async_service_success(
+        self,
+        *,
+        service: ServiceTypes,
+        duration: float,
+        call_type: str,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        parent_otel_span: Span | None = None,
+    ) -> None:
+        if not self.service_logger_obj.is_configured():
+            return
+        loop: Final = asyncio.get_running_loop()
+        loop.create_task(
+            self.service_logger_obj.async_service_success_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped
+                service=service,
+                duration=duration,
+                call_type=call_type,
+                caller=_get_call_stack_info(),
+                parent_otel_span=parent_otel_span,
+                start_time=start_time,
+                end_time=end_time,
+            )
+        )
+
+    def _emit_async_service_failure(
+        self,
+        *,
+        service: ServiceTypes,
+        duration: float,
+        error: Exception | str,
+        call_type: str,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        parent_otel_span: Span | None = None,
+    ) -> None:
+        if not self.service_logger_obj.is_configured():
+            return
+        loop: Final = asyncio.get_running_loop()
+        loop.create_task(
+            self.service_logger_obj.async_service_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped
+                service=service,
+                duration=duration,
+                error=error,
+                call_type=call_type,
+                caller=_get_call_stack_info(),
+                parent_otel_span=parent_otel_span,
+                start_time=start_time,
+                end_time=end_time,
+            )
+        )
+
+    def _record_service_success(
+        self,
+        *,
+        service: ServiceTypes,
+        duration: float,
+        call_type: str,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        parent_otel_span: Span | None = None,
+    ) -> None:
+        if not self.service_logger_obj.is_configured():
+            return
+        self.service_logger_obj.service_success_hook(
+            service=service,
+            duration=duration,
+            call_type=call_type,
+            caller=_get_call_stack_info(),
+            parent_otel_span=parent_otel_span,
+            start_time=start_time,
+            end_time=end_time,
+        )
+
+    def _record_service_failure(
+        self,
+        *,
+        service: ServiceTypes,
+        duration: float,
+        error: Exception,
+        call_type: str,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        parent_otel_span: Span | None = None,
+    ) -> None:
+        if not self.service_logger_obj.is_configured():
+            return
+        self.service_logger_obj.service_failure_hook(
+            service=service,
+            duration=duration,
+            error=error,
+            call_type=call_type,
+            caller=_get_call_stack_info(),
+            parent_otel_span=parent_otel_span,
+            start_time=start_time,
+            end_time=end_time,
+        )
+
     def _setup_health_pings(self):
         """Setup async and sync health pings for Redis."""
         # ASYNC HEALTH PING
@@ -941,16 +1051,13 @@ class RedisCache(BaseCache):
     def _handle_async_ping_error(self, e: Exception):
         """Handle async ping error with service failure hook."""
         try:
-            loop: Final = asyncio.get_running_loop()
             start_time: Final = time.time()
             end_time: Final = start_time
-            loop.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=end_time - start_time,
-                    error=e,
-                    call_type="redis_async_ping",
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=end_time - start_time,
+                error=e,
+                call_type="redis_async_ping",
             )
         except Exception:
             pass
@@ -958,16 +1065,13 @@ class RedisCache(BaseCache):
     def _handle_sync_ping_error(self, e: Exception):
         """Handle sync ping error with service failure hook."""
         try:
-            loop: Final = asyncio.get_running_loop()
             start_time: Final = time.time()
             end_time: Final = start_time
-            loop.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=end_time - start_time,
-                    error=e,
-                    call_type="redis_sync_ping",
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=end_time - start_time,
+                error=e,
+                call_type="redis_sync_ping",
             )
         except Exception:
             pass
@@ -986,8 +1090,6 @@ class RedisCache(BaseCache):
     def init_async_client(
         self,
     ) -> async_redis_client | async_redis_cluster_client:
-        from redis.asyncio import RedisCluster
-
         from litellm import in_memory_llm_clients_cache
 
         from .._redis import get_redis_async_client, get_redis_connection_pool
@@ -1003,7 +1105,8 @@ class RedisCache(BaseCache):
             in_memory_llm_clients_cache.set_cache(
                 key=cache_key,
                 value=redis_async_client,
-                litellm_owned_client=isinstance(redis_async_client, RedisCluster),
+                litellm_owned_client=True,
+                ttl=_REDIS_CLIENT_CACHE_TTL_SECONDS,
             )
 
         self.redis_async_client = redis_async_client
@@ -1028,7 +1131,12 @@ class RedisCache(BaseCache):
         pubsub_client: Final = _cluster_node_pubsub_client(  # pyright: ignore[reportUnknownVariableType]  # redis generics
             cluster=client
         )
-        in_memory_llm_clients_cache.set_cache(key=cache_key, value=pubsub_client, litellm_owned_client=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped in-memory client cache
+        in_memory_llm_clients_cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped client cache
+            key=cache_key,
+            value=pubsub_client,  # pyright: ignore[reportUnknownArgumentType]  # redis generics
+            litellm_owned_client=True,
+            ttl=_REDIS_CLIENT_CACHE_TTL_SECONDS,
+        )
         return pubsub_client  # pyright: ignore[reportUnknownVariableType]  # redis generics
 
     def _async_commands(self) -> _AsyncRedisCommands:
@@ -1089,11 +1197,10 @@ class RedisCache(BaseCache):
             self.redis_client.set(name=key, value=str(value), ex=ttl)
             end_time: Final = time.time()
             _duration: Final = end_time - start_time
-            self.service_logger_obj.service_success_hook(
+            self._record_service_success(
                 service=ServiceTypes.REDIS,
                 duration=_duration,
                 call_type="set_cache",
-                caller=_get_call_stack_info(),
                 start_time=start_time,
                 end_time=end_time,
             )
@@ -1111,11 +1218,10 @@ class RedisCache(BaseCache):
             result: Final[int] = _redis_client.incr(name=key, amount=value)
             end_time = time.time()
             _duration = end_time - start_time
-            self.service_logger_obj.service_success_hook(
+            self._record_service_success(
                 service=ServiceTypes.REDIS,
                 duration=_duration,
                 call_type="increment_cache",
-                caller=_get_call_stack_info(),
                 start_time=start_time,
                 end_time=end_time,
             )
@@ -1126,11 +1232,10 @@ class RedisCache(BaseCache):
                 current_ttl: Final = _redis_client.ttl(key)
                 end_time = time.time()
                 _duration = end_time - start_time
-                self.service_logger_obj.service_success_hook(
+                self._record_service_success(
                     service=ServiceTypes.REDIS,
                     duration=_duration,
                     call_type="increment_cache_ttl",
-                    caller=_get_call_stack_info(),
                     start_time=start_time,
                     end_time=end_time,
                 )
@@ -1140,11 +1245,10 @@ class RedisCache(BaseCache):
                     _redis_client.expire(key, set_ttl)
                     end_time = time.time()
                     _duration = end_time - start_time
-                    self.service_logger_obj.service_success_hook(
+                    self._record_service_success(
                         service=ServiceTypes.REDIS,
                         duration=_duration,
                         call_type="increment_cache_expire",
-                        caller=_get_call_stack_info(),
                         start_time=start_time,
                         end_time=end_time,
                     )
@@ -1216,32 +1320,26 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_scan_iter",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                )
-            )  # DO NOT SLOW DOWN CALL B/C OF THIS
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_scan_iter",
+                start_time=start_time,
+                end_time=end_time,
+            )
             return keys
         except Exception as e:
             # NON blocking - notify users Redis is throwing an exception
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_scan_iter",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_scan_iter",
+                start_time=start_time,
+                end_time=end_time,
             )
             raise e
 
@@ -1277,7 +1375,7 @@ class RedisCache(BaseCache):
         # scoping.
         script_cache_key: Final = (
             f"redis-registered-script-{self._get_async_client_cache_key()}-"
-            f"{self.namespace}-{hashlib.sha256(script.encode()).hexdigest()[:16]}"
+            f"{self.namespace}-{_script_cache_digest(script)}"
         )
 
         async def run_script(
@@ -1291,7 +1389,11 @@ class RedisCache(BaseCache):
                 )
                 if executor is None:
                     executor = self._register_script_for_current_loop(script)
-                    litellm.in_memory_llm_clients_cache.set_cache(key=script_cache_key, value=executor)
+                    litellm.in_memory_llm_clients_cache.set_cache(
+                        key=script_cache_key,
+                        value=executor,
+                        ttl=_REDIS_CLIENT_CACHE_TTL_SECONDS,
+                    )
                 return await executor(keys=keys, args=args, client=client)
 
             return await _run_under_circuit_breaker(
@@ -1353,17 +1455,14 @@ class RedisCache(BaseCache):
         except Exception as e:
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                    call_type="async_set_cache",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
+                call_type="async_set_cache",
             )
             log_redis_failure(
                 verbose_logger, logging.ERROR, "LiteLLM Redis Caching: async set() - Got exception from REDIS", e
@@ -1387,32 +1486,26 @@ class RedisCache(BaseCache):
             print_verbose("Successfully Set ASYNC Redis Cache: key: %s\nValue %s\nttl=%s", key, value, ttl)
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_set_cache",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_set_cache",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
             )
             return result
         except Exception as e:
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_set_cache",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_set_cache",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
             )
             log_redis_failure(
                 verbose_logger, logging.ERROR, "LiteLLM Redis Caching: async set() - Got exception from REDIS", e
@@ -1476,33 +1569,27 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_set_cache_pipeline",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_set_cache_pipeline",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
             )
             return
         except Exception as e:
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_set_cache_pipeline",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_set_cache_pipeline",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
             )
 
             log_redis_failure(
@@ -1528,27 +1615,21 @@ class RedisCache(BaseCache):
                 for cache_key, json_cache_value, ttl in commands:
                     pipe.set(name=cache_key, value=json_cache_value, ex=None if ttl is None else timedelta(seconds=ttl))
                 await pipe.execute()
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=time.time() - start_time,
-                    call_type="async_set_cache_pipeline_with_ttls",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=time.time(),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=time.time() - start_time,
+                call_type="async_set_cache_pipeline_with_ttls",
+                start_time=start_time,
+                end_time=time.time(),
             )
         except Exception as e:
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=time.time() - start_time,
-                    error=e,
-                    call_type="async_set_cache_pipeline_with_ttls",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=time.time(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=time.time() - start_time,
+                error=e,
+                call_type="async_set_cache_pipeline_with_ttls",
+                start_time=start_time,
+                end_time=time.time(),
             )
             log_redis_failure(
                 verbose_logger,
@@ -1627,17 +1708,14 @@ class RedisCache(BaseCache):
         except Exception as e:
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                    call_type="async_set_cache_sadd",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
+                call_type="async_set_cache_sadd",
             )
             # NON blocking - notify users Redis is throwing an exception
             log_redis_failure(
@@ -1652,31 +1730,25 @@ class RedisCache(BaseCache):
             print_verbose("Successfully Set ASYNC Redis Cache SADD: key: %s\nValue %s\nttl=%s", key, value, ttl)
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_set_cache_sadd",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_set_cache_sadd",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
             )
         except Exception as e:
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_set_cache_sadd",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_set_cache_sadd",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
             )
             # NON blocking - notify users Redis is throwing an exception
             log_redis_failure(
@@ -1739,33 +1811,27 @@ class RedisCache(BaseCache):
             end_time = time.time()
             _duration = end_time - start_time
 
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_increment",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=parent_otel_span,
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_increment",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=parent_otel_span,
             )
             return result
         except Exception as e:
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_increment",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=parent_otel_span,
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_increment",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=parent_otel_span,
             )
             log_redis_failure(
                 verbose_logger,
@@ -1834,30 +1900,24 @@ class RedisCache(BaseCache):
             )
         except Exception as e:
             failed_at: Final = time.time()
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=failed_at - start_time,
-                    error=e,
-                    call_type="async_increment_if_present",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=failed_at,
-                    parent_otel_span=parent_otel_span,
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=failed_at - start_time,
+                error=e,
+                call_type="async_increment_if_present",
+                start_time=start_time,
+                end_time=failed_at,
+                parent_otel_span=parent_otel_span,
             )
             raise
         end_time: Final = time.time()
-        asyncio.create_task(
-            self.service_logger_obj.async_service_success_hook(
-                service=ServiceTypes.REDIS,
-                duration=end_time - start_time,
-                call_type="async_increment_if_present",
-                caller=_get_call_stack_info(),
-                start_time=start_time,
-                end_time=end_time,
-                parent_otel_span=parent_otel_span,
-            )
+        self._emit_async_service_success(
+            service=ServiceTypes.REDIS,
+            duration=end_time - start_time,
+            call_type="async_increment_if_present",
+            start_time=start_time,
+            end_time=end_time,
+            parent_otel_span=parent_otel_span,
         )
         return total
 
@@ -1887,11 +1947,10 @@ class RedisCache(BaseCache):
             cached_response: Final = self.redis_client.get(key)
             end_time: Final = time.time()
             _duration: Final = end_time - start_time
-            self.service_logger_obj.service_success_hook(
+            self._record_service_success(
                 service=ServiceTypes.REDIS,
                 duration=_duration,
                 call_type="get_cache",
-                caller=_get_call_stack_info(),
                 start_time=start_time,
                 end_time=end_time,
                 parent_otel_span=parent_otel_span,
@@ -1947,11 +2006,10 @@ class RedisCache(BaseCache):
             _exit_circuit_breaker(self._circuit_breaker, admission)
             end_time: Final = time.time()
             _duration: Final = end_time - start_time
-            self.service_logger_obj.service_success_hook(
+            self._record_service_success(
                 service=ServiceTypes.REDIS,
                 duration=_duration,
                 call_type="batch_get_cache",
-                caller=_get_call_stack_info(),
                 start_time=start_time,
                 end_time=end_time,
                 parent_otel_span=parent_otel_span,
@@ -1971,12 +2029,11 @@ class RedisCache(BaseCache):
             return decoded_results
         except Exception as e:
             failed_at: Final = time.time()
-            self.service_logger_obj.service_failure_hook(
+            self._record_service_failure(
                 service=ServiceTypes.REDIS,
                 duration=failed_at - start_time,
                 error=e,
                 call_type="batch_get_cache",
-                caller=_get_call_stack_info(),
                 start_time=start_time,
                 end_time=failed_at,
                 parent_otel_span=parent_otel_span,
@@ -2007,32 +2064,26 @@ class RedisCache(BaseCache):
 
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_get_cache",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=parent_otel_span,
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_get_cache",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=parent_otel_span,
             )
             return response
         except Exception as e:
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_get_cache",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=parent_otel_span,
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_get_cache",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=parent_otel_span,
             )
             print_verbose(f"litellm.caching.caching: async get() - Got exception from REDIS: {e}")
             _record_swallowed_redis_failure(self._circuit_breaker, e)
@@ -2068,16 +2119,13 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_batch_get_cache",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=parent_otel_span,
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_batch_get_cache",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=parent_otel_span,
             )
 
             # Associate the results back with their keys.
@@ -2096,17 +2144,14 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_batch_get_cache",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=parent_otel_span,
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_batch_get_cache",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=parent_otel_span,
             )
             log_redis_failure(verbose_logger, logging.ERROR, "Error occurred in async batch get cache", e)
             _record_swallowed_redis_failure(self._circuit_breaker, e)
@@ -2124,11 +2169,10 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            self.service_logger_obj.service_success_hook(
+            self._record_service_success(
                 service=ServiceTypes.REDIS,
                 duration=_duration,
                 call_type="sync_ping",
-                caller=_get_call_stack_info(),
                 start_time=start_time,
                 end_time=end_time,
             )
@@ -2138,12 +2182,11 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            self.service_logger_obj.service_failure_hook(
+            self._record_service_failure(
                 service=ServiceTypes.REDIS,
                 duration=_duration,
                 error=e,
                 call_type="sync_ping",
-                caller=_get_call_stack_info(),
             )
             verbose_logger.error("LiteLLM Redis Cache PING: - Got exception from REDIS : %s", e)
             raise e
@@ -2157,13 +2200,10 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_ping",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_ping",
             )
             return response
         except Exception as e:
@@ -2171,14 +2211,11 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_ping",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_ping",
             )
             verbose_logger.error("LiteLLM Redis Cache PING: - Got exception from REDIS : %s", e)
             raise e
@@ -2325,33 +2362,27 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_increment_pipeline",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_increment_pipeline",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
             )
             return results
         except Exception as e:
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_increment_pipeline",
-                    caller=_get_call_stack_info(),
-                    start_time=start_time,
-                    end_time=end_time,
-                    parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_increment_pipeline",
+                start_time=start_time,
+                end_time=end_time,
+                parent_otel_span=get_parent_otel_span_from_kwargs(kwargs),
             )
             log_redis_failure(
                 verbose_logger,
@@ -2421,13 +2452,10 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_rpush",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_rpush",
             )
             return response
         except Exception as e:
@@ -2435,14 +2463,11 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_rpush",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_rpush",
             )
             log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache RPUSH: - Got exception from REDIS", e)
             raise e
@@ -2470,24 +2495,18 @@ class RedisCache(BaseCache):
             for r in results:
                 if isinstance(r, Exception):
                     raise r
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=time.time() - start_time,
-                    call_type="async_rpush_and_trim",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=time.time() - start_time,
+                call_type="async_rpush_and_trim",
             )
             return int(results[0])
         except Exception as e:
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=time.time() - start_time,
-                    error=e,
-                    call_type="async_rpush_and_trim",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=time.time() - start_time,
+                error=e,
+                call_type="async_rpush_and_trim",
             )
             log_redis_failure(
                 verbose_logger, logging.ERROR, "LiteLLM Redis Cache RPUSH+LTRIM: - Got exception from REDIS", e
@@ -2539,27 +2558,21 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_rpush_pipeline",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_rpush_pipeline",
             )
             return results
         except Exception as e:
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_rpush_pipeline",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_rpush_pipeline",
             )
             log_redis_failure(
                 verbose_logger,
@@ -2608,13 +2621,10 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_lpop",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_lpop",
             )
 
             # Handle result parsing if needed
@@ -2634,14 +2644,11 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_lpop",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_lpop",
             )
             log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache LPOP: - Got exception from REDIS", e)
             raise e
@@ -2746,27 +2753,21 @@ class RedisCache(BaseCache):
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_success_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    call_type="async_lpop_pipeline",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_success(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                call_type="async_lpop_pipeline",
             )
             return results
         except Exception as e:
             ## LOGGING ##
             end_time = time.time()
             _duration = end_time - start_time
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=_duration,
-                    error=e,
-                    call_type="async_lpop_pipeline",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=_duration,
+                error=e,
+                call_type="async_lpop_pipeline",
             )
             log_redis_failure(
                 verbose_logger,
@@ -3307,14 +3308,11 @@ class RedisCache(BaseCache):
                     f"XADD pipeline returned {len(validated)} results for {len(xadd_list)} commands"
                 )
         except Exception as e:  # noqa: BLE001  # log and re-raise like the existing cache methods
-            asyncio.create_task(
-                self.service_logger_obj.async_service_failure_hook(
-                    service=ServiceTypes.REDIS,
-                    duration=time.time() - start_time,
-                    error=e,
-                    call_type="async_xadd_pipeline",
-                    caller=_get_call_stack_info(),
-                )
+            self._emit_async_service_failure(
+                service=ServiceTypes.REDIS,
+                duration=time.time() - start_time,
+                error=e,
+                call_type="async_xadd_pipeline",
             )
             log_redis_failure(verbose_logger, logging.ERROR, "LiteLLM Redis Cache XADD pipeline failed", e)
             raise
@@ -3330,13 +3328,10 @@ class RedisCache(BaseCache):
             else ()
         )
         backlogs_by_index: Final = MappingProxyType(dict(zip(successful_indices, backlogs)))
-        asyncio.create_task(
-            self.service_logger_obj.async_service_success_hook(
-                service=ServiceTypes.REDIS,
-                duration=time.time() - start_time,
-                call_type="async_xadd_pipeline",
-                caller=_get_call_stack_info(),
-            )
+        self._emit_async_service_success(
+            service=ServiceTypes.REDIS,
+            duration=time.time() - start_time,
+            call_type="async_xadd_pipeline",
         )
         return tuple(
             RedisPipelineCommandOutcome(error=outcome.error)

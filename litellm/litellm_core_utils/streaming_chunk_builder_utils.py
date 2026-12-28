@@ -441,6 +441,8 @@ class StreamAccumulator:
         if isinstance(chunk, (str, bytes, bytearray)):
             self._observe_raw_sse_chunk(chunk)
             return
+        if self._observe_simple_text_chunk(chunk):
+            return
         self._observe_metadata(chunk)
         self._observe_text_completion(chunk)
         self._observe_served_text(chunk)
@@ -454,6 +456,41 @@ class StreamAccumulator:
         self._observe_reasoning_items(chunk)
         self._observe_vertex_metadata(chunk)
         self._observe_usage(chunk)
+
+    def _observe_simple_text_chunk(self, chunk: object) -> bool:
+        if self._is_text_completion:
+            return False
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if len(choices) != 1:
+            return False
+        choice: Final = choices[0]
+        if isinstance(choice, litellm.utils.TextChoices) or _field_of(choice, "text", None) is not None:
+            return False
+        delta: Final = _chunk_delta(choice)
+        if not _delta_is_text_only(delta):
+            return False
+        content: Final = _field_of(delta, "content", None)
+        if not isinstance(content, str):
+            return False
+        if _field_of(chunk, "provider_specific_fields", None) is not None or not _chunk_lacks_vertex_metadata(chunk):
+            return False
+        hidden: Final = self._observe_metadata(chunk, choices)
+        raw_index: Final = _field_of(choice, "index", 0)
+        choice_index: Final = raw_index if isinstance(raw_index, int) else 0
+        self._append_served_part(choice_index, content)
+        if content:
+            self._simple_parts.append(content)
+        self._content_seen = True
+        self._content_parts.append(content)
+        usage: Final = _field_of(chunk, "usage", None)
+        if usage is not None:
+            self._observe_usage(chunk)
+        else:
+            if ChunkProcessor.finish_reason_of_choice(choice) is not None:
+                self._saw_finish_reason = True
+            if not self._saw_anthropic_message_start and _hidden_marks_anthropic_stream(hidden):
+                self._saw_anthropic_message_start = True
+        return True
 
     @property
     def is_empty(self) -> bool:
@@ -546,7 +583,9 @@ class StreamAccumulator:
     # Metadata
     # ------------------------------------------------------------------
 
-    def _observe_metadata(self, chunk: object) -> None:
+    def _observe_metadata(
+        self, chunk: object, choices: Sequence[object] | None = None
+    ) -> Mapping[str, object] | None:
         if self._chunk_count == 1:
             self._object = _field_of(chunk, "object", None)
             self._created = _field_of(chunk, "created", None)
@@ -563,12 +602,12 @@ class StreamAccumulator:
         if self._model is None and chunk_model and chunk_model != self._first_chunk_model:
             self._model = chunk_model
 
-        choices: Final = ChunkProcessor.chunk_choices(chunk)
-        if choices:
+        resolved_choices: Final = ChunkProcessor.chunk_choices(chunk) if choices is None else choices
+        if resolved_choices:
             if not self._role_seen:
-                self._role = ChunkProcessor.role_of_choice(choices[0])
+                self._role = ChunkProcessor.role_of_choice(resolved_choices[0])
                 self._role_seen = True
-            finish_reason: Final = ChunkProcessor.finish_reason_of_choice(choices[0])
+            finish_reason: Final = ChunkProcessor.finish_reason_of_choice(resolved_choices[0])
             if finish_reason is not None:
                 self._finish_reason = finish_reason
 
@@ -591,6 +630,7 @@ class StreamAccumulator:
         trace: Final = _bedrock_trace_fields(chunk)
         if trace:
             self._bedrock_trace = trace
+        return hidden
 
     # ------------------------------------------------------------------
     # Text completion
@@ -1717,10 +1757,7 @@ class ChunkProcessor:
         hidden_params: Final = object_mapping(
             chunk.get("_hidden_params") if isinstance(chunk, dict) else getattr(chunk, "_hidden_params", None)
         )
-        return hidden_params is not None and (
-            hidden_params.get("custom_llm_provider") == "anthropic"
-            or hidden_params.get("anthropic_message_start") is True
-        )
+        return _hidden_marks_anthropic_stream(hidden_params)
 
     def _calculate_usage_per_chunk(
         self,
@@ -2016,6 +2053,48 @@ _NON_TEXT_DELTA_FIELDS: Final = (
 
 def _delta_carries_more_than_text(delta: object) -> bool:
     return any(_field_of(delta, field, None) is not None for field in _NON_TEXT_DELTA_FIELDS)
+
+
+_EXTRA_NON_TEXT_DELTA_FIELDS: Final = ("function_call", "tool_calls", "audio", "images", "annotations")
+_DECLARED_NON_TEXT_DELTA_FIELDS: Final = tuple(
+    field for field in _NON_TEXT_DELTA_FIELDS if field not in _EXTRA_NON_TEXT_DELTA_FIELDS
+)
+
+
+def _delta_is_text_only(delta: object) -> bool:
+    if isinstance(delta, Delta):
+        extra: Final = as_str_mapping(delta.__pydantic_extra__)
+        if extra is not None and any(extra.get(field) is not None for field in _EXTRA_NON_TEXT_DELTA_FIELDS):
+            return False
+        declared: Final = as_str_mapping(delta.__dict__)
+        return declared is None or not any(
+            declared.get(field) is not None for field in _DECLARED_NON_TEXT_DELTA_FIELDS
+        )
+    delta_mapping: Final = as_str_mapping(delta)
+    if delta_mapping is not None:
+        return all(field not in delta_mapping or delta_mapping.get(field) is None for field in _NON_TEXT_DELTA_FIELDS)
+    return False
+
+
+def _chunk_lacks_vertex_metadata(chunk: object) -> bool:
+    extra: Final = as_str_mapping(getattr(chunk, "__pydantic_extra__", None))
+    if extra is not None and any(field in extra for field in VERTEX_AI_PROVIDER_METADATA_FIELDS):
+        return False
+    chunk_mapping: Final = as_str_mapping(chunk)
+    if chunk_mapping is not None:
+        if any(field in chunk_mapping for field in VERTEX_AI_PROVIDER_METADATA_FIELDS):
+            return False
+        model_extra: Final = as_str_mapping(chunk_mapping.get("model_extra"))
+        if model_extra is not None and any(field in model_extra for field in VERTEX_AI_PROVIDER_METADATA_FIELDS):
+            return False
+    hidden: Final = as_str_mapping(_chunk_hidden_params(chunk))
+    return hidden is None or not any(field in hidden for field in VERTEX_AI_PROVIDER_METADATA_FIELDS)
+
+
+def _hidden_marks_anthropic_stream(hidden: Mapping[str, object] | None) -> bool:
+    return hidden is not None and (
+        hidden.get("custom_llm_provider") == "anthropic" or hidden.get("anthropic_message_start") is True
+    )
 
 
 _NO_TRACE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})

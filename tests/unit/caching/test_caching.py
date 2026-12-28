@@ -1847,6 +1847,8 @@ class _DistinctStrRepr:
             "messages": [{"role": "user", "content": "escaped ' and \" and \\ and \n next"}],
         },
         {"model": "gpt-4o", "messages": [{"role": "user", "content": "你好世界"}]},
+        {"model": "gpt-4o", "messages": [{"role": "user", "content": "control \x00\x01\t\r\x1b\x7f chars"}]},
+        {"model": "gpt-4o", "messages": [{"role": "user", "content": "emoji 😀🚀 accents café"}]},
         {
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "order"}],

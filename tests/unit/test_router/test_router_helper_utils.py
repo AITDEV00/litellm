@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Final
@@ -10,6 +11,7 @@ import litellm
 import pytest
 import respx
 from litellm import Router
+from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS, ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY
@@ -485,6 +487,69 @@ async def test_deployment_callback_on_success(sync_mode):
             end_time=time.time(),
         )
     assert tpm_key is not None
+
+
+def test_deployment_usage_keys_with_raw_limits_skips_router_model_info_rebuild():
+    router: Final = _rpm_tpm_router("raw-limit-keys")
+    with patch.object(router, "get_router_model_info", side_effect=AssertionError("rebuilt router model info")):
+        keys: Final = router._deployment_usage_keys("raw-limit-keys", "gpt-5-mini", "gpt-5-mini")
+    assert keys is not None
+    assert "raw-limit-keys" in keys[0]
+
+
+def test_deployment_usage_keys_caches_absent_limits_until_invalidated():
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5-mini",
+                "litellm_params": {"model": "gpt-5-mini", "api_key": "sk-fake"},
+                "model_info": {"id": "unlimited-limit-keys"},
+            }
+        ]
+    )
+    with patch.object(router, "get_router_model_info", wraps=router.get_router_model_info) as rebuild:
+        assert router._deployment_usage_keys("unlimited-limit-keys", "gpt-5-mini", "gpt-5-mini") is None
+        assert router._deployment_usage_keys("unlimited-limit-keys", "gpt-5-mini", "gpt-5-mini") is None
+        assert rebuild.call_count == 1
+
+    router._invalidate_model_group_info_cache()
+    with patch.object(router, "get_router_model_info", wraps=router.get_router_model_info) as rebuilt:
+        assert router._deployment_usage_keys("unlimited-limit-keys", "gpt-5-mini", "gpt-5-mini") is None
+        assert rebuilt.call_count == 1
+
+
+def test_get_available_deployment_only_formats_deployment_when_info_logging_is_enabled():
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5-mini",
+                "litellm_params": {"model": "gpt-5-mini", "api_key": "sk-fake", "tpm": 1000, "rpm": 100},
+                "model_info": {"id": "print-gating-a"},
+            },
+            {
+                "model_name": "gpt-5-mini",
+                "litellm_params": {"model": "gpt-5-mini", "api_key": "sk-fake", "tpm": 1000, "rpm": 100},
+                "model_info": {"id": "print-gating-b"},
+            },
+        ],
+        routing_strategy="usage-based-routing",
+    )
+    original_level: Final = verbose_router_logger.level
+    original_disabled: Final = verbose_router_logger.disabled
+    try:
+        verbose_router_logger.disabled = False
+        verbose_router_logger.setLevel(logging.WARNING)
+        with patch.object(router, "print_deployment", wraps=router.print_deployment) as print_deployment:
+            assert router.get_available_deployment(model="gpt-5-mini") is not None
+            assert print_deployment.call_count == 0
+
+        verbose_router_logger.setLevel(logging.INFO)
+        with patch.object(router, "print_deployment", wraps=router.print_deployment) as print_deployment:
+            assert router.get_available_deployment(model="gpt-5-mini") is not None
+            assert print_deployment.call_count == 1
+    finally:
+        verbose_router_logger.setLevel(original_level)
+        verbose_router_logger.disabled = original_disabled
 
 
 @pytest.mark.asyncio

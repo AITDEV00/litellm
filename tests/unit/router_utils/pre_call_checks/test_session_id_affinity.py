@@ -524,6 +524,49 @@ async def test_claim_pin_uses_redis_attached_after_construction():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("local_pin", [{"model_id": "dep-a"}, "dep-a"])
+async def test_claim_pin_skips_redis_while_local_pin_matches_and_is_fresh(local_pin: object) -> None:
+    clock: Final = MagicMock(return_value=100.0)
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(clock=clock))
+    redis: Final = MagicMock()
+    redis.async_register_script = MagicMock(side_effect=AssertionError("fresh local pin must skip Redis"))
+    cache.redis_cache = redis
+    cache.in_memory_cache.set_cache("affinity-key", local_pin, ttl=30)
+    clock.return_value = 110.0
+
+    winner: Final = await claim_affinity_pin(cache, "affinity-key", {"model_id": "dep-a"}, 30)
+
+    assert winner == local_pin
+    redis.async_register_script.assert_not_called()
+    assert cache.in_memory_cache.ttl_dict["affinity-key"] == 130.0
+
+
+@pytest.mark.asyncio
+async def test_claim_pin_refreshes_redis_when_local_pin_is_due() -> None:
+    clock: Final = MagicMock(return_value=100.0)
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(clock=clock))
+    captured: dict[str, object] = {}
+
+    async def fake_runner(keys, args, client=None):
+        captured["keys"] = keys
+        captured["args"] = args
+        return b'{"model_id": "dep-a"}'
+
+    redis: Final = MagicMock()
+    redis.async_register_script = MagicMock(return_value=fake_runner)
+    cache.redis_cache = redis
+    cache.in_memory_cache.set_cache("affinity-key", {"model_id": "dep-a"}, ttl=30)
+    clock.return_value = 120.0
+
+    winner: Final = await claim_affinity_pin(cache, "affinity-key", {"model_id": "dep-a"}, 30)
+
+    assert winner == {"model_id": "dep-a"}
+    assert captured["keys"] == ("affinity-key",)
+    assert captured["args"] == ('{"model_id": "dep-a"}', 30)
+    assert cache.in_memory_cache.ttl_dict["affinity-key"] == 150.0
+
+
+@pytest.mark.asyncio
 async def test_claim_pin_falls_back_to_pod_local_when_redis_is_down():
     """A Redis outage must cost cross-pod agreement, never same-pod stickiness. The write
     hook only logs this result, so an escaping error would leave the session unpinned and
