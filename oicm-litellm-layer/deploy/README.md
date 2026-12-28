@@ -129,13 +129,14 @@ bounded by `--granian_backlog 4096` and `--granian_backpressure 512`. Health and
 metrics paths stay exempt. The six-pod deployment runs `maxSurge: 0` and
 `maxUnavailable: 1`, leaving five pods and 12,800 admission slots during rollout.
 
-`general_settings.model_max_parallel_requests` caps a model group across every
-worker and replica. The v3 limiter turns the entry into a `model` descriptor
+`general_settings.model_max_parallel_requests` can cap a model group across
+every worker and replica. The v3 limiter turns an entry into a `model` descriptor
 backed by the existing Redis concurrency gauge, resolves the requested name and
 its canonical model group, and releases the slot on success, failure, and client
-disconnect. The current cap is `Qwen/Qwen4-35B-A3B-SUPER-HOT: 64`; key it by the
-canonical model group name. Set that model's RPM/TPM row separately when HTB
-priority sharing is required.
+disconnect. It is unset in base, dev, and prod so the gateway imposes no
+model-level concurrency cap; if a deliberate cap is needed later, key it by the
+canonical model group name. Per-key, team, and org limits and admission control
+still apply. Set a model's RPM/TPM row when HTB priority sharing is required.
 
 Response caching keeps small deterministic streaming and non-streaming responses:
 `cache_streaming_responses: true`, `max_response_bytes: 65536`, and
@@ -181,7 +182,7 @@ rollout runs five pods and uses at most 100, well under the 500 ceiling.
 | Admission limit | 320 in flight per worker, 64 queue, 2.0s timeout |
 | Per-replica in-flight ceiling | 2,560 |
 | Fleet in-flight ceiling at 6 replicas | 15,360 (12,800 at 5 pods during rollout) |
-| Hot model concurrency cap | 64 across all replicas |
+| Model-level concurrency cap | none configured (`model_max_parallel_requests` unset) |
 | Redis client pool per worker | 256 cache / 128 coordination |
 | Prisma pool per worker | 6 |
 | PgBouncer upstream connections per pod | 20 |
@@ -202,10 +203,10 @@ pods total 177785m request.
 
 For 4000 concurrent image requests, the six-pod gateway has 15360 in-flight
 admission slots, which covers 4000 client connections; the single-replica dev
-deployment has 3072 slots and is expected to reject the excess with 503. The
-`Qwen/Qwen4-35B-A3B-SUPER-HOT` model cap remains 64 across all replicas, so
-4000 simultaneous requests to that model admit at the gateway but receive 429
-beyond 64 unless backend capacity and the cap are raised deliberately.
+deployment has 3072 slots and is expected to reject the excess with 503. No
+model-level concurrency cap is configured, so 4000 simultaneous requests to
+`Qwen/Qwen4-35B-A3B-SUPER-HOT` admit at the gateway subject to admission slots
+and backend capacity.
 
 ### What the prod overlay manages (21 objects)
 

@@ -207,7 +207,7 @@ def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], d
         assert general["max_in_flight_requests_per_worker"] == 320
         assert general["max_queued_requests_per_worker"] == 64
         assert general["admission_queue_timeout_seconds"] == 2.0
-        assert general["model_max_parallel_requests"] == {"Qwen/Qwen4-35B-A3B-SUPER-HOT": 64}
+        assert "model_max_parallel_requests" not in general
         assert general["database_connection_pool_limit"] == 6
         assert general["user_api_key_cache_max_size"] == 5000
         assert cache_params["max_connections"] == 256

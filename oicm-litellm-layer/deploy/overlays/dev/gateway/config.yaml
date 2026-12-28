@@ -78,8 +78,6 @@ data:
       max_in_flight_requests_per_worker: 320
       max_queued_requests_per_worker: 64
       admission_queue_timeout_seconds: 2.0
-      model_max_parallel_requests:
-        "Qwen/Qwen4-35B-A3B-SUPER-HOT": 64
       user_api_key_cache_max_size: 5000
       proxy_batch_write_at: 30
       enable_drain_endpoint: true
