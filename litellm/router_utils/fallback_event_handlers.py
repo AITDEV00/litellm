@@ -27,6 +27,7 @@ from litellm.router_utils.add_retry_fallback_headers import (
 from litellm.router_utils.batch_utils import get_router_metadata_variable_name
 from litellm.router_utils.cooldown_handlers import (
     _first_present,  # pyright: ignore[reportPrivateUsage] - shared internal helper, used across router_utils
+    async_set_cooldown_deployments,
     cast_exception_status_to_int,
     is_caller_scoped_auth_failure,
     is_caller_timeout_408,
@@ -144,6 +145,95 @@ def deployment_fields_for_shared_logging(
     return {key: value for key, value in deployment_fields.items() if key not in _CALLBACK_SETUP_FIELDS}
 
 
+@dataclass(frozen=True, slots=True)
+class _FallbackCooldownTarget:
+    deployment_id: str
+    exception_status: str | int
+    time_to_cooldown: float | None
+
+
+def _resolve_fallback_cooldown_target(
+    litellm_router: LitellmRouter,
+    kwargs: Mapping[str, object],
+    exception: Exception,
+    model_call_details: Mapping[str, object],
+) -> _FallbackCooldownTarget | None:
+    if is_failure_outside_selected_deployment(exception):
+        verbose_router_logger.debug(
+            "Not triggering cooldown for fallback deployment: failure did not come from the selected deployment."
+        )
+        return None
+
+    if isinstance(exception, IMAGE_ANSWER_ERRORS):
+        verbose_router_logger.debug("Not triggering cooldown for fallback deployment: it answered without an image.")
+        return None
+
+    exception_status: Final[str | int] = getattr(exception, "status_code", "")
+
+    if (
+        kwargs.get("original_generic_function") is not None
+        and cast_exception_status_to_int(exception_status) in _REQUEST_SCOPED_STATUS_CODES
+    ):
+        verbose_router_logger.debug(
+            "Not triggering cooldown for fallback deployment: status %s on a generic API "
+            "call is caller-attributable, not a deployment health signal.",
+            exception_status,
+        )
+        return None
+
+    if is_caller_timeout_408(
+        model_call_details,
+        exception_status,
+        ended=datetime.now(),  # noqa: DTZ005  # naive to match the logging pipeline's api_call_start_time
+    ):
+        verbose_router_logger.debug(
+            "Not triggering cooldown for fallback deployment: a caller-supplied "
+            "x-litellm-timeout caused this 408, not deployment health."
+        )
+        return None
+
+    deployment_id: Final[str | None] = getattr(exception, "failed_deployment_id", None)
+    if deployment_id is None:
+        verbose_router_logger.debug("Cannot trigger cooldown for fallback: no failed_deployment_id on exception")
+        return None
+
+    deployment: Final = litellm_router.get_deployment(model_id=deployment_id)
+    if is_caller_scoped_auth_failure(deployment, exception_status):
+        verbose_router_logger.debug(
+            "Not triggering cooldown for fallback deployment %s: caller-scoped OAuth authentication failure.",
+            deployment_id,
+        )
+        return None
+
+    deployment_dict: Final = litellm_router.get_model_info(id=deployment_id)
+    deployment_cooldown: Final = (
+        _first_present(deployment_dict.get("model_info"), deployment_dict.get("litellm_params"), key="cooldown_time")
+        if deployment_dict is not None
+        else None
+    )
+    exception_headers: Final[httpx.Headers | None] = (
+        litellm.litellm_core_utils.exception_mapping_utils._get_response_headers(original_exception=exception)
+    )
+    _get_retry_after: Final = (
+        litellm.utils._get_retry_after_from_exception_header  # pyright: ignore[reportPrivateUsage] - as router.py
+    )
+    header_cooldown: Final = (
+        _get_retry_after(response_headers=exception_headers) if exception_headers is not None else None
+    )
+    time_to_cooldown: Final = (
+        deployment_cooldown
+        if deployment_cooldown is not None and deployment_cooldown >= 0
+        else (
+            header_cooldown if header_cooldown is not None and header_cooldown >= 0 else litellm_router.cooldown_time
+        )
+    )
+    return _FallbackCooldownTarget(
+        deployment_id=deployment_id,
+        exception_status=exception_status,
+        time_to_cooldown=time_to_cooldown,
+    )
+
+
 def _trigger_cooldown_for_failed_deployment(
     litellm_router: LitellmRouter,
     kwargs: Mapping[str, object],
@@ -159,112 +249,49 @@ def _trigger_cooldown_for_failed_deployment(
     fallback deployment is evaluated for cooldown regardless.
     """
     try:
-        if is_failure_outside_selected_deployment(exception):
-            verbose_router_logger.debug(
-                "Not triggering cooldown for fallback deployment: failure did not come from the selected deployment."
-            )
+        target: Final = _resolve_fallback_cooldown_target(litellm_router, kwargs, exception, model_call_details)
+        if target is None:
             return
-
-        if isinstance(exception, IMAGE_ANSWER_ERRORS):
-            verbose_router_logger.debug(
-                "Not triggering cooldown for fallback deployment: it answered without an image."
-            )
-            return
-
-        exception_status: Final[str | int] = getattr(exception, "status_code", "")
-
-        # Generic API calls (files, batches, threads, rerank, ...) take a caller-supplied
-        # resource id, so a 404 there usually means "that id doesn't exist" rather than
-        # "this deployment is unhealthy". Left unguarded, one bad id would 404 every
-        # deployment in the fallback chain and cool all of them down from a single request.
-        if (
-            kwargs.get("original_generic_function") is not None
-            and cast_exception_status_to_int(exception_status) in _REQUEST_SCOPED_STATUS_CODES
-        ):
-            verbose_router_logger.debug(
-                "Not triggering cooldown for fallback deployment: status %s on a generic API "
-                "call is caller-attributable, not a deployment health signal.",
-                exception_status,
-            )
-            return
-
-        # The proxy's `x-litellm-timeout` header lets a caller set an arbitrarily short
-        # timeout, which litellm.Timeout reports as status 408 regardless of the deployment's
-        # actual health. Left unguarded, a caller could force a 408 on every deployment in
-        # the fallback chain from a single request with a near-zero timeout.
-        if is_caller_timeout_408(
-            model_call_details,
-            exception_status,
-            ended=datetime.now(),  # noqa: DTZ005  # naive to match the logging pipeline's api_call_start_time
-        ):
-            verbose_router_logger.debug(
-                "Not triggering cooldown for fallback deployment: a caller-supplied "
-                "x-litellm-timeout caused this 408, not deployment health."
-            )
-            return
-
-        # Only Router._set_failed_deployment_id_on_exception()'s server-stamped id is
-        # trusted here: a metadata-bucket lookup (e.g. "metadata"/"litellm_metadata")
-        # can't reliably tell a caller-supplied bucket from a router-authored one
-        # without knowing this call's function_name, so a client with permission to
-        # set metadata could otherwise get an arbitrary deployment cooled down.
-        deployment_id: Final[str | None] = getattr(exception, "failed_deployment_id", None)
-
-        if deployment_id is None:
-            verbose_router_logger.debug("Cannot trigger cooldown for fallback: no failed_deployment_id on exception")
-            return
-
-        deployment: Final = litellm_router.get_deployment(model_id=deployment_id)
-        if is_caller_scoped_auth_failure(deployment, exception_status):
-            verbose_router_logger.debug(
-                "Not triggering cooldown for fallback deployment %s: caller-scoped OAuth authentication failure.",
-                deployment_id,
-            )
-            return
-
-        # Priority: deployment config > response header > router default, matching
-        # Router.deployment_callback_on_failure's precedence for the primary path.
-        deployment_dict: Final = litellm_router.get_model_info(id=deployment_id)
-        deployment_cooldown: Final = (
-            _first_present(
-                deployment_dict.get("model_info"), deployment_dict.get("litellm_params"), key="cooldown_time"
-            )
-            if deployment_dict is not None
-            else None
-        )
-        exception_headers: Final[httpx.Headers | None] = (
-            litellm.litellm_core_utils.exception_mapping_utils._get_response_headers(original_exception=exception)
-        )
-        _get_retry_after: Final = (
-            litellm.utils._get_retry_after_from_exception_header  # pyright: ignore[reportPrivateUsage] - as router.py
-        )
-        header_cooldown: Final = (
-            _get_retry_after(response_headers=exception_headers) if exception_headers is not None else None
-        )
-        time_to_cooldown: Final = (
-            deployment_cooldown
-            if deployment_cooldown is not None and deployment_cooldown >= 0
-            else (
-                header_cooldown
-                if header_cooldown is not None and header_cooldown >= 0
-                else litellm_router.cooldown_time
-            )
-        )
-
         increment_deployment_failures_for_current_minute(
             litellm_router_instance=litellm_router,
-            deployment_id=deployment_id,
+            deployment_id=target.deployment_id,
         )
         set_cooldown_deployments(
             litellm_router_instance=litellm_router,
-            exception_status=exception_status,
+            exception_status=target.exception_status,
             original_exception=exception,
-            deployment=deployment_id,
-            time_to_cooldown=time_to_cooldown,
+            deployment=target.deployment_id,
+            time_to_cooldown=target.time_to_cooldown,
             request_kwargs=kwargs,
         )
+        verbose_router_logger.debug("Triggered cooldown for fallback deployment %s", target.deployment_id)
+    except Exception as e:  # noqa: BLE001 - best-effort cooldown trigger must never break the fallback response itself
+        verbose_router_logger.debug("Error triggering cooldown for fallback deployment: %s", e)
 
-        verbose_router_logger.debug("Triggered cooldown for fallback deployment %s", deployment_id)
+
+async def async_trigger_cooldown_for_failed_deployment(
+    litellm_router: LitellmRouter,
+    kwargs: Mapping[str, object],
+    exception: Exception,
+    model_call_details: Mapping[str, object] = _NO_MODEL_CALL_DETAILS,
+) -> None:
+    try:
+        target: Final = _resolve_fallback_cooldown_target(litellm_router, kwargs, exception, model_call_details)
+        if target is None:
+            return
+        increment_deployment_failures_for_current_minute(
+            litellm_router_instance=litellm_router,
+            deployment_id=target.deployment_id,
+        )
+        await async_set_cooldown_deployments(
+            litellm_router_instance=litellm_router,
+            exception_status=target.exception_status,
+            original_exception=exception,
+            deployment=target.deployment_id,
+            time_to_cooldown=target.time_to_cooldown,
+            request_kwargs=kwargs,
+        )
+        verbose_router_logger.debug("Triggered cooldown for fallback deployment %s", target.deployment_id)
     except Exception as e:  # noqa: BLE001 - best-effort cooldown trigger must never break the fallback response itself
         verbose_router_logger.debug("Error triggering cooldown for fallback deployment: %s", e)
 
@@ -967,7 +994,7 @@ async def run_async_fallback(
                 and billing_logging_obj.model_call_details.get("has_logged_async_failure", False)
                 and not _router_counted_the_failed_attempt(litellm_router, billing_logging_obj)
             ):
-                _trigger_cooldown_for_failed_deployment(
+                await async_trigger_cooldown_for_failed_deployment(
                     litellm_router=litellm_router,
                     kwargs=kwargs,
                     exception=e,

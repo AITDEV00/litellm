@@ -796,3 +796,61 @@ class TestSharedCacheTransientErrorFilter:
 
         unhealthy_ids = router.health_state_cache.get_unhealthy_deployment_ids()
         assert "deploy-1" in unhealthy_ids
+
+
+class TestAsyncWriteHealthStateIntegration:
+    @pytest.mark.asyncio
+    async def test_async_write_awaits_async_health_and_cooldown_cache_ops(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        import litellm.proxy.proxy_server as proxy_module
+        from litellm.proxy.proxy_server import _async_write_health_state_to_router_cache
+
+        fake_router = MagicMock()
+        fake_router.enable_health_check_routing = True
+        fake_router.health_check_ignore_transient_errors = False
+        fake_router.cooldown_time = 30
+        fake_router.health_state_cache = MagicMock()
+        fake_router.health_state_cache.set_deployment_health_states.side_effect = AssertionError(
+            "sync health-state write must not be called from async path"
+        )
+
+        timeout_exc = litellm.Timeout(message="Health check timeout", model="", llm_provider="")
+        async_ops = []
+
+        async def _async_set_health_states(states: dict[str, object]) -> None:
+            async_ops.append(("health", sorted(states)))
+
+        async def _async_set_cooldown(**kwargs: object) -> None:
+            async_ops.append(("cooldown", kwargs["deployment"]))
+
+        fake_router.health_state_cache.async_set_deployment_health_states = AsyncMock(
+            side_effect=_async_set_health_states
+        )
+
+        with (
+            patch.object(proxy_module, "llm_router", fake_router),
+            patch(
+                "litellm.proxy.health_check.build_deployment_health_states",
+                return_value={"deploy-1": {"is_healthy": False, "timestamp": 1.0, "reason": ""}},
+            ),
+            patch(
+                "litellm.router_utils.router_callbacks.track_deployment_metrics."
+                "increment_deployment_failures_for_current_minute"
+            ),
+            patch(
+                "litellm.router_utils.cooldown_handlers.async_set_cooldown_deployments",
+                new=AsyncMock(side_effect=_async_set_cooldown),
+            ) as mock_async_cooldown,
+            patch("litellm.router_utils.cooldown_handlers.set_cooldown_deployments") as mock_sync_cooldown,
+        ):
+            await _async_write_health_state_to_router_cache(
+                healthy_endpoints=[],
+                unhealthy_endpoints=[{"model_id": "deploy-1"}],
+                exceptions_by_model_id={"deploy-1": timeout_exc},
+            )
+
+        assert async_ops == [("health", ["deploy-1"]), ("cooldown", "deploy-1")]
+        fake_router.health_state_cache.async_set_deployment_health_states.assert_awaited_once()
+        mock_async_cooldown.assert_awaited_once()
+        mock_sync_cooldown.assert_not_called()

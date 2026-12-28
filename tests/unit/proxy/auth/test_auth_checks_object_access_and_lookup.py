@@ -4083,6 +4083,70 @@ async def test_get_team_object_distinguishes_absent_team_from_unreadable_row():
     assert not isinstance(unreadable_info.value, TeamNotFoundError)
 
 
+@pytest.mark.asyncio
+async def test_get_team_object_coalesces_parallel_db_fetches() -> None:
+    """A team cache expiry on a busy worker must not fan out into one DB query per request."""
+    from litellm.proxy.auth.auth_checks import get_team_object
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow_find_unique(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        row = {"team_id": "team-coalesced", "team_alias": "coalesced", "models": ["gpt-4o"]}
+        return SimpleNamespace(dict=lambda: row, model_dump=lambda: row)
+
+    prisma = _mock_prisma_for_team_lookup(AsyncMock(side_effect=slow_find_unique))
+    cache = UserApiKeyCache()
+
+    async def load_team() -> object:
+        return await get_team_object(
+            team_id="team-coalesced",
+            prisma_client=prisma,
+            user_api_key_cache=cache,
+        )
+
+    tasks = [asyncio.create_task(load_team()) for _ in range(8)]
+    await asyncio.wait_for(started.wait(), timeout=2)
+    for _ in range(10):
+        await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(*tasks)
+
+    assert [team.team_id for team in results] == ["team-coalesced"] * 8
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_get_team_object_failed_load_retries_after_completion() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.auth.auth_checks import get_team_object
+
+    row = {"team_id": "team-retry", "team_alias": "retry", "models": ["gpt-4o"]}
+    prisma = _mock_prisma_for_team_lookup(
+        AsyncMock(
+            side_effect=[
+                ConnectionError("db unreachable"),
+                SimpleNamespace(dict=lambda: row, model_dump=lambda: row),
+            ]
+        )
+    )
+    cache = UserApiKeyCache()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_team_object(team_id="team-retry", prisma_client=prisma, user_api_key_cache=cache)
+    assert exc_info.value.status_code == 404
+
+    team = await get_team_object(team_id="team-retry", prisma_client=prisma, user_api_key_cache=cache)
+    assert team.team_id == "team-retry"
+    assert prisma.db.litellm_teamtable.find_unique.await_count == 2
+
+
 # Reject Client-Side Metadata Tags Tests
 
 

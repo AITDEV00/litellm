@@ -852,6 +852,44 @@ async def test_routing_strategy_pre_call_checks(model_list, sync_mode):
                 )
 
 
+@pytest.mark.asyncio
+async def test_async_routing_strategy_pre_call_checks_awaits_async_cooldown(
+    model_list: list[dict[str, object]],
+) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _RateLimitedCallback(CustomLogger):
+        async def async_pre_call_check(self, deployment: object, parent_otel_span: object) -> None:
+            raise litellm.RateLimitError(
+                message="rate limited",
+                llm_provider="openai",
+                model="gpt-5-mini",
+            )
+
+    router = Router(model_list=model_list)
+    deployment = router.get_deployment_by_model_group_name(model_group_name="gpt-5-mini")
+    cooldown_calls = []
+
+    async def _async_cooldown(**kwargs: object) -> None:
+        cooldown_calls.append(kwargs)
+
+    with (
+        patch.object(litellm, "callbacks", [_RateLimitedCallback()]),
+        patch(
+            "litellm.router.async_set_cooldown_deployments",
+            new=AsyncMock(side_effect=_async_cooldown),
+        ) as mock_async_cooldown,
+        patch("litellm.router.set_cooldown_deployments") as mock_sync_cooldown,
+        pytest.raises(litellm.RateLimitError),
+    ):
+        await router.async_routing_strategy_pre_call_checks(deployment=deployment, parent_otel_span=None)
+
+    assert len(cooldown_calls) == 1
+    assert cooldown_calls[0]["deployment"] == deployment["model_info"]["id"]
+    mock_async_cooldown.assert_awaited_once()
+    mock_sync_cooldown.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "set_supported_environments, supported_environments, is_supported",
     [(True, ["staging"], True), (False, None, True), (True, ["development"], False)],

@@ -666,7 +666,7 @@ async def test_run_background_health_check_runs_one_cycle_then_cancels(monkeypat
         _fake_direct,
     )
     monkeypatch.setattr(proxy_server, "_schedule_background_health_check_db_save", lambda *a, **kw: None)
-    monkeypatch.setattr(proxy_server, "_write_health_state_to_router_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(proxy_server, "_async_write_health_state_to_router_cache", AsyncMock())
     monkeypatch.setattr(
         proxy_server,
         "health_check_filter_kwargs_from_general_settings",
@@ -745,7 +745,7 @@ async def test_run_background_health_check_probes_only_listed_model_groups(monke
         _fake_direct,
     )
     monkeypatch.setattr(proxy_server, "_schedule_background_health_check_db_save", lambda *a, **kw: None)
-    monkeypatch.setattr(proxy_server, "_write_health_state_to_router_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(proxy_server, "_async_write_health_state_to_router_cache", AsyncMock())
     monkeypatch.setattr(
         proxy_server,
         "health_check_filter_kwargs_from_general_settings",

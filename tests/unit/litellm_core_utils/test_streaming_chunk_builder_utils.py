@@ -10,14 +10,19 @@ import respx
 
 import litellm
 from litellm import ChatCompletionUsageBlock, stream_chunk_builder
-from litellm.types.utils import GenericStreamingChunk
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor, StreamAccumulator
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
+    ChunkProcessor,
+    StreamAccumulator,
+    _delta_is_text_only,
+    _field_of,
+)
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
     Delta,
     Function,
+    GenericStreamingChunk,
     ModelResponseStream,
     PromptTokensDetails,
     ServerToolUse,
@@ -2313,3 +2318,94 @@ def test_stream_accumulator_simple_text_fast_path_preserves_metadata_usage_and_f
     assert response.usage.completion_tokens == 2
     assert response.usage.total_tokens == 6
     assert response._hidden_params["provider_response_model"] == "provider-model"
+
+
+def test_delta_is_text_only_handles_openai_sdk_choice_delta() -> None:
+    from openai.types.chat import ChatCompletionChunk
+
+    text_only: Final = (
+        ChatCompletionChunk.model_validate(
+            {
+                "id": "chatcmpl-sdk",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "qwen",
+                "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}],
+            }
+        )
+        .choices[0]
+        .delta
+    )
+    with_tool_call: Final = (
+        ChatCompletionChunk.model_validate(
+            {
+                "id": "chatcmpl-sdk",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "qwen",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "content": "hello",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "f", "arguments": "{}"},
+                                }
+                            ],
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        )
+        .choices[0]
+        .delta
+    )
+
+    assert _delta_is_text_only(text_only) is True
+    assert _delta_is_text_only(with_tool_call) is False
+
+
+def test_field_of_reads_pydantic_storage_without_attribute_fallback() -> None:
+    from pydantic import BaseModel
+
+    accessed: Final[list[str]] = []
+
+    class TrackedModel(BaseModel):
+        content: str | None = None
+
+        def __getattr__(self, name: str) -> object:
+            accessed.append(name)
+            raise AttributeError(name)
+
+    model: Final = TrackedModel(content="hello")
+
+    assert _field_of(model, "content", None) == "hello"
+    assert _field_of(model, "missing", "fallback") == "fallback"
+    assert accessed == []
+
+
+def test_stream_accumulator_builds_raw_openai_sdk_chunk_without_hidden_params() -> None:
+    from openai.types.chat import ChatCompletionChunk
+
+    chunk: Final = ChatCompletionChunk.model_validate(
+        {
+            "id": "chatcmpl-sdk",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "qwen",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        }
+    )
+    accumulator: Final = StreamAccumulator()
+    accumulator.observe(chunk)
+
+    response: Final = accumulator.build()
+
+    assert response is not None
+    assert response.choices[0].message.content == "hi"
+    assert isinstance(response._hidden_params, dict)

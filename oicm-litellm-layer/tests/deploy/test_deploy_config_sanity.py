@@ -243,7 +243,7 @@ def test_prod_cluster_resources_match_capacity_plan() -> None:
     resources = doc["spec"]["resources"]
     assert resources["requests"] == {"cpu": "2", "memory": "8Gi"}
     assert resources["limits"] == {"cpu": "8", "memory": "16Gi"}
-    assert doc["spec"]["storage"]["size"] == "200Gi"
+    assert doc["spec"]["storage"]["size"] == "600Gi"
     assert doc["spec"]["walStorage"]["size"] == "50Gi"
 
 

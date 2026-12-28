@@ -219,3 +219,58 @@ def test_open_circuit_breaker_read_still_merges_into_local_copy(caplog):
         )
     assert caplog.records == []
     assert pod_a.get_unhealthy_deployment_ids() == {"prod-bad", "internal-bad", "prod-new-bad"}
+
+
+class _AsyncOnlyRedisFake:
+    def __init__(self) -> None:
+        self.store: dict[object, object] = {}
+        self.async_calls: list[tuple[str, object]] = []
+
+    def get_cache(self, key: object, parent_otel_span: object = None, **kwargs: object) -> object:
+        raise AssertionError("sync get_cache must not be called from async health write")
+
+    def set_cache(self, key: object, value: object, **kwargs: object) -> None:
+        raise AssertionError("sync set_cache must not be called from async health write")
+
+    async def async_get_cache(self, key: object, parent_otel_span: object = None, **kwargs: object) -> object:
+        self.async_calls.append(("get", key))
+        return self.store.get(key)
+
+    async def async_set_cache(self, key: object, value: object, **kwargs: object) -> None:
+        self.async_calls.append(("set", key))
+        self.store[key] = value
+
+
+@pytest.mark.asyncio
+async def test_async_set_health_states_awaits_async_cache_only() -> None:
+    redis_fake = _AsyncOnlyRedisFake()
+    health_cache = DeploymentHealthCache(cache=DualCache(redis_cache=redis_fake), staleness_threshold=60.0)
+    now = time.time()
+    states = {
+        "deploy-bad": {"is_healthy": False, "timestamp": now, "reason": "check_failed"},
+        "deploy-ok": {"is_healthy": True, "timestamp": now, "reason": ""},
+    }
+
+    await health_cache.async_set_deployment_health_states(states)
+
+    assert redis_fake.async_calls[0] == ("get", DeploymentHealthCache.CACHE_KEY)
+    assert redis_fake.async_calls[-1] == ("set", DeploymentHealthCache.CACHE_KEY)
+    assert all(kind in {"get", "set"} for kind, _key in redis_fake.async_calls)
+    assert await health_cache.async_get_unhealthy_deployment_ids() == {"deploy-bad"}
+    assert set(redis_fake.store[DeploymentHealthCache.CACHE_KEY]) == {"deploy-bad", "deploy-ok"}
+
+
+@pytest.mark.asyncio
+async def test_async_scoped_writers_on_shared_redis_preserve_each_other() -> None:
+    redis_fake = _AsyncOnlyRedisFake()
+    pod_a = DeploymentHealthCache(cache=DualCache(redis_cache=redis_fake), staleness_threshold=60.0)
+    pod_b = DeploymentHealthCache(cache=DualCache(redis_cache=redis_fake), staleness_threshold=60.0)
+
+    await pod_a.async_set_deployment_health_states(
+        {"prod-bad": {"is_healthy": False, "timestamp": time.time(), "reason": "check_failed"}}
+    )
+    await pod_b.async_set_deployment_health_states(
+        {"internal-bad": {"is_healthy": False, "timestamp": time.time(), "reason": "timeout"}}
+    )
+
+    assert set(redis_fake.store[DeploymentHealthCache.CACHE_KEY]) == {"prod-bad", "internal-bad"}

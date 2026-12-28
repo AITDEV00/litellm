@@ -236,6 +236,7 @@ from litellm.router_utils.cooldown_handlers import (
     _first_present,  # pyright: ignore[reportPrivateUsage] - shared internal helper across router_utils submodules, matching the other cooldown_handlers imports on this line
     async_get_cooldown_deployments,
     async_get_cooldown_deployments_with_debug_info,
+    async_set_cooldown_deployments,
     get_cooldown_deployments,
     is_background_response_poll_not_found,
     is_caller_scoped_auth_failure,
@@ -10233,7 +10234,7 @@ class Router:
                                 prefer_async_handlers=True,
                             )
                         )
-                    set_cooldown_deployments(
+                    await async_set_cooldown_deployments(
                         litellm_router_instance=self,
                         exception_status=e.status_code,
                         original_exception=e,

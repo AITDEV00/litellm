@@ -505,6 +505,13 @@ _user_object_inflight: Final[  # mutable-ok: shared inflight coalescing map
     MutableMapping[str, asyncio.Task[LiteLLM_UserTable | None]],
     LimitedSizeOrderedDict(max_size=_USER_OBJECT_INFLIGHT_MAX),
 )
+_TEAM_OBJECT_INFLIGHT_MAX: Final = 10000
+_team_object_inflight: Final[  # mutable-ok: shared inflight coalescing map
+    MutableMapping[str, asyncio.Task[LiteLLM_TeamTableCachedObj]]
+] = cast(  # cast-ok: untyped LimitedSizeOrderedDict
+    MutableMapping[str, asyncio.Task[LiteLLM_TeamTableCachedObj]],
+    LimitedSizeOrderedDict(max_size=_TEAM_OBJECT_INFLIGHT_MAX),
+)
 _USER_READ_FAILURE_BACKOFF_SECONDS: Final = 1.0
 _USER_READ_FAILURE_BACKOFF_MAX: Final = 10000
 _user_read_failure_backoff: Final[  # mutable-ok: per-cache failure backoff entries expire and evict
@@ -3801,17 +3808,34 @@ async def get_team_object(
 
     # else, check db
     try:
-        return await _get_team_object_from_user_api_key_cache(
-            team_id=team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-            last_db_access_time=last_db_access_time,
-            db_cache_expiry=db_cache_expiry,
-            key=key,
-            team_id_upsert=team_id_upsert,
-            use_writer=bool(check_db_only),
+        inflight_key: Final = (
+            f"{team_id}:{bool(check_db_only)}:{bool(team_id_upsert)}:"
+            f"{id(prisma_client)}:{id(user_api_key_cache)}:{id(proxy_logging_obj)}"
         )
+        inflight: Final = _team_object_inflight.get(inflight_key)
+        if isinstance(inflight, asyncio.Task):
+            return await asyncio.shield(inflight)
+        task: Final = asyncio.create_task(
+            _get_team_object_from_user_api_key_cache(
+                team_id=team_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                last_db_access_time=last_db_access_time,
+                db_cache_expiry=db_cache_expiry,
+                key=key,
+                team_id_upsert=team_id_upsert,
+                use_writer=bool(check_db_only),
+            )
+        )
+        _team_object_inflight[inflight_key] = task
+
+        def _clear_inflight(_done: object) -> None:
+            if _team_object_inflight.get(inflight_key) is task:
+                _team_object_inflight.pop(inflight_key, None)
+
+        task.add_done_callback(_clear_inflight)
+        return await asyncio.shield(task)
     except TeamNotFoundError:
         raise
     except Exception:

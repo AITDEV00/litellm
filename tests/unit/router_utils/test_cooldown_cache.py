@@ -3,7 +3,7 @@ Unit tests for CooldownCache exception masking functionality
 """
 
 import time
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -627,3 +627,48 @@ class TestCooldownStoreCallsDeclareTheirKeyFamily:
         assert cc.get_min_cooldown(["dep-1"], parent_otel_span=None) == 60.0
 
         assert seen == [("mget", "router_cooldowns"), ("mget", "router_cooldowns")]
+
+
+class TestAsyncCooldownStoreCalls:
+    @pytest.mark.asyncio
+    async def test_async_add_deployment_awaits_async_set_cache_only(self) -> None:
+        cc = CooldownCache(cache=DualCache(in_memory_cache=InMemoryCache()), default_cooldown_time=60.0)
+        store = MagicMock()
+        calls: list[tuple[str, str | None, object, object]] = []
+
+        async def _async_set_cache(**kwargs: object) -> None:
+            calls.append(("async_set", current_service_target(), kwargs.get("key"), kwargs.get("ttl")))
+
+        store.set_cache.side_effect = AssertionError("sync set_cache must not be called from async path")
+        store.async_set_cache = AsyncMock(side_effect=_async_set_cache)
+        cc._cooldown_store = store
+
+        await cc.async_add_deployment_to_cooldown(
+            model_id="dep-1",
+            original_exception=Exception("Internal server error"),
+            exception_status=500,
+            cooldown_time=30.0,
+        )
+
+        assert calls == [("async_set", "router_cooldowns", "deployment:dep-1:cooldown", 30.0)]
+        assert current_service_target() is None
+
+    @pytest.mark.asyncio
+    async def test_async_get_min_cooldown_awaits_async_batch_get_cache_only(self) -> None:
+        cc = CooldownCache(cache=DualCache(in_memory_cache=InMemoryCache()), default_cooldown_time=60.0)
+        store = MagicMock()
+        value = {
+            "exception_received": "Internal server error",
+            "status_code": "500",
+            "timestamp": time.time(),
+            "cooldown_time": 25.0,
+        }
+
+        async def _async_batch_get_cache(**_kwargs: object) -> object:
+            return [value]
+
+        store.batch_get_cache.side_effect = AssertionError("sync batch_get_cache must not be called from async path")
+        store.async_batch_get_cache = AsyncMock(side_effect=_async_batch_get_cache)
+        cc._cooldown_store = store
+
+        assert await cc.async_get_min_cooldown(["dep-1"], parent_otel_span=None) == 25.0

@@ -114,7 +114,7 @@ async def test_async_raise_no_deployment_exception():
     # Create a mock LitellmRouter instance
     mock_router = MagicMock()
     mock_router.get_model_ids.return_value = ["deployment-1", "deployment-2"]
-    mock_router.cooldown_cache.get_min_cooldown.return_value = 30.0
+    mock_router.cooldown_cache.async_get_min_cooldown = AsyncMock(return_value=30.0)
     mock_router.enable_pre_call_checks = True
 
     # Mock the _async_get_cooldown_deployments_with_debug_info function
@@ -154,7 +154,7 @@ async def test_async_raise_no_deployment_exception():
 
     # Verify mock calls
     mock_router.get_model_ids.assert_called_once_with(model_name="gpt-5-mini")
-    mock_router.cooldown_cache.get_min_cooldown.assert_called_once_with(
+    mock_router.cooldown_cache.async_get_min_cooldown.assert_called_once_with(
         model_ids=["deployment-1", "deployment-2"], parent_otel_span=None
     )
 
@@ -172,7 +172,7 @@ async def test_async_raise_no_deployment_exception_empty_cooldown_list():
     # Create a mock LitellmRouter instance
     mock_router = MagicMock()
     mock_router.get_model_ids.return_value = ["deployment-1", "deployment-2"]
-    mock_router.cooldown_cache.get_min_cooldown.return_value = 15.0
+    mock_router.cooldown_cache.async_get_min_cooldown = AsyncMock(return_value=15.0)
     mock_router.enable_pre_call_checks = False
 
     # Mock empty cooldown list
@@ -217,7 +217,7 @@ async def test_async_raise_no_deployment_exception_none_cooldown_list():
     # Create a mock LitellmRouter instance
     mock_router = MagicMock()
     mock_router.get_model_ids.return_value = []
-    mock_router.cooldown_cache.get_min_cooldown.return_value = 45.0
+    mock_router.cooldown_cache.async_get_min_cooldown = AsyncMock(return_value=45.0)
     mock_router.enable_pre_call_checks = True
 
     # Mock None cooldown list (though this shouldn't happen in practice)

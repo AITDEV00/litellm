@@ -7,6 +7,8 @@ from typing import Final
 
 import httpx
 import pytest
+from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
+from pydantic import BaseModel, ConfigDict, computed_field
 
 from litellm.litellm_core_utils.core_helpers import (
     _FINISH_REASON_MAP,
@@ -18,20 +20,22 @@ from litellm.litellm_core_utils.core_helpers import (
     filter_exceptions_from_params,
     filter_internal_params,
     get_litellm_metadata_from_kwargs,
-    get_parent_otel_span_from_kwargs,
     get_or_create_metadata_bucket,
+    get_parent_otel_span_from_kwargs,
     get_provider_response_headers_from_hidden_params,
     get_recorded_rate_limit_headers,
     map_finish_reason,
     normalize_drop_params,
+    preserve_upstream_non_openai_attributes,
     process_response_headers,
     reconstruct_model_name,
     redact_nested_match_and_regex_keys,
     set_provider_response_headers_in_hidden_params,
     unbind_budget_reservation_from_callbacks,
+    upstream_non_openai_attributes,
 )
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.types.utils import ImageResponse, TranscriptionResponse
+from litellm.types.utils import ImageResponse, ModelResponseStream, TranscriptionResponse
 
 
 def test_parent_otel_span_reads_dict_like_metadata_by_index():
@@ -721,3 +725,121 @@ def test_spend_metadata_merge_reads_request_metadata_that_is_a_read_only_mapping
     )
 
     assert merged == {"user_api_key_hash": "hash", "model_group": "claude"}
+
+class TestUpstreamNonOpenAIAttributes:
+    def test_stream_chunk_fast_path_skips_model_dump(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail_model_dump(self: object) -> object:
+            raise AssertionError("model_dump must not be called for normal stream chunks")
+
+        monkeypatch.setattr(ModelResponseStream, "model_dump", fail_model_dump)
+        chunk: Final = ModelResponseStream(
+            provider_specific_fields={"provider": "x"},
+            usage={"total_tokens": 2},
+            citations=[{"id": 1}],
+            custom_field={"nested": [1, 2]},
+        )
+
+        attributes: Final = upstream_non_openai_attributes(ModelResponseStream, chunk)
+
+        assert attributes == (
+            ("citations", [{"id": 1}]),
+            ("custom_field", {"nested": [1, 2]}),
+        )
+
+    def test_openai_chunk_fast_path_skips_model_dump_and_keeps_declared_field(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail_model_dump(self: object) -> object:
+            raise AssertionError("model_dump must not be called for normal pydantic chunks")
+
+        monkeypatch.setattr(ChatCompletionChunk, "model_dump", fail_model_dump)
+        chunk: Final = ChatCompletionChunk(
+            id="chunk-1",
+            choices=[],
+            created=1,
+            model="test-model",
+            object="chat.completion.chunk",
+            service_tier="default",
+            extra_field="extra",
+        )
+
+        attributes: Final = upstream_non_openai_attributes(ModelResponseStream, chunk)
+
+        assert attributes == (("service_tier", "default"), ("extra_field", "extra"))
+
+    def test_preserve_upstream_attributes_skips_model_dump(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail_model_dump(self: object) -> object:
+            raise AssertionError("model_dump must not be called when preserving attributes")
+
+        monkeypatch.setattr(ModelResponseStream, "model_dump", fail_model_dump)
+        original_chunk: Final = ModelResponseStream(custom_field="kept")
+        model_response: Final = ModelResponseStream()
+
+        preserve_upstream_non_openai_attributes(model_response, original_chunk)
+
+        assert getattr(model_response, "custom_field", None) == "kept"
+
+    def test_mapping_chunk_filters_expected_keys(self) -> None:
+        chunk: Final[Mapping[str, object]] = {
+            "id": "chunk-1",
+            "choices": [],
+            "usage": {"total_tokens": 2},
+            "citations": [{"id": 1}],
+            "custom_field": "kept",
+        }
+
+        attributes: Final = upstream_non_openai_attributes(ModelResponseStream, chunk)
+
+        assert attributes == (("citations", [{"id": 1}]), ("custom_field", "kept"))
+
+    def test_declared_and_extra_fields_match_model_dump(self) -> None:
+        class DeclaredExtraChunk(BaseModel):
+            model_config = ConfigDict(extra="allow", frozen=True)
+
+            service_tier: str | None = None
+            custom_declared: int = 4
+
+        chunk: Final = DeclaredExtraChunk(extra_field="extra")
+
+        dumped: Final = chunk.model_dump()
+        expected: Final = tuple(
+            (key, value) for key, value in dumped.items() if key not in frozenset(ModelResponseStream.model_fields)
+        )
+
+        assert upstream_non_openai_attributes(ModelResponseStream, chunk) == expected
+
+    def test_nested_model_extra_falls_back_to_model_dump(self) -> None:
+        class Inner(BaseModel):
+            model_config = ConfigDict(frozen=True)
+
+            value: int = 1
+
+        class NestedExtraChunk(BaseModel):
+            model_config = ConfigDict(extra="allow", frozen=True)
+
+        chunk: Final = NestedExtraChunk(inner=Inner())
+
+        assert upstream_non_openai_attributes(ModelResponseStream, chunk) == (("inner", {"value": 1}),)
+
+    def test_computed_field_falls_back_to_model_dump(self) -> None:
+        class ComputedChunk(BaseModel):
+            model_config = ConfigDict(extra="allow", frozen=True)
+
+            @computed_field
+            @property
+            def derived(self) -> int:
+                return 7
+
+        chunk: Final = ComputedChunk(extra_field="extra")
+
+        assert upstream_non_openai_attributes(ModelResponseStream, chunk) == (
+            ("extra_field", "extra"),
+            ("derived", 7),
+        )
+
+    def test_weird_model_with_custom_model_dump_falls_back(self) -> None:
+        class WeirdChunk:
+            def model_dump(self) -> Mapping[str, object]:
+                return {"custom": 1, "usage": 2}
+
+        assert upstream_non_openai_attributes(ModelResponseStream, WeirdChunk()) == (("custom", 1),)

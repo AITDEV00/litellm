@@ -70,6 +70,20 @@ COORDINATION_REDIS_SETTINGS_FIELDS: Final[list[CoordinationRedisSettingsField]] 
         section="connection",
     ),
     CoordinationRedisSettingsField(
+        field_name="max_connections",
+        field_type="Integer",
+        field_description="Maximum number of connections in the Redis connection pool",
+        ui_field_name="Max Connections",
+        section="connection",
+    ),
+    CoordinationRedisSettingsField(
+        field_name="socket_timeout",
+        field_type="Float",
+        field_description="Timeout in seconds for Redis socket operations",
+        ui_field_name="Socket Timeout (seconds)",
+        section="connection",
+    ),
+    CoordinationRedisSettingsField(
         field_name="startup_nodes",
         field_type="List",
         field_description=(

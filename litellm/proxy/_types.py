@@ -2418,6 +2418,8 @@ class CoordinationRedisParams(LiteLLMPydanticObjectBase):
     username: str | None = Field(None, description="Redis username")
     url: str | None = Field(None, description="full Redis connection url, e.g. redis://:pass@host:6379")
     ssl: bool | None = Field(None, description="connect over TLS")
+    max_connections: int | None = Field(None, description="maximum connections in the Redis client pool")
+    socket_timeout: float | None = Field(None, description="timeout in seconds for Redis socket operations")
     startup_nodes: list[CoordinationRedisNode] | None = Field(
         None, description="cluster-mode startup nodes; when set a cluster client is used"
     )

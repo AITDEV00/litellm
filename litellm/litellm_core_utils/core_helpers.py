@@ -6,6 +6,7 @@ import logging
 import math
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from functools import lru_cache
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, runtime_checkable
@@ -666,12 +667,144 @@ def preserve_upstream_non_openai_attributes(
         setattr(model_response, key, value)
 
 
-def upstream_non_openai_attributes(
-    model_response_type: type[BaseModel], original_chunk: BaseModel
+_NON_OPENAI_ALWAYS_EXCLUDED_KEYS: Final = frozenset({"usage"})
+_SERIALIZATION_SAFE_TYPES: Final = frozenset({type(None), bool, int, float, str, bytes})
+_FAST_DUMP_STREAM_CHUNK_TYPES: Final = frozenset(
+    {
+        ("litellm.types.utils", "ModelResponseStream"),
+        ("openai.types.chat.chat_completion_chunk", "ChatCompletionChunk"),
+    }
+)
+
+
+@runtime_checkable
+class _SupportsModelDump(Protocol):
+    def model_dump(self) -> object: ...
+
+
+@lru_cache(maxsize=32)
+def _upstream_excluded_keys(model_response_type: type[BaseModel]) -> frozenset[str]:
+    return frozenset(model_response_type.model_fields) | _NON_OPENAI_ALWAYS_EXCLUDED_KEYS
+
+
+def _is_known_stream_chunk_type(chunk_type: type[BaseModel]) -> bool:
+    return (chunk_type.__module__, chunk_type.__qualname__) in _FAST_DUMP_STREAM_CHUNK_TYPES
+
+
+@lru_cache(maxsize=32)
+def _fast_dump_exclude_unset(chunk_type: type[BaseModel]) -> bool | None:
+    decorators: Final = chunk_type.__pydantic_decorators__
+    if decorators.field_serializers or decorators.model_serializers or decorators.computed_fields:
+        return None
+    if chunk_type.__pydantic_computed_fields__:
+        return None
+    if chunk_type.__pydantic_root_model__:
+        return None
+    if chunk_type.model_config.get("serialize_by_alias"):
+        return None
+    for cls in chunk_type.__mro__:
+        if cls is BaseModel:
+            return False
+        if "model_dump" not in cls.__dict__:
+            continue
+        if cls.__module__ == "litellm.types.utils" and cls.__qualname__ == "ModelResponseBase":
+            return True
+        if _is_known_stream_chunk_type(cls):
+            continue
+        return None
+    return False
+
+
+def _value_fast_dump_safe(value: object) -> bool:
+    value_type: Final = type(value)
+    if value_type in _SERIALIZATION_SAFE_TYPES:
+        return True
+    if value_type is dict:
+        mapping: Final = as_str_mapping(value)
+        if mapping is None:
+            return False
+        return all(_value_fast_dump_safe(key) and _value_fast_dump_safe(item) for key, item in mapping.items())
+    if value_type is list:
+        items: Final = as_object_list(value)
+        if items is None:
+            return False
+        return all(_value_fast_dump_safe(item) for item in items)
+    if value_type is tuple:
+        return all(_value_fast_dump_safe(item) for item in iter_items(value))
+    return False
+
+
+@lru_cache(maxsize=64)
+def _non_openai_declared_field_names(
+    expected_keys: frozenset[str],
+    chunk_type: type[BaseModel],
+) -> tuple[str, ...]:
+    return tuple(name for name in chunk_type.model_fields if name not in expected_keys)
+
+
+def _fast_upstream_items(
+    original_chunk: BaseModel,
+    expected_keys: frozenset[str],
+    exclude_unset: bool,
+) -> tuple[tuple[str, object], ...] | None:
+    chunk_fields: Final = as_str_mapping(original_chunk.__dict__)
+    if chunk_fields is None:
+        return None
+    fields_set: Final = original_chunk.__pydantic_fields_set__
+    candidate_fields: Final = _non_openai_declared_field_names(expected_keys, type(original_chunk))
+    declared_items: Final = (
+        tuple(
+            (name, chunk_fields[name])
+            for name in candidate_fields
+            if name in fields_set and name in chunk_fields
+        )
+        if exclude_unset
+        else tuple((name, chunk_fields[name]) for name in candidate_fields if name in chunk_fields)
+    )
+    raw_extra: Final = original_chunk.__pydantic_extra__
+    extra_mapping: Final = None if raw_extra is None else as_str_mapping(raw_extra)
+    if raw_extra is not None and extra_mapping is None:
+        return None
+    extra_items: Final = (
+        ()
+        if extra_mapping is None
+        else tuple((key, value) for key, value in extra_mapping.items() if key not in expected_keys)
+    )
+    items: Final = (*declared_items, *extra_items)
+    if not all(_value_fast_dump_safe(value) for _key, value in items):
+        return None
+    return items
+
+
+def _dumped_upstream_items(
+    original_chunk: object,
+    expected_keys: frozenset[str],
 ) -> tuple[tuple[str, object], ...]:
-    expected_keys: Final = frozenset(model_response_type.model_fields) | frozenset({"usage"})
-    dumped: Final[Mapping[str, object]] = original_chunk.model_dump()
+    if not isinstance(original_chunk, _SupportsModelDump):
+        missing = f"'{type(original_chunk).__name__}' object has no attribute 'model_dump'"
+        raise AttributeError(missing)  # noqa: TRY004  # preserve AttributeError contract
+    dumped: Final = as_str_mapping(original_chunk.model_dump())
+    if dumped is None:
+        raise TypeError("model_dump() must return a mapping")
     return tuple((key, value) for key, value in dumped.items() if key not in expected_keys)
+
+
+def upstream_non_openai_attributes(
+    model_response_type: type[BaseModel],
+    original_chunk: object,
+) -> tuple[tuple[str, object], ...]:
+    expected_keys: Final = _upstream_excluded_keys(model_response_type)
+    if isinstance(original_chunk, BaseModel):
+        exclude_unset: Final = _fast_dump_exclude_unset(type(original_chunk))
+        if exclude_unset is not None:
+            fast_items: Final = _fast_upstream_items(original_chunk, expected_keys, exclude_unset)
+            if fast_items is not None:
+                return fast_items
+    elif not isinstance(original_chunk, _SupportsModelDump):
+        mapping: Final = as_str_mapping(original_chunk)
+        if mapping is not None:
+            return tuple((key, value) for key, value in mapping.items() if key not in expected_keys)
+    return _dumped_upstream_items(original_chunk, expected_keys)
 
 
 def safe_deep_copy(data):

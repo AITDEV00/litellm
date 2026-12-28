@@ -108,6 +108,31 @@ def test_dev_and_prod_scripts_differ_only_in_the_archive_free_space_floor():
 
 
 @pytest.mark.parametrize("env", sorted(_JANITORS))
+def test_pressure_warning_recommends_only_storage_or_retention_change(env: str) -> None:
+    """When disk pressure persists below RETENTION_DAYS, archive PVC free space
+    and PRESSURE_THRESHOLD_BYTES cannot clear the retention gate. The warning
+    must point at the only real options: expand Postgres storage or make an
+    approved retention change with backup in place."""
+    warning = next(
+        line for line in _script(env).splitlines() if "WARNING: disk pressure persists" in line
+    )
+    assert "archive pvc" not in warning.lower(), warning
+    assert "pressure_threshold_bytes" not in warning.lower(), warning
+    assert "postgres storage" in warning.lower(), warning
+    assert "retention" in warning.lower(), warning
+
+
+def test_dev_readme_matches_actual_retention_controls() -> None:
+    """The README documented a RETENTION_MODE switch that janitor.sh never read.
+    Keep the docs aligned with the two gates the script actually enforces."""
+    readme = (_JANITORS["dev"] / "README.md").read_text()
+    assert "RETENTION_MODE" not in readme
+    assert "PRESSURE_THRESHOLD_BYTES" in readme
+    assert "RETENTION_FLOOR_HOURS" in readme
+    assert "RETENTION_DAYS" in readme
+
+
+@pytest.mark.parametrize("env", sorted(_JANITORS))
 def test_bootstrap_never_drops_data(env: str):
     """bootstrap.sql runs as DDL only. A DROP or DELETE here would destroy spend
     logs on the next apply, before the janitor has archived them."""

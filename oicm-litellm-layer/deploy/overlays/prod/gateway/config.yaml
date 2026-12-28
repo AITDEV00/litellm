@@ -88,6 +88,7 @@ data:
         port: 6379
         password: os.environ/REDIS_PASSWORD
         max_connections: 128
+        socket_timeout: 10.0
       # Enterprise Entra JWT bearer auth. JWT_AUDIENCE and JWT_ISSUER are
       # required; pin the exact `iss` form (v1 sts.windows.net or v2).
       enable_jwt_auth: true

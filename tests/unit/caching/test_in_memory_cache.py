@@ -316,6 +316,31 @@ def test_in_memory_cache_prunes_expired_heap_entries_below_capacity():
     assert len(in_memory_cache.expiration_heap) == 5
 
 
+def test_in_memory_cache_get_cache_only_json_decodes_string_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+
+    in_memory_cache_module: Final = importlib.import_module("litellm.caching.in_memory_cache")
+
+    cache: Final = InMemoryCache()
+    object_value: Final = {"message": "hello"}
+    cache.set_cache("object", object_value)
+    cache.set_cache("json", '{"a": 1}')
+
+    decoded: Final[list[object]] = []
+    real_loads: Final = json.loads
+
+    def counting_loads(value: str) -> object:
+        decoded.append(value)
+        return real_loads(value)
+
+    monkeypatch.setattr(in_memory_cache_module.json, "loads", counting_loads)
+
+    assert cache.get_cache("object") is object_value
+    assert decoded == []
+    assert cache.get_cache("json") == {"a": 1}
+    assert decoded == ['{"a": 1}']
+
+
 def test_in_memory_cache_injected_clock_controls_expiry_and_eviction() -> None:
     class Clock:
         now = 0.0

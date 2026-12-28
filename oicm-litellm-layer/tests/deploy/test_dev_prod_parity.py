@@ -165,6 +165,7 @@ _EXPECTED_CONFIG_DIFFS: Final = frozenset(
         "general_settings.coordination_redis.port",
         "general_settings.coordination_redis.password",
         "general_settings.coordination_redis.max_connections",
+        "general_settings.coordination_redis.socket_timeout",
         "litellm_settings.cache_params.host",
         "litellm_settings.cache_params.port",
     }

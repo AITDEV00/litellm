@@ -2,7 +2,7 @@
 
 Keep spend logs around without the heap of a one-table DB. The pipeline is:
 LiteLLM serves requests, writes raw rows into partitioned `LiteLLM_SpendLogs`,
-and this CronJob selectively archives past-day partitions onto a dedicated
+and this CronJob archives partitions past the retention gate onto a dedicated
 PVC so any day's raw rows can be recalled on demand.
 
 ## Architecture
@@ -52,14 +52,18 @@ The restore script reads ledger bounds, verifies artifact checksum,
 `pg_restore`s into a scratch DB, checks row counts, COPYs into an empty
 shell table, ATTACHes the shell to the parent, marks ledger `restored`.
 
-## Switching modes
+## Retention and pressure behavior
 
-Edit env on the CronJob or recreate from `cronjob.yaml`:
-- `RETENTION_MODE=days` — only `RETENTION_DAYS`-old partitions are eligible.
-- `RETENTION_MODE=pressure` — only trigger when
-  `pg_database_size(current_database()) > PRESSURE_THRESHOLD_BYTES`. The
-  `RETENTION_FLOOR_HOURS=24` floor still applies so today and yesterday
-  aren't touched.
+There is no mode switch. Every run requires both conditions:
+
+- `pg_database_size(current_database()) > PRESSURE_THRESHOLD_BYTES`. Without
+  disk pressure the run exits with no work.
+- The selected ledger entry's `bound_upper` is older than `RETENTION_DAYS`.
+  `RETENTION_FLOOR_HOURS` only controls which partitions are registered as
+  `eligible`; it does not allow archival below the `RETENTION_DAYS` floor.
+
+Lowering `RETENTION_DAYS` or archiving younger partitions is a retention policy
+change. A verified backup and explicit approval are prerequisites.
 
 ## What deviates from upstream LiteLLM
 

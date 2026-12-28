@@ -5,7 +5,7 @@ import random
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Final
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -20,6 +20,7 @@ from litellm.llms.gemini.empty_image_response import ImageRefusalError, Unserved
 from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.router_utils.cooldown_handlers import (
+    _async_increment_allowed_fails,
     _get_deployment_cooldown_policy,
     _has_explicit_allowed_fails_policy_for_exception,
     _has_fallback_group,
@@ -30,6 +31,7 @@ from litellm.router_utils.cooldown_handlers import (
     _should_cooldown_deployment,
     _should_run_cooldown_logic,
     async_get_cooldown_deployments,
+    async_set_cooldown_deployments,
     cast_exception_status_to_int,
     get_cooldown_deployments,
     mark_advisor_orchestration_failure,
@@ -37,6 +39,7 @@ from litellm.router_utils.cooldown_handlers import (
 )
 from litellm.router_utils.fallback_event_handlers import (
     _trigger_cooldown_for_failed_deployment,
+    async_trigger_cooldown_for_failed_deployment,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     get_deployment_failures_for_current_minute,
@@ -575,6 +578,116 @@ class TestIncrementAllowedFailsServiceTarget:
 
         assert _increment_allowed_fails(cache, "deployment:dep-1:fails", ttl=60.0) == 4
         assert seen == ["router_cooldowns"]
+
+    @pytest.mark.asyncio
+    async def test_async_fail_counter_bump_awaits_async_increment_only(self) -> None:
+        seen: list[str | None] = []
+        cache = MagicMock(spec=DualCache)
+        cache.increment_cache.side_effect = AssertionError("sync increment_cache must not be called from async path")
+
+        async def _async_increment(**_kwargs: object) -> object:
+            seen.append(current_service_target())
+            return 2
+
+        cache.async_increment_cache = AsyncMock(side_effect=_async_increment)
+
+        assert await _async_increment_allowed_fails(cache, "deployment:dep-1:fails", ttl=60.0) == 2
+        assert seen == ["router_cooldowns"]
+        assert current_service_target() is None
+
+    @pytest.mark.asyncio
+    async def test_async_fail_counter_falls_back_to_local_when_increment_returns_none(self) -> None:
+        cache = MagicMock(spec=DualCache)
+        cache.async_increment_cache = AsyncMock(return_value=None)
+        cache.async_get_cache = AsyncMock(return_value=4)
+
+        assert await _async_increment_allowed_fails(cache, "deployment:dep-1:fails", ttl=60.0) == 4
+        cache.async_get_cache.assert_awaited_once_with(key="deployment:dep-1:fails", local_only=True)
+
+
+class TestAsyncSetCooldownDeployments:
+    @pytest.mark.asyncio
+    async def test_async_set_cooldown_deployments_uses_async_cache_ops_only(self) -> None:
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "gpt-4",
+                    "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                    "model_info": {"id": "dep-1"},
+                },
+                {
+                    "model_name": "gpt-4",
+                    "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test"},
+                    "model_info": {"id": "dep-2"},
+                },
+            ],
+            allowed_fails=0,
+            cooldown_time=60,
+        )
+        async_ops: list[str] = []
+        redis = MagicMock()
+        redis.increment_cache.side_effect = AssertionError("sync increment_cache must not be called from async path")
+        redis.set_cache.side_effect = AssertionError("sync set_cache must not be called from async path")
+        redis.get_cache.side_effect = AssertionError("sync get_cache must not be called from async path")
+
+        async def _async_increment(*_args: object, **_kwargs: object) -> object:
+            async_ops.append("increment")
+            return 1
+
+        async def _async_set_cache(*_args: object, **_kwargs: object) -> None:
+            async_ops.append("set")
+
+        redis.async_increment = AsyncMock(side_effect=_async_increment)
+        redis.async_set_cache = AsyncMock(side_effect=_async_set_cache)
+        dual_cache = DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis)
+        router.cache = dual_cache
+        router.cooldown_cache.cache = dual_cache
+
+        exc = litellm.InternalServerError("upstream failed", "openai", "gpt-4o")
+        result = await async_set_cooldown_deployments(
+            litellm_router_instance=router,
+            original_exception=exc,
+            exception_status=500,
+            deployment="dep-1",
+            time_to_cooldown=60,
+        )
+
+        assert result is True
+        assert async_ops == ["increment", "set"]
+        redis.async_increment.assert_awaited_once()
+        redis.async_set_cache.assert_awaited_once()
+        assert redis.async_set_cache.await_args is not None
+        assert redis.async_set_cache.await_args.args[0] == "deployment:dep-1:cooldown"
+        assert redis.async_set_cache.await_args.kwargs["ttl"] == 60
+
+    @pytest.mark.asyncio
+    async def test_async_trigger_cooldown_for_failed_deployment_awaits_async_set_cooldown(self) -> None:
+        mock_router = MagicMock()
+        mock_router.cooldown_time = 60.0
+        mock_router.get_model_info.return_value = None
+        exc = litellm.RateLimitError("Rate limit", "openai", "gpt-4")
+        exc.failed_deployment_id = "fallback-deployment"
+        async_ops: list[str] = []
+
+        async def _async_set_cooldown(**_kwargs: object) -> None:
+            async_ops.append("async")
+
+        with (
+            patch(
+                "litellm.router_utils.fallback_event_handlers.async_set_cooldown_deployments",
+                new=AsyncMock(side_effect=_async_set_cooldown),
+            ) as mock_async_set,
+            patch("litellm.router_utils.fallback_event_handlers.set_cooldown_deployments") as mock_sync_set,
+        ):
+            await async_trigger_cooldown_for_failed_deployment(
+                litellm_router=mock_router,
+                kwargs={},
+                exception=exc,
+            )
+
+        assert async_ops == ["async"]
+        mock_async_set.assert_awaited_once()
+        mock_sync_set.assert_not_called()
 
 
 @pytest.fixture()

@@ -1240,7 +1240,7 @@ class TestRunAsyncFallbackTriggersCooldown:
     @pytest.mark.asyncio
     async def test_triggers_cooldown_when_has_logged_async_failure_is_true(self):
         with patch(
-            "litellm.router_utils.fallback_event_handlers._trigger_cooldown_for_failed_deployment"
+            "litellm.router_utils.fallback_event_handlers.async_trigger_cooldown_for_failed_deployment"
         ) as mock_trigger:
             with pytest.raises(RuntimeError, match="fallback model also failed"):
                 await run_async_fallback(
@@ -1262,7 +1262,7 @@ class TestRunAsyncFallbackTriggersCooldown:
         (has_logged_async_failure is still False at that point), so no explicit
         trigger is needed there."""
         with patch(
-            "litellm.router_utils.fallback_event_handlers._trigger_cooldown_for_failed_deployment"
+            "litellm.router_utils.fallback_event_handlers.async_trigger_cooldown_for_failed_deployment"
         ) as mock_trigger:
             with pytest.raises(RuntimeError, match="fallback model also failed"):
                 await run_async_fallback(
@@ -1280,7 +1280,7 @@ class TestRunAsyncFallbackTriggersCooldown:
     @pytest.mark.asyncio
     async def test_does_not_trigger_cooldown_when_no_logging_obj_present(self):
         with patch(
-            "litellm.router_utils.fallback_event_handlers._trigger_cooldown_for_failed_deployment"
+            "litellm.router_utils.fallback_event_handlers.async_trigger_cooldown_for_failed_deployment"
         ) as mock_trigger:
             with pytest.raises(RuntimeError, match="fallback model also failed"):
                 await run_async_fallback(

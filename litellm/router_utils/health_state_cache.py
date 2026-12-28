@@ -6,6 +6,8 @@ and exposes it for router candidate filtering.
 """
 
 import time
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from typing_extensions import TypedDict
@@ -42,6 +44,54 @@ def _read_shared_health_snapshot(cache: DualCache, key: str) -> object:
         return None
 
 
+@with_service_target(HEALTH_CHECKS_TARGET)
+async def _async_read_shared_health_snapshot(cache: DualCache, key: str) -> object:
+    redis_cache: Final = cache.redis_cache
+    if redis_cache is None:
+        return None
+    try:
+        return await redis_cache.async_get_cache(key)  # pyright: ignore[reportUnknownMemberType]  # untyped
+    except RedisCircuitBreakerOpenError:
+        return None
+
+
+def _as_object_mapping(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, Mapping):
+        return value  # pyright: ignore[reportUnknownVariableType]  # isinstance narrows to an unparameterized Mapping
+    return None
+
+
+async def _async_write_double_cache(
+    cache: DualCache, key: str, value: Mapping[str, object], ttl: int
+) -> None:
+    await cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped
+        key=key, value=value, ttl=ttl
+    )
+
+
+def _is_fresh_health_state(state: object, now: float, expiry_seconds: float) -> bool:
+    state_mapping: Final = _as_object_mapping(state)
+    if state_mapping is None:
+        return False
+    timestamp: Final = state_mapping.get("timestamp", 0)
+    return isinstance(timestamp, (int, float)) and (now - timestamp) < expiry_seconds
+
+
+def _merge_health_state_snapshot(
+    existing: object,
+    states: Mapping[str, DeploymentHealthStateValue],
+    expiry_seconds: float,
+) -> Mapping[str, object]:
+    existing_mapping: Final = _as_object_mapping(existing) or MappingProxyType({})
+    now: Final = time.time()
+    combined: Final[Mapping[str, object]] = {**existing_mapping, **states}
+    return {
+        model_id: state
+        for model_id, state in combined.items()
+        if _is_fresh_health_state(state, now, expiry_seconds)
+    }
+
+
 class DeploymentHealthCache:
     """
     Cache for deployment health states produced by background health checks.
@@ -73,14 +123,12 @@ class DeploymentHealthCache:
         try:
             redis_raw: Final = _read_shared_health_snapshot(self.cache, self.CACHE_KEY)
             raw: Final = redis_raw if isinstance(redis_raw, dict) else self.cache.get_cache(key=self.CACHE_KEY)
-            existing: Final = raw if isinstance(raw, dict) else {}
             expiry_seconds: Final = self.staleness_threshold * 1.5
-            now: Final = time.time()
-            merged: Final = {
-                model_id: state
-                for model_id, state in {**existing, **states}.items()
-                if isinstance(state, dict) and (now - state.get("timestamp", 0)) < expiry_seconds
-            }
+            merged: Final = _merge_health_state_snapshot(
+                raw,  # pyright: ignore[reportUnknownArgumentType]  # untyped cache read
+                states,
+                expiry_seconds,
+            )
             self.cache.set_cache(
                 key=self.CACHE_KEY,
                 value=merged,
@@ -89,6 +137,32 @@ class DeploymentHealthCache:
         except Exception as e:
             verbose_logger.error(
                 "DeploymentHealthCache::set_deployment_health_states - Exception: %s",
+                str(e),
+            )
+
+    @with_service_target(HEALTH_CHECKS_TARGET)
+    async def async_set_deployment_health_states(
+        self, states: Mapping[str, DeploymentHealthStateValue]
+    ) -> None:
+        try:
+            redis_raw: Final = await _async_read_shared_health_snapshot(self.cache, self.CACHE_KEY)
+            cache_raw: Final[object] = (  # pyright: ignore[reportUnknownVariableType]  # untyped
+                redis_raw
+                if _as_object_mapping(redis_raw) is not None
+                else await self.cache.async_get_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped
+                    key=self.CACHE_KEY
+                )
+            )
+            expiry_seconds: Final = self.staleness_threshold * 1.5
+            merged: Final = _merge_health_state_snapshot(
+                cache_raw,  # pyright: ignore[reportUnknownArgumentType]  # untyped
+                states,
+                expiry_seconds,
+            )
+            await _async_write_double_cache(self.cache, self.CACHE_KEY, merged, int(expiry_seconds))
+        except Exception as e:  # noqa: BLE001  # mirror sync path: never fail the background health loop
+            verbose_logger.error(
+                "DeploymentHealthCache::async_set_deployment_health_states - Exception: %s",
                 str(e),
             )
 

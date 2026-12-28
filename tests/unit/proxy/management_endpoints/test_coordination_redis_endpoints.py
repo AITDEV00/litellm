@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
-
+from pydantic import ValidationError
 
 import litellm
 from litellm.caching.caching import RedisCache
@@ -18,8 +18,8 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.proxy.management_endpoints.coordination_redis_endpoints import (
     _REDACTED_VALUE,
     CoordinationRedisSettingsRequest,
-    get_coordination_redis_settings,
     check_coordination_redis_connection,
+    get_coordination_redis_settings,
     update_coordination_redis_settings,
 )
 from litellm.types.management_endpoints.coordination_redis_endpoints import (
@@ -242,6 +242,28 @@ def test_fields_cover_every_coordination_redis_param():
     assert by_name["startup_nodes"].section == "cluster"
     assert by_name["sentinel_nodes"].section == "sentinel"
     assert by_name["host"].section == "connection"
+    assert by_name["max_connections"].field_type == "Integer"
+    assert by_name["max_connections"].section == "connection"
+    assert by_name["socket_timeout"].field_type == "Float"
+    assert by_name["socket_timeout"].section == "connection"
+
+
+def test_coordination_redis_params_validate_and_serialize_pool_and_timeout_fields() -> None:
+    from litellm.proxy._types import CoordinationRedisParams
+
+    params = CoordinationRedisParams.model_validate(
+        {"host": "coord-redis.example.com", "max_connections": 128, "socket_timeout": 10.0}
+    )
+    assert params.model_dump(exclude_none=True) == {
+        "host": "coord-redis.example.com",
+        "max_connections": 128,
+        "socket_timeout": 10.0,
+    }
+
+    with pytest.raises(ValidationError):
+        CoordinationRedisParams.model_validate({"host": "coord-redis.example.com", "max_connections": "many"})
+    with pytest.raises(ValidationError):
+        CoordinationRedisParams.model_validate({"host": "coord-redis.example.com", "socket_timeout": "fast"})
 
 
 # ── POST /coordination_redis/settings ─────────────────────────────────────────
@@ -265,6 +287,29 @@ async def test_update_rejects_settings_without_a_connection_target(monkeypatch):
                 user_api_key_dict=_admin_auth(),
                 litellm_changed_by=None,
             )
+
+    assert exc_info.value.status_code == 400
+    mock_prisma.db.litellm_config.upsert.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_rejects_invalid_pool_and_timeout_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
+    mock_prisma = _prisma_with_general_settings({})
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.proxy_config", _proxy_config()),
+        patch("litellm.proxy.proxy_server.store_model_in_db", True),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await update_coordination_redis_settings(
+            request=CoordinationRedisSettingsRequest(
+                settings={"host": "coord-redis.example.com", "max_connections": "many"}
+            ),
+            user_api_key_dict=_admin_auth(),
+            litellm_changed_by=None,
+        )
 
     assert exc_info.value.status_code == 400
     mock_prisma.db.litellm_config.upsert.assert_not_called()

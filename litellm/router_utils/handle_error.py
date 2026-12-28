@@ -81,7 +81,7 @@ async def async_raise_no_deployment_exception(
     """
     verbose_router_logger.info("get_available_deployment for model: %s, No deployment available", model)
     model_ids: Final = litellm_router_instance.get_model_ids(model_name=model)
-    _cooldown_time: Final = litellm_router_instance.cooldown_cache.get_min_cooldown(
+    _cooldown_time: Final = await litellm_router_instance.cooldown_cache.async_get_min_cooldown(
         model_ids=model_ids, parent_otel_span=parent_otel_span
     )
     _cooldown_list: Final = await async_get_cooldown_deployments_with_debug_info(

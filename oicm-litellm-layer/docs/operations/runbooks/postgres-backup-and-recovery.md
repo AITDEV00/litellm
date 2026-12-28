@@ -30,7 +30,7 @@ no recovery path. This is the open item in this document.
 | Database | `litellm` (not `oicm`, which is a separate 8 MB DB) |
 | Size | 76 GB |
 | `LiteLLM_SpendLogs` | 83 partitions, 19.08M rows |
-| Storage | 200 GB PGDATA + 50 GB WAL |
+| Storage | 600 GB PGDATA + 50 GB WAL |
 | Memory | request 2G, limit 8G (raised 2026-10-08 from 2G after 24 OOMKills) |
 
 ### The four snapshots (deleted 2026-10-08)
@@ -225,7 +225,7 @@ three live volumes.
 
 | PVC | Volume | Size | Class | Replicas |
 |-----|--------|------|-------|----------|
-| `adeo-litellm-postgres-1` | `pvc-e3c393a0` | 200 GiB | `-recovery` | **1** |
+| `adeo-litellm-postgres-1` | `pvc-e3c393a0` | 600 GiB | `-recovery` | **1** |
 | `adeo-litellm-postgres-1-wal` | `pvc-dd3a4074` | 50 GiB | `-recovery` | **1** |
 | `spend-logs-archive-prod` | `pvc-8520e43a` | 200 GiB | `-recovery` | **1** |
 

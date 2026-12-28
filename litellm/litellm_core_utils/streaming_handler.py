@@ -62,6 +62,7 @@ AUDIO_ATTRIBUTE: Final = "audio"
 IMAGE_ATTRIBUTE: Final = "images"
 TOOL_CALLS_ATTRIBUTE: Final = "tool_calls"
 FUNCTION_CALL_ATTRIBUTE: Final = "function_call"
+_SPECIAL_DELTA_ATTRIBUTES: Final = (AUDIO_ATTRIBUTE, IMAGE_ATTRIBUTE)
 
 _SYNC_ITER_EXHAUSTED: Final = object()
 
@@ -1040,7 +1041,7 @@ class CustomStreamWrapper:
             choice.delta["role"] = "assistant" if self._claim_role_for_choice(choice.index) else None
         if first_choice_claimed:
             model_response.choices[0].delta["role"] = "assistant"
-        elif hasattr(model_response.choices[0].delta, "role"):
+        elif getattr(model_response.choices[0].delta, "role", None) is not None:
             model_response.choices[0].delta = model_response.choices[0].delta.model_copy(update={"role": None})
         return model_response
 
@@ -1084,34 +1085,41 @@ class CustomStreamWrapper:
         """
         return self.strip_role_from_delta(model_response)
 
-    def _has_special_delta_attribute(self, delta, attribute_name: str) -> bool:
+    def _has_special_delta_attribute(self, delta: object, attribute_name: str) -> bool:
         """
         Check if delta has a specific attribute and it's not None.
         """
-        return delta is not None and getattr(delta, attribute_name, None) is not None
+        if delta is None:
+            return False
+        if isinstance(delta, BaseModel):
+            storage: Final = as_str_mapping(getattr(delta, "__dict__", None))
+            if storage is not None and attribute_name in storage:
+                return storage[attribute_name] is not None
+            extra: Final = as_str_mapping(getattr(delta, "__pydantic_extra__", None))
+            if extra is not None and attribute_name in extra:
+                return extra[attribute_name] is not None
+            if attribute_name in type(delta).model_fields or hasattr(type(delta), attribute_name):
+                return getattr(delta, attribute_name, None) is not None
+            return False
+        return getattr(delta, attribute_name, None) is not None
 
-    def _copy_delta_attribute(self, source_delta, target_delta, attribute_name: str) -> None:
+    def _copy_delta_attribute(self, source_delta: object, target_delta: object, attribute_name: str) -> None:
         """
         Copy a specific attribute from source delta to target delta.
         """
         setattr(target_delta, attribute_name, getattr(source_delta, attribute_name))
 
-    def _has_any_special_delta_attributes(self, delta) -> bool:
+    def _has_any_special_delta_attributes(self, delta: object) -> bool:
         """
         Check if delta has any special attributes (audio, image).
         """
-        special_attributes: Final = [AUDIO_ATTRIBUTE, IMAGE_ATTRIBUTE]
-        for attribute in special_attributes:
-            if self._has_special_delta_attribute(delta, attribute):
-                return True
-        return False
+        return any(self._has_special_delta_attribute(delta, attribute) for attribute in _SPECIAL_DELTA_ATTRIBUTES)
 
-    def _handle_special_delta_attributes(self, delta, model_response: "ModelResponseStream") -> None:
+    def _handle_special_delta_attributes(self, delta: object, model_response: "ModelResponseStream") -> None:
         """
         Handle special delta attributes (audio, image) by copying them to model_response.
         """
-        special_attributes: Final = [AUDIO_ATTRIBUTE, IMAGE_ATTRIBUTE]
-        for attribute in special_attributes:
+        for attribute in _SPECIAL_DELTA_ATTRIBUTES:
             if self._has_special_delta_attribute(delta, attribute):
                 self._copy_delta_attribute(delta, model_response.choices[0].delta, attribute)
 
@@ -1692,15 +1700,17 @@ class CustomStreamWrapper:
                     elif self._has_any_special_delta_attributes(delta):
                         self._handle_special_delta_attributes(delta, model_response)
                     else:
-                        try:
-                            delta = (
-                                dict()
-                                if original_chunk.choices[0].delta is None
-                                else dict(original_chunk.choices[0].delta)
-                            )
-                            model_response.choices[0].delta = Delta(**delta)
-                        except Exception:
-                            model_response.choices[0].delta = Delta()
+                        completion_content: Final = completion_obj.get("content")
+                        if not (isinstance(completion_content, str) and completion_content):
+                            try:
+                                delta = (
+                                    {}
+                                    if original_chunk.choices[0].delta is None
+                                    else dict(original_chunk.choices[0].delta)
+                                )
+                                model_response.choices[0].delta = Delta(**delta)
+                            except (TypeError, ValueError):
+                                model_response.choices[0].delta = Delta()
                 else:
                     if not self.sent_first_chunk and isinstance(original_chunk, BaseModel):
                         self._hold_attributes_before_first_choice(original_chunk)

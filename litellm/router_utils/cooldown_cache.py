@@ -95,6 +95,9 @@ class CooldownCache:
             verbose_logger.error("CooldownCache::_common_add_cooldown_logic - Exception occurred - %s", e)
             raise e
 
+    def _resolve_cooldown_time(self, cooldown_time: float | None) -> float:
+        return self.default_cooldown_time if cooldown_time is None else cooldown_time
+
     def add_deployment_to_cooldown(
         self,
         model_id: str,
@@ -107,9 +110,7 @@ class CooldownCache:
             # get cooldown time
             # 1. If dynamic cooldown time is set for the model/deployment, use that
             # 2. If no dynamic cooldown time is set, use the default cooldown time set on CooldownCache
-            _cooldown_time = cooldown_time
-            if _cooldown_time is None:
-                _cooldown_time = self.default_cooldown_time
+            _cooldown_time = self._resolve_cooldown_time(cooldown_time)
             #########################################################
 
             cooldown_key, cooldown_data = self._common_add_cooldown_logic(
@@ -129,6 +130,33 @@ class CooldownCache:
         except Exception as e:
             verbose_logger.error("CooldownCache::add_deployment_to_cooldown - Exception occurred - %s", e)
             raise e
+
+    async def async_add_deployment_to_cooldown(
+        self,
+        model_id: str,
+        original_exception: Exception,
+        exception_status: int,
+        cooldown_time: float | None,
+    ) -> None:
+        try:
+            _cooldown_time: Final = self._resolve_cooldown_time(cooldown_time)
+
+            cooldown_key, cooldown_data = self._common_add_cooldown_logic(
+                model_id=model_id,
+                original_exception=original_exception,
+                exception_status=exception_status,
+                cooldown_time=_cooldown_time,
+            )
+
+            with service_target(ROUTER_COOLDOWNS_TARGET):
+                await self.cooldown_store.async_set_cache(
+                    value=cooldown_data,
+                    key=cooldown_key,
+                    ttl=_cooldown_time,
+                )
+        except Exception as e:
+            verbose_logger.error("CooldownCache::async_add_deployment_to_cooldown - Exception occurred - %s", e)
+            raise
 
     @staticmethod
     @functools.lru_cache(maxsize=1024)
@@ -210,7 +238,24 @@ class CooldownCache:
 
         return active_cooldowns
 
-    def get_min_cooldown(self, model_ids: list[str], parent_otel_span: Span | None) -> float:
+    @staticmethod
+    def _cooldown_time_from_result(result: object) -> float | None:
+        if result and isinstance(result, dict):
+            cooldown_cache_value: Final = CooldownCacheValue(
+                **result  # pyright: ignore[reportUnknownArgumentType]  # untyped cache read
+            )
+            return cooldown_cache_value["cooldown_time"]
+        return None
+
+    def _min_cooldown_from_results(self, results: Sequence[object] | None) -> float:
+        cooldown_times: Final = tuple(
+            cooldown_time
+            for cooldown_time in map(CooldownCache._cooldown_time_from_result, results or ())
+            if cooldown_time is not None
+        )
+        return min(cooldown_times, default=self.default_cooldown_time) or self.default_cooldown_time
+
+    def get_min_cooldown(self, model_ids: Sequence[str], parent_otel_span: Span | None) -> float:
         """Return min cooldown time required for a group of model id's."""
 
         # Generate the keys for the deployments
@@ -220,15 +265,16 @@ class CooldownCache:
         with service_target(ROUTER_COOLDOWNS_TARGET):
             results: Final = self.cooldown_store.batch_get_cache(keys=keys, parent_otel_span=parent_otel_span) or []
 
-        min_cooldown_time: float | None = None
-        # Process the results
-        for model_id, result in zip(model_ids, results):
-            if result and isinstance(result, dict):
-                cooldown_cache_value = CooldownCacheValue(**result)
-                if min_cooldown_time is None or cooldown_cache_value["cooldown_time"] < min_cooldown_time:
-                    min_cooldown_time = cooldown_cache_value["cooldown_time"]
+        return self._min_cooldown_from_results(results)
 
-        return min_cooldown_time or self.default_cooldown_time
+    async def async_get_min_cooldown(self, model_ids: Sequence[str], parent_otel_span: Span | None) -> float:
+        """Async version of get_min_cooldown."""
+        keys: Final = [f"deployment:{model_id}:cooldown" for model_id in model_ids]
+        with service_target(ROUTER_COOLDOWNS_TARGET):
+            results: Final = (
+                await self.cooldown_store.async_batch_get_cache(keys=keys, parent_otel_span=parent_otel_span) or []
+            )
+        return self._min_cooldown_from_results(results)
 
 
 # Usage example:

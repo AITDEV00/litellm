@@ -9,9 +9,10 @@ Router cooldown handlers
 import asyncio
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -57,6 +58,21 @@ else:
 
 _ADVISOR_ORCHESTRATION_FAILURE_ATTR: Final = "_litellm_advisor_orchestration_failure"
 _CREDENTIAL_VALUES_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+
+
+@dataclass(frozen=True, slots=True)
+class _CooldownDecision:
+    should_cooldown: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _AllowedFailsPolicyDecision:
+    allowed_fails_override: int | None
+    cooldown_time_override: float | None
+    cache_key_suffix: str | None
+
+
+_CooldownEvaluation: TypeAlias = _CooldownDecision | _AllowedFailsPolicyDecision
 
 
 def mark_advisor_orchestration_failure(exception: BaseException) -> None:
@@ -175,6 +191,47 @@ def _resolve_allowed_fails_from_policy(
     return None
 
 
+def _deployment_policy_allowed_fails_decision(
+    litellm_router_instance: LitellmRouter,
+    deployment: str,
+    original_exception: Exception,
+    dep_policy: Mapping[str, int] | None,
+    dep_allowed_fails: int | None,
+    is_single_deployment_model_group: bool,
+) -> _AllowedFailsPolicyDecision | None:
+    allowed_fails_from_policy: Final = _resolve_allowed_fails_from_policy(dep_policy, original_exception)
+    if (
+        allowed_fails_from_policy is None
+        and is_single_deployment_model_group
+        and (
+            dep_allowed_fails is not None
+            or litellm_router_instance.get_allowed_fails_from_policy(original_exception) is None
+        )
+    ):
+        return None
+
+    allowed_fails_override: Final[int | None] = (
+        allowed_fails_from_policy if allowed_fails_from_policy is not None else dep_allowed_fails
+    )
+    cache_key_suffix: Final[str | None] = (
+        type(original_exception).__name__
+        if allowed_fails_from_policy is not None
+        else ("generic" if dep_allowed_fails is not None else None)
+    )
+
+    dep: Final = litellm_router_instance.get_model_info(id=deployment)
+    cooldown_time_override: Final = (
+        _first_present(dep.get("model_info"), dep.get("litellm_params"), key="cooldown_time")
+        if dep is not None
+        else None
+    )
+    return _AllowedFailsPolicyDecision(
+        allowed_fails_override=allowed_fails_override,
+        cooldown_time_override=cooldown_time_override,
+        cache_key_suffix=cache_key_suffix,
+    )
+
+
 def _should_cooldown_based_on_deployment_policy(
     litellm_router_instance: LitellmRouter,
     deployment: str,
@@ -196,40 +253,51 @@ def _should_cooldown_based_on_deployment_policy(
     explicit, named-exception-type `allowed_fails_policy` entry is unambiguous enough to
     override that safety net, matching `_has_explicit_allowed_fails_policy_for_exception`.
     """
-    allowed_fails_from_policy: Final = _resolve_allowed_fails_from_policy(dep_policy, original_exception)
-    if (
-        allowed_fails_from_policy is None
-        and is_single_deployment_model_group
-        and (
-            dep_allowed_fails is not None
-            or litellm_router_instance.get_allowed_fails_from_policy(original_exception) is None
-        )
-    ):
+    decision: Final = _deployment_policy_allowed_fails_decision(
+        litellm_router_instance,
+        deployment,
+        original_exception,
+        dep_policy,
+        dep_allowed_fails,
+        is_single_deployment_model_group,
+    )
+    if decision is None:
         return False
-
-    allowed_fails_override: Final[int | None] = (
-        allowed_fails_from_policy if allowed_fails_from_policy is not None else dep_allowed_fails
-    )
-    cache_key_suffix: Final[str | None] = (
-        type(original_exception).__name__
-        if allowed_fails_from_policy is not None
-        else ("generic" if dep_allowed_fails is not None else None)
-    )
-
-    dep: Final = litellm_router_instance.get_model_info(id=deployment)
-    cooldown_time_override: Final = (
-        _first_present(dep.get("model_info"), dep.get("litellm_params"), key="cooldown_time")
-        if dep is not None
-        else None
-    )
-
     return should_cooldown_based_on_allowed_fails_policy(
         litellm_router_instance=litellm_router_instance,
         deployment=deployment,
         original_exception=original_exception,
-        allowed_fails_override=allowed_fails_override,
-        cooldown_time_override=cooldown_time_override,
-        cache_key_suffix=cache_key_suffix,
+        allowed_fails_override=decision.allowed_fails_override,
+        cooldown_time_override=decision.cooldown_time_override,
+        cache_key_suffix=decision.cache_key_suffix,
+    )
+
+
+async def _async_should_cooldown_based_on_deployment_policy(
+    litellm_router_instance: LitellmRouter,
+    deployment: str,
+    original_exception: Exception,
+    dep_policy: Mapping[str, int] | None,
+    dep_allowed_fails: int | None,
+    is_single_deployment_model_group: bool,
+) -> bool:
+    decision: Final = _deployment_policy_allowed_fails_decision(
+        litellm_router_instance,
+        deployment,
+        original_exception,
+        dep_policy,
+        dep_allowed_fails,
+        is_single_deployment_model_group,
+    )
+    if decision is None:
+        return False
+    return await async_should_cooldown_based_on_allowed_fails_policy(
+        litellm_router_instance=litellm_router_instance,
+        deployment=deployment,
+        original_exception=original_exception,
+        allowed_fails_override=decision.allowed_fails_override,
+        cooldown_time_override=decision.cooldown_time_override,
+        cache_key_suffix=decision.cache_key_suffix,
     )
 
 
@@ -466,31 +534,13 @@ def _has_fallback_group(litellm_router_instance: LitellmRouter, requested_model_
     return bool(fallback_group)
 
 
-def _should_cooldown_deployment(
+def _evaluate_should_cooldown_deployment(
     litellm_router_instance: LitellmRouter,
     deployment: str,
     exception_status: str | int,
     original_exception: Exception,
     requested_model_group: str | None = None,
-) -> bool:
-    """
-    Helper that decides if a deployment should be put in cooldown
-
-    Returns True if the deployment should be put in cooldown
-    Returns False if the deployment should not be put in cooldown
-
-
-    Deployment is put in cooldown when:
-    - v2 logic (Current):
-    cooldown if:
-        - got a 429 error from LLM API
-        - if %fails/%(successes + fails) > ALLOWED_FAILURE_RATE_PER_MINUTE
-        - got 401 Auth error, 404 NotFounder - checked by litellm._should_retry()
-
-
-
-    - v1 logic (Legacy): if allowed fails or allowed fail policy set, coolsdown if num fails in this minute > allowed fails
-    """
+) -> _CooldownEvaluation:
     model_group: Final = litellm_router_instance.get_model_group(id=deployment)
     is_single_deployment_model_group = False
     if model_group is not None and len(model_group) == 1:
@@ -510,11 +560,11 @@ def _should_cooldown_deployment(
         and _resolve_allowed_fails_from_policy(dep_policy, original_exception) is None
         and litellm_router_instance.get_allowed_fails_from_policy(original_exception) is None
     ):
-        return False
+        return _CooldownDecision(False)
 
     ## CHECK DEPLOYMENT-LEVEL POLICY FIRST (overrides router-level)
     if dep_policy is not None or dep_allowed_fails is not None:
-        return _should_cooldown_based_on_deployment_policy(
+        decision: Final = _deployment_policy_allowed_fails_decision(
             litellm_router_instance,
             deployment,
             original_exception,
@@ -522,6 +572,7 @@ def _should_cooldown_deployment(
             dep_allowed_fails,
             is_lone_deployment,
         )
+        return _CooldownDecision(False) if decision is None else decision
 
     ## BASE CASE - single deployment
     if (
@@ -548,32 +599,100 @@ def _should_cooldown_deployment(
         )
 
         if exception_status_int == 429 and not is_single_deployment_model_group:
-            return True
+            return _CooldownDecision(True)
         elif percent_fails == 1.0 and total_requests_this_minute >= SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD:
             # Cooldown if all requests failed and we have reasonable traffic
-            return True
+            return _CooldownDecision(True)
         elif (
             percent_fails > DEFAULT_FAILURE_THRESHOLD_PERCENT
             and total_requests_this_minute >= DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
             and not is_single_deployment_model_group  # by default we should avoid cooldowns on single deployment model groups
         ):
             # Only apply error rate cooldown when we have enough requests to make the percentage meaningful
-            return True
+            return _CooldownDecision(True)
 
         elif litellm.should_retry(status_code=exception_status_int) is False:
-            return True
+            return _CooldownDecision(True)
 
-        return False
+        return _CooldownDecision(False)
     else:
         if is_lone_deployment and litellm_router_instance.get_allowed_fails_from_policy(original_exception) is None:
-            return False
-        return should_cooldown_based_on_allowed_fails_policy(
-            litellm_router_instance=litellm_router_instance,
-            deployment=deployment,
-            original_exception=original_exception,
+            return _CooldownDecision(False)
+        return _AllowedFailsPolicyDecision(
+            allowed_fails_override=None,
+            cooldown_time_override=None,
+            cache_key_suffix=None,
         )
 
-    return False
+
+def _should_cooldown_deployment(
+    litellm_router_instance: LitellmRouter,
+    deployment: str,
+    exception_status: str | int,
+    original_exception: Exception,
+    requested_model_group: str | None = None,
+) -> bool:
+    """
+    Helper that decides if a deployment should be put in cooldown
+
+    Returns True if the deployment should be put in cooldown
+    Returns False if the deployment should not be put in cooldown
+
+
+    Deployment is put in cooldown when:
+    - v2 logic (Current):
+    cooldown if:
+        - got a 429 error from LLM API
+        - if %fails/%(successes + fails) > ALLOWED_FAILURE_RATE_PER_MINUTE
+        - got 401 Auth error, 404 NotFounder - checked by litellm._should_retry()
+
+
+
+    - v1 logic (Legacy): if allowed fails or allowed fail policy set, coolsdown if num fails in this minute > allowed fails
+    """
+    evaluation: Final = _evaluate_should_cooldown_deployment(
+        litellm_router_instance=litellm_router_instance,
+        deployment=deployment,
+        exception_status=exception_status,
+        original_exception=original_exception,
+        requested_model_group=requested_model_group,
+    )
+    if isinstance(evaluation, _CooldownDecision):
+        return evaluation.should_cooldown
+    return should_cooldown_based_on_allowed_fails_policy(
+        litellm_router_instance=litellm_router_instance,
+        deployment=deployment,
+        original_exception=original_exception,
+        allowed_fails_override=evaluation.allowed_fails_override,
+        cooldown_time_override=evaluation.cooldown_time_override,
+        cache_key_suffix=evaluation.cache_key_suffix,
+    )
+
+
+async def _async_should_cooldown_deployment(
+    litellm_router_instance: LitellmRouter,
+    deployment: str,
+    exception_status: str | int,
+    original_exception: Exception,
+    requested_model_group: str | None = None,
+) -> bool:
+    evaluation: Final = _evaluate_should_cooldown_deployment(
+        litellm_router_instance=litellm_router_instance,
+        deployment=deployment,
+        exception_status=exception_status,
+        original_exception=original_exception,
+        requested_model_group=requested_model_group,
+    )
+    if isinstance(evaluation, _CooldownDecision):
+        return evaluation.should_cooldown
+    return await async_should_cooldown_based_on_allowed_fails_policy(
+        litellm_router_instance=litellm_router_instance,
+        deployment=deployment,
+        original_exception=original_exception,
+        allowed_fails_override=evaluation.allowed_fails_override,
+        cooldown_time_override=evaluation.cooldown_time_override,
+        cache_key_suffix=evaluation.cache_key_suffix,
+    )
 
 
 def set_cooldown_deployments(
@@ -644,6 +763,64 @@ def set_cooldown_deployments(
 
 
 _set_cooldown_deployments = set_cooldown_deployments
+
+
+async def async_set_cooldown_deployments(
+    litellm_router_instance: LitellmRouter,
+    original_exception: Exception,
+    exception_status: str | int,
+    deployment: str | None = None,
+    time_to_cooldown: float | None = None,
+    requested_model_group: str | None = None,
+    request_kwargs: Mapping[str, object] | None = None,
+) -> bool:
+    verbose_router_logger.debug("checks 'should_run_cooldown_logic'")
+
+    if (
+        _should_run_cooldown_logic(
+            litellm_router_instance=litellm_router_instance,
+            deployment=deployment,
+            exception_status=exception_status,
+            original_exception=original_exception,
+            time_to_cooldown=time_to_cooldown,
+            request_kwargs=request_kwargs,
+        )
+        is False
+        or deployment is None
+    ):
+        verbose_router_logger.debug("should_run_cooldown_logic returned False")
+        return False
+
+    exception_status_int: Final = cast_exception_status_to_int(exception_status)
+    verbose_router_logger.debug("Attempting to add %s to cooldown list", deployment)
+
+    if await _async_should_cooldown_deployment(
+        litellm_router_instance=litellm_router_instance,
+        deployment=deployment,
+        exception_status=exception_status,
+        original_exception=original_exception,
+        requested_model_group=requested_model_group,
+    ):
+        await litellm_router_instance.cooldown_cache.async_add_deployment_to_cooldown(
+            model_id=deployment,
+            original_exception=original_exception,
+            exception_status=exception_status_int,
+            cooldown_time=time_to_cooldown,
+        )
+
+        asyncio.create_task(
+            router_cooldown_event_callback(
+                litellm_router_instance=litellm_router_instance,
+                deployment_id=deployment,
+                exception_status=exception_status,
+                cooldown_time=time_to_cooldown,
+            )
+        )
+        return True
+    return False
+
+
+_async_set_cooldown_deployments: Final = async_set_cooldown_deployments
 
 
 async def async_get_cooldown_deployments(
@@ -724,6 +901,37 @@ def get_cooldown_deployments(litellm_router_instance: LitellmRouter, parent_otel
 _get_cooldown_deployments = get_cooldown_deployments
 
 
+def _allowed_fails_policy_request(
+    litellm_router_instance: LitellmRouter,
+    deployment: str,
+    original_exception: Exception,
+    allowed_fails_override: int | None,
+    cooldown_time_override: float | None,
+    cache_key_suffix: str | None,
+) -> tuple[int, float, str]:
+    allowed_fails_from_policy: Final = litellm_router_instance.get_allowed_fails_from_policy(
+        exception=original_exception
+    )
+    allowed_fails: Final = (
+        allowed_fails_override
+        if allowed_fails_override is not None
+        else (
+            allowed_fails_from_policy
+            if allowed_fails_from_policy is not None
+            else litellm_router_instance.allowed_fails
+        )
+    )
+    cooldown_time: Final = (
+        cooldown_time_override
+        if cooldown_time_override is not None
+        else (litellm_router_instance.cooldown_time or DEFAULT_COOLDOWN_TIME_SECONDS)
+    )
+
+    base_key: Final = f"deployment:{deployment}:allowed_fails"
+    cache_key: Final = f"{base_key}:{cache_key_suffix}" if cache_key_suffix else base_key
+    return allowed_fails, cooldown_time, cache_key
+
+
 def should_cooldown_based_on_allowed_fails_policy(
     litellm_router_instance: LitellmRouter,
     deployment: str,
@@ -749,27 +957,37 @@ def should_cooldown_based_on_allowed_fails_policy(
     - True if fails exceed the allowed limit (should cooldown)
     - False if fails are within the allowed limit (should not cooldown)
     """
-    allowed_fails_from_policy: Final = litellm_router_instance.get_allowed_fails_from_policy(
-        exception=original_exception
+    allowed_fails, cooldown_time, cache_key = _allowed_fails_policy_request(
+        litellm_router_instance=litellm_router_instance,
+        deployment=deployment,
+        original_exception=original_exception,
+        allowed_fails_override=allowed_fails_override,
+        cooldown_time_override=cooldown_time_override,
+        cache_key_suffix=cache_key_suffix,
     )
-    allowed_fails: Final = (
-        allowed_fails_override
-        if allowed_fails_override is not None
-        else (
-            allowed_fails_from_policy
-            if allowed_fails_from_policy is not None
-            else litellm_router_instance.allowed_fails
-        )
-    )
-    cooldown_time: Final = (
-        cooldown_time_override
-        if cooldown_time_override is not None
-        else (litellm_router_instance.cooldown_time or DEFAULT_COOLDOWN_TIME_SECONDS)
-    )
-
-    base_key: Final = f"deployment:{deployment}:allowed_fails"
-    cache_key: Final = f"{base_key}:{cache_key_suffix}" if cache_key_suffix else base_key
     updated_fails: Final = _increment_allowed_fails(
+        cache=litellm_router_instance.cache, cache_key=cache_key, ttl=cooldown_time
+    )
+    return updated_fails > allowed_fails
+
+
+async def async_should_cooldown_based_on_allowed_fails_policy(
+    litellm_router_instance: LitellmRouter,
+    deployment: str,
+    original_exception: Exception,
+    allowed_fails_override: int | None = None,
+    cooldown_time_override: float | None = None,
+    cache_key_suffix: str | None = None,
+) -> bool:
+    allowed_fails, cooldown_time, cache_key = _allowed_fails_policy_request(
+        litellm_router_instance=litellm_router_instance,
+        deployment=deployment,
+        original_exception=original_exception,
+        allowed_fails_override=allowed_fails_override,
+        cooldown_time_override=cooldown_time_override,
+        cache_key_suffix=cache_key_suffix,
+    )
+    updated_fails: Final = await _async_increment_allowed_fails(
         cache=litellm_router_instance.cache, cache_key=cache_key, ttl=cooldown_time
     )
     return updated_fails > allowed_fails
@@ -787,6 +1005,18 @@ def _increment_allowed_fails(cache: DualCache, cache_key: str, ttl: float) -> in
             verbose_router_logger.warning("allowed_fails counter fell back to this worker's in-memory count: %s", e)
             local_fails: Final = cache.get_cache(key=cache_key, local_only=True)
             return local_fails if isinstance(local_fails, int) else 0
+
+
+async def _async_increment_allowed_fails(cache: DualCache, cache_key: str, ttl: float) -> int:
+    with service_target(ROUTER_COOLDOWNS_TARGET):
+        try:
+            updated: Final = await cache.async_increment_cache(key=cache_key, value=1, ttl=ttl)
+            if updated is not None:
+                return int(updated)
+        except Exception as e:  # noqa: BLE001  # a Redis outage must not stop failing deployments from cooling down
+            verbose_router_logger.warning("allowed_fails counter fell back to this worker's in-memory count: %s", e)
+        local_fails: Final = await cache.async_get_cache(key=cache_key, local_only=True)
+        return int(local_fails) if isinstance(local_fails, (int, float)) else 0
 
 
 def _is_allowed_fails_set_on_router(

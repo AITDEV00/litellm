@@ -1,6 +1,7 @@
 # Mirror of the live CNPG cluster (originally deployed via Helm release `oicm`,
 # later patched out-of-band: instances reduced to 1 and storage expanded to
-# 200Gi after the data volume filled). Keep this file in sync with
+# 200Gi after the data volume filled; 600Gi planned 2026-12-28 for 60d spend-log
+# growth at 10-19GB/day). Keep this file in sync with
 # `kubectl get cluster adeo-litellm-postgres -n adeo-litellm`; a helm upgrade of
 # release `oicm` with stale values would revert spec.storage.size.
 #
@@ -108,7 +109,7 @@ spec:
   stopDelay: 100
   storage:
     resizeInUseVolumes: true
-    size: 200Gi
+    size: 600Gi
     storageClass: longhorn-rwx-crypto-retain-recovery
   switchoverDelay: 3600
   walStorage:

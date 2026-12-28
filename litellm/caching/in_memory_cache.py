@@ -228,11 +228,12 @@ class InMemoryCache(BaseCache):
             if self.evict_element_if_expired(key):
                 return None
             original_cached_response: Final = self.cache_dict[key]
-            try:
-                cached_response = json.loads(original_cached_response)
-            except Exception:
-                cached_response = original_cached_response
-            return cached_response
+            if isinstance(original_cached_response, (str, bytes, bytearray)):
+                try:
+                    return json.loads(original_cached_response)
+                except (TypeError, ValueError):
+                    return original_cached_response
+            return original_cached_response
         return None
 
     def batch_get_cache(self, keys: list, **kwargs):

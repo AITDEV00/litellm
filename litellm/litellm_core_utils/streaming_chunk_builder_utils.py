@@ -249,14 +249,31 @@ def _as_string_dict(value: object) -> dict[str, object] | None:
     return None
 
 
+_FIELD_MISSING: Final = object()
+
+
 def _field_of(obj: object, key: str, default: object = None) -> object:
     mapping: Final = as_str_mapping(obj)
     if mapping is not None:
         return mapping.get(key, default)
-    getter: Final = getattr(obj, "get", None)
+    if isinstance(obj, BaseModel):
+        storage: Final = as_str_mapping(getattr(obj, "__dict__", None))
+        if storage is not None:
+            stored: Final = storage.get(key, _FIELD_MISSING)
+            if stored is not _FIELD_MISSING:
+                return stored
+        extra: Final = as_str_mapping(getattr(obj, "__pydantic_extra__", None))
+        if extra is not None:
+            extra_value: Final = extra.get(key, _FIELD_MISSING)
+            if extra_value is not _FIELD_MISSING:
+                return extra_value
+        if key in type(obj).model_fields or hasattr(type(obj), key):
+            return getattr(obj, key, default)
+        return default
+    getter: Final = getattr(type(obj), "get", None)
     if callable(getter):
         try:
-            return getter(key, default)
+            return getter(obj, key, default)
         except TypeError:
             return getattr(obj, key, default)
     return getattr(obj, key, default)
@@ -271,7 +288,20 @@ def _chunk_hidden_params(chunk: object) -> object:
     chunk_mapping: Final = as_str_mapping(chunk)
     if chunk_mapping is not None:
         return chunk_mapping.get("_hidden_params", {})
-    return getattr(chunk, "_hidden_params", None)
+    if isinstance(chunk, BaseModel):
+        storage: Final = as_str_mapping(getattr(chunk, "__dict__", None))
+        if storage is not None and "_hidden_params" in storage:
+            return storage["_hidden_params"]
+        private: Final = as_str_mapping(getattr(chunk, "__pydantic_private__", None))
+        if private is not None and "_hidden_params" in private:
+            return private["_hidden_params"]
+        extra: Final = as_str_mapping(getattr(chunk, "__pydantic_extra__", None))
+        if extra is not None and "_hidden_params" in extra:
+            return extra["_hidden_params"]
+        if hasattr(type(chunk), "_hidden_params"):
+            return getattr(chunk, "_hidden_params", {}) or {}
+        return {}
+    return getattr(chunk, "_hidden_params", {}) or {}
 
 
 def _apply_response_hidden_params(model_response: ModelResponse | None, hidden_params: object) -> None:
@@ -2055,21 +2085,13 @@ def _delta_carries_more_than_text(delta: object) -> bool:
     return any(_field_of(delta, field, None) is not None for field in _NON_TEXT_DELTA_FIELDS)
 
 
-_EXTRA_NON_TEXT_DELTA_FIELDS: Final = ("function_call", "tool_calls", "audio", "images", "annotations")
-_DECLARED_NON_TEXT_DELTA_FIELDS: Final = tuple(
-    field for field in _NON_TEXT_DELTA_FIELDS if field not in _EXTRA_NON_TEXT_DELTA_FIELDS
-)
-
-
 def _delta_is_text_only(delta: object) -> bool:
-    if isinstance(delta, Delta):
-        extra: Final = as_str_mapping(delta.__pydantic_extra__)
-        if extra is not None and any(extra.get(field) is not None for field in _EXTRA_NON_TEXT_DELTA_FIELDS):
+    if isinstance(delta, BaseModel):
+        declared: Final = as_str_mapping(getattr(delta, "__dict__", None))
+        if declared is not None and any(declared.get(field) is not None for field in _NON_TEXT_DELTA_FIELDS):
             return False
-        declared: Final = as_str_mapping(delta.__dict__)
-        return declared is None or not any(
-            declared.get(field) is not None for field in _DECLARED_NON_TEXT_DELTA_FIELDS
-        )
+        extra: Final = as_str_mapping(getattr(delta, "__pydantic_extra__", None))
+        return extra is None or not any(extra.get(field) is not None for field in _NON_TEXT_DELTA_FIELDS)
     delta_mapping: Final = as_str_mapping(delta)
     if delta_mapping is not None:
         return all(field not in delta_mapping or delta_mapping.get(field) is None for field in _NON_TEXT_DELTA_FIELDS)
@@ -2101,11 +2123,15 @@ _NO_TRACE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def _bedrock_trace_fields(chunk: object) -> Mapping[str, object]:
-    as_mapping: Final = object_mapping(chunk)
+    as_mapping: Final = as_str_mapping(chunk)
     raw: Final = (
-        as_mapping.get("provider_specific_fields") if as_mapping else getattr(chunk, "provider_specific_fields", None)
+        as_mapping.get("provider_specific_fields")
+        if as_mapping is not None
+        else _field_of(chunk, "provider_specific_fields", None)
     )
-    fields: Final[Mapping[str, object]] = object_mapping(raw) or {}
+    fields: Final = as_str_mapping(raw)
+    if not fields:
+        return _NO_TRACE_FIELDS
     return {field: fields[field] for field in BEDROCK_TRACE_FIELDS if field in fields}
 
 

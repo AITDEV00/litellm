@@ -115,7 +115,7 @@ data:
         )
 
         if [[ -z "${CURRENT_PARTITION}" ]]; then
-            log "WARNING: disk pressure persists but all remaining partitions are under ${RETENTION_DAYS_INT}d; increase archive PVC size or reduce PRESSURE_THRESHOLD_BYTES"
+            log "WARNING: disk pressure persists but no actionable ledger entry is older than ${RETENTION_DAYS_INT}d; expand Postgres storage or revise retention policy (backup/approval required)"
         fi
     fi
 

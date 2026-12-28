@@ -13461,6 +13461,33 @@ def test_init_coordination_redis_explicit_block_builds_standalone_client():
     assert config_redis is usage_cache
 
 
+def test_init_coordination_redis_forwards_pool_and_socket_timeout_settings() -> None:
+    usage_cache, _, _ = _run_init_coordination_redis(
+        config={
+            "general_settings": {
+                "coordination_redis": {
+                    "host": "coord-host",
+                    "port": 6380,
+                    "max_connections": 128,
+                    "socket_timeout": 10.0,
+                }
+            }
+        },
+    )
+
+    assert usage_cache.init_kwargs["max_connections"] == 128
+    assert usage_cache.init_kwargs["socket_timeout"] == 10.0
+
+
+def test_init_coordination_redis_omits_unset_pool_and_socket_timeout_settings() -> None:
+    usage_cache, _, _ = _run_init_coordination_redis(
+        config={"general_settings": {"coordination_redis": {"host": "coord-host"}}},
+    )
+
+    assert "max_connections" not in usage_cache.init_kwargs
+    assert "socket_timeout" not in usage_cache.init_kwargs
+
+
 def test_init_coordination_redis_resolves_os_environ_references():
     """os.environ/ values inside the coordination_redis block must be resolved
     the same way cache_params values are."""

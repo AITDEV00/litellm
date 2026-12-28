@@ -201,6 +201,7 @@ def test_prod_config_points_at_dedicated_redis_services(prod: dict[str, dict]) -
     assert coordination["port"] == _REDIS_PORT
     assert coordination["password"] == "os.environ/REDIS_PASSWORD"
     assert coordination["max_connections"] == 128
+    assert coordination["socket_timeout"] == cache_params["socket_timeout"]
 
     # The password Secret reference stays the existing shared wiring, and the
     # deployment's base REDIS_HOST stays the existing rollback target.
