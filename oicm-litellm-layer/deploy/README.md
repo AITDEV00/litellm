@@ -259,6 +259,16 @@ A deploy that runs only `kubectl apply -k` leaves the discovery controller on
 whatever image it already had. That has happened: the controller ran stale for
 weeks because nobody applied its file.
 
+The dedicated cache and coordination Redis objects must exist before the prod
+gateway overlay is applied, because the prepared gateway config points
+`cache_params` and `coordination_redis` at those Services. Run the read-only
+server-side dry-run on each standalone file during preflight, then apply
+`deploy/prod/litellm-redis-cache.yaml`, `deploy/prod/litellm-redis-coordination.yaml`,
+and finally the gateway overlay. The legacy `litellm-redis` stays untouched as
+the rollback target. The Postgres `max_connections: 500` change is a separate
+planned restart-and-backup window; the current `200` setting still covers the
+gateway's PgBouncer budget, but do not expect `500` until that window runs.
+
 ## Image pins
 
 Prod images are pinned by **digest**, dev floats by tag. A tag can be rebuilt in
