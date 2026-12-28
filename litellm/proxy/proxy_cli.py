@@ -4,8 +4,10 @@ import json
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
+import threading
 import urllib.parse as urlparse
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -570,11 +572,28 @@ class ProxyInitializationHelpers:
                 f"\033[1;32mLiteLLM Proxy: Using SSL with certfile: {ssl_certfile_path} and keyfile: {ssl_keyfile_path}\033[0m\n"
             )
 
+        worker_count: Final = max(1, num_workers)
+        start_query_engine_reaper()
+        if worker_count > 1:
+            command: Final = ProxyInitializationHelpers.granian_isolated_worker_command(
+                host=host,
+                port=port,
+                ssl_certfile_path=ssl_certfile_path,
+                ssl_keyfile_path=ssl_keyfile_path,
+                options=options,
+            )
+            print(
+                f"\033[1;32mLiteLLM Proxy: Starting {worker_count} isolated Granian workers on {host}:{port} "
+                "(one single-worker process per worker, SO_REUSEPORT)\033[0m\n"
+            )
+            ProxyInitializationHelpers.serve_isolated_granian_workers(command=command, num_workers=worker_count)
+            return
+
         granian_kwargs: Final[Mapping[str, object]] = {
             "target": "litellm.proxy.proxy_server:app",
             "address": host,
             "port": port,
-            "workers": max(1, num_workers),
+            "workers": worker_count,
             "interface": Interfaces.ASGI,
             "websockets": True,
             **({"runtime_threads": options.runtime_threads} if options.runtime_threads is not None else {}),
@@ -583,8 +602,82 @@ class ProxyInitializationHelpers:
             **({"backpressure": options.backpressure} if options.backpressure is not None else {}),
             **ssl_kwargs,
         }
-        start_query_engine_reaper()
         Granian(**granian_kwargs).serve()
+
+    @staticmethod
+    def granian_isolated_worker_command(
+        *,
+        host: str,
+        port: int,
+        ssl_certfile_path: str | None,
+        ssl_keyfile_path: str | None,
+        options: GranianOptions,
+    ) -> tuple[str, ...]:
+        option_pairs: Final = (
+            ("--runtime-threads", options.runtime_threads),
+            ("--workers-lifetime", options.workers_lifetime),
+            ("--backlog", options.backlog),
+            ("--backpressure", options.backpressure),
+            ("--ssl-certificate", ssl_certfile_path),
+            ("--ssl-keyfile", ssl_keyfile_path),
+        )
+        return (
+            sys.executable,
+            "-m",
+            "granian",
+            "--interface",
+            "asgi",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--workers",
+            "1",
+            "--ws",
+            *(
+                token
+                for flag, value in option_pairs
+                if value is not None
+                for token in (flag, str(value))
+            ),
+            "litellm.proxy.proxy_server:app",
+        )
+
+    @staticmethod
+    def serve_isolated_granian_workers(*, command: tuple[str, ...], num_workers: int) -> None:
+        """Run one single-worker Granian process per worker, each with its own
+        SO_REUSEPORT listening socket. Granian's multi-worker mode shares one
+        listening socket across workers, and Linux accept wakeups then pin
+        sequential keep-alive connections to one worker per pod."""
+        processes: Final = tuple(subprocess.Popen(command) for _ in range(num_workers))
+        stop_event = threading.Event()
+
+        def request_stop(_signum: int, _frame: object) -> None:
+            stop_event.set()
+
+        previous_handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            while not stop_event.is_set():
+                for process in processes:
+                    exit_code = process.poll()
+                    if exit_code is None:
+                        continue
+                    if not stop_event.is_set():
+                        print(f"Granian worker process {process.pid} exited with code {exit_code}; stopping supervisor")
+                        raise SystemExit(exit_code or 1)
+                stop_event.wait(0.25)
+        finally:
+            for process in processes:
+                if process.poll() is not None:
+                    continue
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+            for process in processes:
+                process.wait()
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
 
     _init_granian_server = init_granian_server
 

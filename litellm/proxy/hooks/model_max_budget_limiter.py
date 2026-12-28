@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -734,10 +735,11 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         if self.dual_cache.redis_cache is not None:
             await self._push_in_memory_increments_to_redis()
 
-        verbose_proxy_logger.debug(
-            "current state of in memory cache %s",
-            json.dumps(self.dual_cache.in_memory_cache.cache_dict, indent=4, default=str),
-        )
+        if verbose_proxy_logger.isEnabledFor(logging.DEBUG):
+            verbose_proxy_logger.debug(
+                "current state of in memory cache %s",
+                json.dumps(self.dual_cache.in_memory_cache.cache_dict, indent=4, default=str),
+            )
 
     async def _charge_entity(
         self,

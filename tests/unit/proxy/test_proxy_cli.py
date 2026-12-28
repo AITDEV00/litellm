@@ -361,12 +361,11 @@ class TestProxyInitializationHelpers:
     @patch("builtins.print")
     def test_init_granian_server(self, mock_print, mock_granian_cls):
         pytest.importorskip("granian")
-        mock_server = MagicMock()
-        mock_granian_cls.return_value = mock_server
         fake_interfaces = SimpleNamespace(ASGI="asgi")
         with (
             patch("granian.constants.Interfaces", fake_interfaces),
             patch("litellm.proxy.proxy_cli.start_query_engine_reaper") as mock_start_reaper,
+            patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.serve_isolated_granian_workers") as mock_serve,
         ):
             ProxyInitializationHelpers._init_granian_server(
                 host="0.0.0.0",
@@ -377,19 +376,121 @@ class TestProxyInitializationHelpers:
                 max_requests_before_restart=None,
                 ciphers=None,
             )
+        mock_granian_cls.assert_not_called()
+        mock_serve.assert_called_once()
+        command = mock_serve.call_args.kwargs["command"]
+        assert mock_serve.call_args.kwargs["num_workers"] == 2
+        assert command[0] == sys.executable
+        assert command[1:3] == ("-m", "granian")
+        assert command[command.index("--workers") + 1] == "1"
+        assert command[command.index("--host") + 1] == "0.0.0.0"
+        assert command[command.index("--port") + 1] == "4000"
+        assert command[-1] == "litellm.proxy.proxy_server:app"
+        mock_start_reaper.assert_called_once()
+
+    @patch("granian.Granian")
+    @patch("builtins.print")
+    def test_init_granian_server_single_worker_uses_granian(self, mock_print, mock_granian_cls):
+        pytest.importorskip("granian")
+        mock_server = MagicMock()
+        mock_granian_cls.return_value = mock_server
+        fake_interfaces = SimpleNamespace(ASGI="asgi")
+        with (
+            patch("granian.constants.Interfaces", fake_interfaces),
+            patch("litellm.proxy.proxy_cli.start_query_engine_reaper"),
+        ):
+            ProxyInitializationHelpers._init_granian_server(
+                host="0.0.0.0",
+                port=4000,
+                num_workers=1,
+                ssl_certfile_path=None,
+                ssl_keyfile_path=None,
+                max_requests_before_restart=None,
+                ciphers=None,
+            )
         mock_granian_cls.assert_called_once()
         call_kwargs = mock_granian_cls.call_args.kwargs
         assert call_kwargs["target"] == "litellm.proxy.proxy_server:app"
         assert call_kwargs["address"] == "0.0.0.0"
         assert call_kwargs["port"] == 4000
-        assert call_kwargs["workers"] == 2
+        assert call_kwargs["workers"] == 1
         assert call_kwargs["interface"] == "asgi"
         assert call_kwargs["websockets"] is True
-        assert "runtime_threads" not in call_kwargs
-        assert "backlog" not in call_kwargs
-        assert "backpressure" not in call_kwargs
-        mock_start_reaper.assert_called_once()
         mock_server.serve.assert_called_once()
+
+    def test_granian_isolated_worker_command_forwards_options_and_ssl(self) -> None:
+        command = ProxyInitializationHelpers.granian_isolated_worker_command(
+            host="0.0.0.0",
+            port=4000,
+            ssl_certfile_path="/path/to/cert.pem",
+            ssl_keyfile_path="/path/to/key.pem",
+            options=GranianOptions(
+                runtime_threads=2,
+                workers_lifetime=3600,
+                backlog=4096,
+                backpressure=512,
+            ),
+        )
+        assert command[0] == sys.executable
+        assert command[1:3] == ("-m", "granian")
+        assert command[command.index("--interface") + 1] == "asgi"
+        assert command[command.index("--host") + 1] == "0.0.0.0"
+        assert command[command.index("--port") + 1] == "4000"
+        assert command[command.index("--workers") + 1] == "1"
+        assert command[command.index("--runtime-threads") + 1] == "2"
+        assert command[command.index("--workers-lifetime") + 1] == "3600"
+        assert command[command.index("--backlog") + 1] == "4096"
+        assert command[command.index("--backpressure") + 1] == "512"
+        assert command[command.index("--ssl-certificate") + 1] == "/path/to/cert.pem"
+        assert command[command.index("--ssl-keyfile") + 1] == "/path/to/key.pem"
+        assert command[-1] == "litellm.proxy.proxy_server:app"
+
+    def test_isolated_granian_workers_spawns_one_process_per_worker_and_stops_them(self) -> None:
+        stop_handlers: dict[int, object] = {}
+
+        class _FakeProcess:
+            pid = 123
+
+            def __init__(self) -> None:
+                self.terminated = False
+                self.waited = False
+
+            def poll(self) -> int | None:
+                return None if not self.terminated else -15
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self) -> int:
+                self.waited = True
+                return -15
+
+        def fake_signal(sig: int, handler: object) -> object:
+            stop_handlers[sig] = handler
+            return object()
+
+        import signal as signal_module
+        import threading
+
+        with (
+            patch("litellm.proxy.proxy_cli.subprocess.Popen", side_effect=lambda command: _FakeProcess()) as mock_popen,
+            patch("litellm.proxy.proxy_cli.signal.signal", side_effect=fake_signal),
+        ):
+            supervisor = threading.Thread(
+                target=ProxyInitializationHelpers.serve_isolated_granian_workers,
+                kwargs={"command": ("granian",), "num_workers": 3},
+            )
+            supervisor.start()
+            deadline = 1000
+            while signal_module.SIGTERM not in stop_handlers and deadline > 0:
+                deadline -= 1
+                threading.Event().wait(0.001)
+            handler = stop_handlers[signal_module.SIGTERM]
+            assert callable(handler)
+            handler(signal_module.SIGTERM, None)
+            supervisor.join(timeout=2)
+        assert not supervisor.is_alive()
+        assert mock_popen.call_count == 3
 
     @patch("granian.Granian")
     @patch("builtins.print")
@@ -3871,3 +3972,23 @@ class TestValidateConfigFlag:
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         assert "config OK" in result.output
         mock_popen.assert_not_called()
+    def test_isolated_granian_workers_propagates_unexpected_child_exit(self) -> None:
+        class _ExitedProcess:
+            pid = 456
+
+            def poll(self) -> int:
+                return 1
+
+            def terminate(self) -> None:
+                raise AssertionError("an exited process must not be terminated again")
+
+            def wait(self) -> int:
+                return 1
+
+        with (
+            patch("litellm.proxy.proxy_cli.subprocess.Popen", side_effect=lambda command: _ExitedProcess()),
+            patch("litellm.proxy.proxy_cli.signal.signal", side_effect=lambda sig, handler: object()),
+            pytest.raises(SystemExit) as raised,
+        ):
+            ProxyInitializationHelpers.serve_isolated_granian_workers(command=("granian",), num_workers=3)
+        assert raised.value.code == 1

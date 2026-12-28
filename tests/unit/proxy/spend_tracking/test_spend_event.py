@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Final
 
 import pytest
+from pydantic import ConfigDict
 
 import litellm
 from litellm.caching.caching import Cache
@@ -11,12 +12,14 @@ from litellm.proxy.spend_tracking.spend_event import (
     CACHE_OFF_KEY,
     SpendEventBuildError,
     SpendEventDecodeError,
+    _compact_response,
     build_spend_event,
     decode_spend_event,
     is_offloadable_success,
     spend_event_callback_args,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import LiteLLMBatch, ModelResponse, Usage
 
 _BIG_PROMPT: Final = "x" * 20_000
@@ -246,3 +249,26 @@ def test_batch_retrieves_stay_in_process():
         )
         is False
     )
+
+
+def test_compact_response_does_not_dump_the_whole_response() -> None:
+    class _ExplodingModelResponse(LiteLLMBaseModel):
+        model_config = ConfigDict(frozen=True)
+
+        id: str = "chatcmpl-compact"
+        model: str = "gpt-4o-2024-08-06"
+        status: str | None = "completed"
+        background: bool | None = False
+        choices: tuple[object, ...] = ()
+
+        def model_dump(self, *args: object, **kwargs: object) -> dict[str, object]:
+            raise AssertionError("compact response must not dump the full response")
+
+    compact: Final = _compact_response(_ExplodingModelResponse(), {})
+
+    assert compact == {
+        "id": "chatcmpl-compact",
+        "model": "gpt-4o-2024-08-06",
+        "status": "completed",
+        "background": False,
+    }

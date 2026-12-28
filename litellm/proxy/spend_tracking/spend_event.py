@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -304,12 +304,30 @@ def _with_billed_usage(response: CompactResponse | None, billed_usage: Usage | N
     return billed
 
 
+_COMPACT_RESPONSE_SCALAR_KEYS: Final = ("id", "model", "usage", "usage_info", "status", "background")
+
+
+def _dump_if_model(value: object) -> object:
+    return value.model_dump() if isinstance(value, BaseModel) else value
+
+
+def _compact_response_scalars(response_obj: object) -> ObjectMapping | None:
+    if not isinstance(response_obj, BaseModel):
+        mapping: Final = _mapping_or_none(response_obj)
+        return None if mapping is None else _drop_keys(mapping, frozenset({"choices"}))
+    return {
+        key: _dump_if_model(cast(object, getattr(response_obj, key)))
+        for key in _COMPACT_RESPONSE_SCALAR_KEYS
+        if hasattr(response_obj, key)
+    }
+
+
 def _compact_response(response_obj: object, full_names: Mapping[str, str]) -> CompactResponse | None:
     """Usage, identity and tool calls of the response, in chat-completions shape, without the content."""
-    dumped: Final = response_obj.model_dump() if isinstance(response_obj, BaseModel) else _mapping_or_none(response_obj)
+    dumped: Final = _compact_response_scalars(response_obj)
     if dumped is None:
         return None
-    scalars: Final = _COMPACT_RESPONSE.validate_python(_drop_keys(dumped, frozenset({"choices"})))
+    scalars: Final = _COMPACT_RESPONSE.validate_python(dumped)
     tool_call_names: Final = response_tool_call_names(response_obj, full_names)
     if not tool_call_names:
         return scalars

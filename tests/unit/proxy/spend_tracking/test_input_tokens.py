@@ -27,3 +27,46 @@ async def test_large_input_is_still_counted() -> None:
 
     assert counts[CL100K_MODEL] == count_input_tokens_for_model(request_body=request_body, model=CL100K_MODEL)
     assert isinstance(counts, MappingProxyType)
+
+
+@pytest.mark.asyncio
+async def test_large_input_concurrency_is_bounded_by_token_offload_limiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+    import time
+
+    from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+    from litellm.proxy.spend_tracking import input_tokens as input_tokens_module
+
+    request_body: Final = {
+        "model": CL100K_MODEL,
+        "messages": [{"role": "user", "content": "x" * (TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS + 1)}],
+    }
+    raw_body: Final = b"x" * (TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS + 1)
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def slow_count(*, request_body: dict, models: tuple[str, ...]) -> MappingProxyType[str, int]:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return MappingProxyType({model: 1 for model in models})
+
+    monkeypatch.setattr(input_tokens_module, "_count_input_tokens_for_models", slow_count)
+    burst: Final = TOKEN_COUNTER_MAX_CONCURRENT_COUNTS * 2
+    results: Final = await asyncio.gather(
+        *(
+            input_tokens_module.count_input_tokens(request_body=request_body, raw_body=raw_body, models=(CL100K_MODEL,))
+            for _ in range(burst)
+        )
+    )
+
+    assert all(counts[CL100K_MODEL] == 1 for counts in results)
+    assert peak <= TOKEN_COUNTER_MAX_CONCURRENT_COUNTS

@@ -11,7 +11,6 @@ prompts in a worker thread.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
@@ -19,6 +18,7 @@ from typing import Final
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
 from litellm.rust_bridge.token_counter import (
@@ -34,12 +34,18 @@ TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS: Final = 30_000
 _INPUT_SIZE_FIELDS: Final = ("messages", "prompt", "input", "query", "documents", "tools", "tool_choice")
 
 
-def _approximate_input_size(request_body: Mapping[str, object]) -> int:
+def _approximate_input_size(
+    request_body: Mapping[str, object],
+    raw_body: bytes | None = None,
+) -> int:
     """Length of the request's input text, a cheap stand-in for tokenizing cost.
 
-    Every field count_input_tokens_for_model hands the tokenizer is sized here,
-    and rendering rather than walking keeps mapping keys in the total, which a
-    tool schema's property names are."""
+    The raw body already holds the input text and is cheaper to size than
+    rendering the parsed fields. Every field count_input_tokens_for_model hands
+    the tokenizer is covered, and rendering rather than walking keeps mapping
+    keys in the total, which a tool schema's property names are."""
+    if raw_body is not None:
+        return len(raw_body)
     return sum(len(str(request_body.get(field, ""))) for field in _INPUT_SIZE_FIELDS)
 
 
@@ -75,10 +81,9 @@ async def _count_group(
     models: tuple[str, ...],
 ) -> Mapping[str, int]:
     async def python() -> Mapping[str, int]:
-        if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
+        if _approximate_input_size(request_body, raw_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
             return _count_input_tokens_for_models(request_body=request_body, models=models)
-        return await asyncio.to_thread(
-            _count_input_tokens_for_models,
+        return await offload_token_count(_count_input_tokens_for_models)(
             request_body=request_body,
             models=models,
         )
