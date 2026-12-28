@@ -1,5 +1,11 @@
 # Priority Queue Jumping: End-to-End Evidence Document
 
+> **Point-in-time evidence (2026-07-29).** The infrastructure table below records
+> the test deployment of that date (image `jya0-v1.96.2`, 2 replicas with 4
+> Granian workers each). Current deployment shape and config differ (6 replicas x 8 workers
+> per pod, admission limits, streaming cache enabled); see
+> [deployment](../deployment.md) and `deploy/README.md`.
+
 ## TL;DR
 
 A priority 1 (`prior1`) request sent through the LiteLLM proxy completed in **1.04 seconds** while the SGLang server was fully saturated with 64 running + 8 queued priority 3 (`prior3`) requests. Under identical conditions, a `prior3` request took **113.66 seconds**. This is a **110x latency difference**, proving that `prior1` requests are preempted to the front of the SGLang scheduling queue.

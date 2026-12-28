@@ -2,7 +2,7 @@
 
 This file answers one question: what connects to what, on which port, in which direction, and why. Read the whole file top to bottom the first time. Later, jump to the section for the arrow you are unsure about.
 
-If a detail here disagrees with code or with `../mcp-source-broker/running-system/README.md`, those win and this file is stale. The two-replica count is the audited prod shape, not an invariant. Check the live Deployment before using it as temporary evidence
+If a detail here disagrees with code or with `../mcp-source-broker/running-system/README.md`, those win and this file is stale. The six-replica, eight-worker count is the current prod shape, not an invariant. Check the live Deployment before using it as temporary evidence
 
 ---
 
@@ -10,13 +10,13 @@ If a detail here disagrees with code or with `../mcp-source-broker/running-syste
 
 | Short name | Full name | Kind | Where | Port(s) it listens on |
 |---|---|---|---|---|
-| `nginx` | ingress-nginx controller | Deployment, `ingress-nginx` ns | cluster edge | public 443 |
-| `gateway` | `litellm-proxy` Deployment, 2 replicas | Python (LiteLLM proxy) | `adeo-litellm` ns, node `adeo-gpu-03` | 4000 |
+| `nginx` | ingress-nginx controller | Deployment, `nginx-ingress-controller` ns | cluster edge | public 443 |
+| `gateway` | `litellm-proxy` Deployment, 6 replicas, 8 Granian workers per pod | Python (LiteLLM proxy) | `adeo-litellm` ns, node `adeo-gpu-03` | 4000 |
 | `broker` | `litellm-mcp-broker` Pod, container `broker` | Python (FastAPI) | `adeo-litellm` ns, node `adeo-gpu-03` | 9091 |
 | `worker` | same Pod, container `source-link` | Go (`/source-link worker`) | `adeo-litellm` ns, same Pod as `broker` | 9092, 8093 |
 | `postgres` | CNPG cluster `adeo-litellm-postgres` | Database | `adeo-litellm` ns | 5432 |
 | `rustfs` | `rustfs` Deployment | S3-compatible object store | `adeo-litellm` ns | 9000 |
-| `redis` | `litellm-redis` | Cache | `redis` ns | 6379 |
+| `redis` | prod `litellm-redis-cache` (response cache) and `litellm-redis-coordination` (rate limits, spend, pod locks); dev `litellm-redis`; prod `litellm-redis` kept as the rollback target | Cache and coordination | `redis` ns | 6379 |
 | `agent` | `adma` binary on a user machine | Go (`adma connector`) | user workstation | none, it dials out |
 | `origin` | the user's own REST or MCP service | whatever the user runs | user workstation / local net | user-chosen, e.g. 18201 |
 | `client` | an MCP client or API caller | external | anywhere | none |
@@ -47,7 +47,7 @@ flowchart TB
     end
 
     subgraph ns["namespace adeo-litellm"]
-        subgraph gwpod["Pod: litellm-proxy (x2)"]
+        subgraph gwpod["Pod: litellm-proxy (x6)"]
             gateway["gateway :4000<br/>LiteLLM proxy<br/>MCP registry + approval gate"]
         end
 
@@ -61,7 +61,9 @@ flowchart TB
     end
 
     subgraph redispod["namespace redis"]
-        redis["redis :6379"]
+        rediscache["litellm-redis-cache :6379<br/>response cache"]
+        rediscoord["litellm-redis-coordination :6379<br/>rate limits, spend, pod locks"]
+        redislegacy["litellm-redis :6379<br/>rollback target (dev uses this)"]
     end
 
     client -->|"B1 public 443"| nginx
@@ -73,7 +75,8 @@ flowchart TB
 
     gateway -->|"A2 tool dispatch to :8888"| worker
     gateway -->|"A3 sql"| pg
-    gateway -->|"A4 cache"| redis
+    gateway -->|"A4 cache"| rediscache
+    gateway -->|"A4 coordination"| rediscoord
     gateway -->|"A7 release + artifact read"| rfs
 
     worker -->|"A6 loopback control :9091"| broker
@@ -88,7 +91,7 @@ flowchart TB
     class gateway proxy
     class broker py
     class worker go
-    class pg,redis,rfs store
+    class pg,rediscache,rediscoord,redislegacy,rfs store
     class client,admin,agent,origin,nginx ext
 ```
 
@@ -183,9 +186,10 @@ Anything that falls through to `/` and is not a gateway route returns the gatewa
 - **Carries**: all normal LiteLLM state, including the `LiteLLM_MCPServerTable` rows that describe each source (`server_id`, `url` at 8888, `spec_path`, access group, `approval_status`).
 - **Why it matters here**: this table is the registry and the approval gate. A source row exists but serves nothing until `approval_status` flips to active.
 
-### A4. gateway -> redis :6379, cache
+### A4. gateway -> redis :6379, cache and coordination
 
-- **Carries**: standard LiteLLM caching and routing state, not tunnel state.
+- **Prod endpoints**: `cache_params` points at `litellm-redis-cache.redis.svc.cluster.local` (`max_connections: 256`, `cache_streaming_responses: true`, `max_response_bytes: 65536`) and `coordination_redis` points at `litellm-redis-coordination.redis.svc.cluster.local` (`max_connections: 128`). The existing `litellm-redis` StatefulSet stays in place as the rollback target. Dev still uses `REDIS_HOST=litellm-redis.redis.svc.cluster.local`.
+- **Carries**: standard LiteLLM response cache, rate-limit, spend, and pod-lock state, not tunnel state. Splitting cache (evictable) from coordination (noeviction) keeps cache pressure from evicting limiter and gauge keys.
 - **Why listed**: so you do not confuse it with the broker. The broker does not use Redis. Only the gateway does.
 
 ### A5. agent -> origin, plain local HTTP

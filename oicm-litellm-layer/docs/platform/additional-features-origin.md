@@ -248,7 +248,7 @@ cd ui/litellm-dashboard && npm run test:drop-detection
   doc that documents the behavior updated with it.
 ---
 
-## Merge-drop audit 2026-12-08 (current branch `jya0-v1.108.21`)
+## Merge-drop audit 2026-12-08 (branch at the time `jya0-v1.108.21`)
 
 Triggered by the spend-logs enrichment recurrence, this audit checked every
 fork-local commit against the current tree in three passes: added-code-line

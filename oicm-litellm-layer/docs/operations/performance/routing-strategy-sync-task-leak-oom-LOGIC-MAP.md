@@ -1,5 +1,10 @@
 # Routing-Strategy Sync-Task Leak -> 12Gi OOMKills — Logic Map
 
+> **Historical sizing note (2026-12-28).** The live evidence and 4-worker/12Gi
+> shape in this map are from 2026-09-30. Current base deployment is 6 replicas
+> x 8 Granian workers per pod with 8 CPU / 24Gi requests and 16 CPU / 64Gi
+> limits; see [deployment](../deployment.md) and `deploy/README.md`.
+>
 > **Technique**: [Logic Mapping](../../engineering/techniques/logic_mapping_technique.md) —
 > trace-through-before-you-build. Phase 1 (Trace) + Phase 2 (Test) complete;
 > live-verified against prod AND dev (`adeo-litellm`, 2026-09-30). Fix deployed

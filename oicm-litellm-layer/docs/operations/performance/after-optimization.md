@@ -1,5 +1,7 @@
 # LiteLLM Gateway Overhead - After Optimization
 
+> **Historical point-in-time benchmark (2026-07-07).** The measurements below were taken on the deployment and config of that date (1 replica, 4 Granian workers, shared Redis) and are preserved as measured. They are superseded by the 2026-12-28 deployment; for current values see [deployment](../deployment.md) and `deploy/README.md`.
+
 Date: 2026-07-07
 
 Environment: litellm v1.89.3 on k8s (OICM cluster), `adeo-litellm` namespace (named `mlops` at the time), 1 replica, image `registry.adeoaiengine.ecouncil.ae/.../litellm-src:jya0-v1.89.3`
@@ -385,16 +387,32 @@ The tradeoff is clear: Granian 4w + Redis provides zero single-request overhead 
 
 ## 2026-12-27 Gateway overload hardening
 
+> **Configuration status (2026-12-28).** The hardening values in this section were an intermediate 2026-12-27 draft measured on dev. They are superseded by the final current configuration below and in [deployment](../deployment.md) and `deploy/README.md`; do not treat the intermediate numbers as current production config.
+
 The 2026-12-27 prod restart capture showed a streaming overload failure: an unconfigured key sent 3,000 to 4,000 concurrent streams to one vLLM model, per-pod CPU hit the 4-core limit, liveness timed out, and kubelet killed the pods. This pass removes avoidable work from that path and adds explicit admission boundaries
 
-The streaming handler now appends response text into a parts list instead of rebuilding `response_uptil_now` with repeated string concatenation, formats verbose chunk logs only when `litellm.set_verbose` is on, skips `post_call_rules` when no rule is configured, and checks the cache predicate before making the complete-response deep copy or scheduling the cache write. The cache defaults are unchanged; production turns off streaming response caching, caps non-streaming entries at 64 KB, and reduces each worker's Redis pool to 128 connections. Redis also stops closing idle clients at 60s and uses a 4 GB maxmemory with a 512 MB AOF rewrite minimum
+The streaming handler now appends response text into a parts list instead of rebuilding `response_uptil_now` with repeated string concatenation, formats verbose chunk logs only when `litellm.set_verbose` is on, skips `post_call_rules` when no rule is configured, and checks the cache predicate before making the complete-response deep copy or scheduling the cache write. The v3 limiter also enforces a global model-group concurrency cap through the existing Redis slot gauge, with `model_max_parallel_requests` set to 64 for `Qwen/Qwen4-35B-A3B-SUPER-HOT`, and Prisma's pool is capped at 6 connections per worker behind the per-pod PgBouncer
 
-Admission control limits each worker to 32 in-flight requests with no queue, and the v3 limiter enforces a global model-group concurrency cap through the existing Redis slot gauge. The base and prod configs set `model_max_parallel_requests` to 64 for `Qwen/Qwen4-35B-A3B-SUPER-HOT`, and Prisma's pool is capped at 6 connections per worker behind the per-pod PgBouncer
+**Intermediate 2026-12-27 draft (superseded).** The dev build ran 4 workers per pod; streaming response caching was off, non-streaming cache entries were capped at 64 KB, each worker's Redis pool was 128 connections, Redis used a 4 GB maxmemory with a 512 MB AOF rewrite minimum and no 60s idle close, admission control limited each worker to 32 in-flight requests with no queue, and Granian used `--granian_backlog 512` and `--granian_backpressure 64`
 
-The end-to-end streaming benchmark ran against the rebuilt dev image on 2026-12-28 with 80 concurrent streaming requests to `Qwen/Qwen4-35B-A3B-SUPER-HOT` (`max_tokens: 256`):
+**Final current configuration (2026-12-28).** The base Deployment runs 6 replicas all on `adeo-gpu-03` with 8 Granian workers per pod, admission at 320 in-flight per worker plus 64 queued with a 2.0s timeout, Granian `--granian_backlog 4096` and `--granian_backpressure 512`, resources request 8 CPU / 24Gi and limit 16 CPU / 64Gi, a `startupProbe`, and `maxSurge: 0` / `maxUnavailable: 1`. Dev runs 1 replica with 8 workers. Config has `cache_streaming_responses: true`, `max_response_bytes: 65536`, cache `max_connections: 256`, `coordination_redis` `max_connections: 128`, and `model_max_parallel_requests` for `Qwen/Qwen4-35B-A3B-SUPER-HOT` unchanged at 64. Prod uses dedicated `litellm-redis-cache` and `litellm-redis-coordination` StatefulSets/Services in namespace `redis`; the existing `litellm-redis` remains the rollback target, and dev still uses `litellm-redis.redis.svc.cluster.local`. The prod overlay pins `litellm-src:jya0-v1.108.34-prod@sha256:9a03b6067c8476b7b386357af1307e0c1698f6f876d26584e306fcd31bb20ce3`; live prod remains on `jya0-v1.108.33-prod` until explicit approval and has not been rolled out. Canonical rollback is `deploy/rollback/prod-live-20261228/`
+
+The end-to-end streaming benchmark ran against the rebuilt intermediate dev image on 2026-12-28 with 80 concurrent streaming requests to `Qwen/Qwen4-35B-A3B-SUPER-HOT` (`max_tokens: 256`). Results are preserved as measured on that intermediate 4-worker/32-admission build; the Redis figures are the dev Redis state at measurement time, not the final dedicated prod split:
 
 - Responses: `64` HTTP 200, `14` HTTP 429 from the 64-stream model cap, and `2` HTTP 503 from worker admission queue rejection
 - Latency: TTFB p50 `924 ms`, p95 `1107 ms`; duration p50 `3014 ms`, p95 `4537 ms`; wall `4.54 s`
 - Liveness: `0` failures across `7` samples, max `331 ms`
 - Metrics: `/metrics/` returned 200 with non-empty admission and cache-skip series; the skip counter advanced by `128` over the 64 successful streams
 - Resources after the run: gateway pod `558m` CPU / `2310Mi` RSS; Postgres `100` max connections (`3` reserved); Redis `512 MB` maxmemory, `511.61 MB` used with `528.03 MB` peak
+
+## 2026-12-28 final-config dev proof and 4000-concurrency check
+
+Dev proof used the rebuilt `litellm-src:jya0-v1.108.34-dev` image (1 replica, 8 Granian workers, 320 in-flight + 64 queue per worker, streaming cache enabled), tested through `kubectl -n adeo-litellm port-forward svc/litellm-proxy-dev 14001:4000`.
+
+- `make smoke-fast`: 29 passed, 6 failed only because `KEY` (a scoped API key) was unset for the scoped-key contract checks
+- Warm cache streaming benchmark: 32 of 32 HTTP 200, 32 cache hits, 0 misses; TTFB p50 581.6 ms, p95 954.6 ms; duration p50 765.8 ms, p95 1207.7 ms; wall 1.21 s; liveness 0 failures across 2 samples, max 121 ms
+- 4000-concurrency image request check, sent from a temporary in-cluster loadgen pod to the `litellm-proxy-dev` Kubernetes Service with a 64x64 PNG data URL and `Qwen/Qwen4-35B-A3B-SUPER-HOT`: 277 HTTP 200, 2403 HTTP 429 from the 64-slot model cap, and 1320 HTTP 503 from single-replica admission (`870` `queue_full`, `450` `queue_timeout`). The dev pod stayed `2/2 Running` with 0 restarts, separate port-forward liveness stayed 200, and RSS settled near 6.0 GiB and 4.9 CPU cores peak during the run.
+
+Capacity interpretation for 4000 concurrent image requests: the prepared prod topology has `6 x 8 x 320 = 15,360` in-flight admission slots (12,800 with one pod unavailable), which covers 4000 client connections. The configured `model_max_parallel_requests` of 64 still limits simultaneous Qwen4 SUPER-HOT generations to 64, so 4000 concurrent requests to that model will admit at the gateway but receive 429 beyond 64 unless backend capacity and that cap are raised deliberately. The single-replica dev deployment cannot admit 4000, which is why it returned admission 503s. Ingress-nginx has 3 replicas with `worker_processes 192`, `worker_connections 16384`, and `worker_rlimit_nofile 1047552`; the gateway pod has `ulimit -n 1048576`, `somaxconn 4096`, `tcp_max_syn_backlog 4096`, and the node `nf_conntrack_max` is 262144. Redis cache has `maxclients 32768` against a 12,288-connection pool budget, coordination has `maxclients 16384` against 6,144, and Postgres has `max_connections 500` with 100 to 120 PgBouncer upstream connections across 5 to 6 pods.
+
+Node scheduling caveat for the prepared prod rollout: `adeo-gpu-03` currently shows 141,285m CPU requests of 184,000m allocatable, including the dev pod at 8,500m. Replacing the six old prod gateway pods (6,000m combined) with six new pods (51,000m combined) raises requests to 186,285m if the dev pod stays, so the last prod pod would stay Pending. Scale dev to zero or free at least 2,285m CPU requests before applying the prod rollout; without dev the six new pods total 177,785m request.

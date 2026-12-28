@@ -70,7 +70,7 @@ Everything below is grounded in the **current** source tree and the **live**
 `adeo-litellm` namespace as of 2026-10-12:
 
 - Gateway image: `registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.102.0`
-- `deployment/litellm-proxy` runs **2 replicas** (this matters: the object
+- `deployment/litellm-proxy` ran **2 replicas** at that 2026-10-12 read (this matters: the object
   store backend is what makes multi-replica safe; a `ReadWriteOnce` PVC would
   have blocked this)
 - Ingress `litellm-proxy` serves both hosts, `Prefix /` -> `litellm-proxy:4000`,
@@ -85,6 +85,8 @@ Everything below is grounded in the **current** source tree and the **live**
 - Slice pattern precedent: `litellm/proxy/oicm_routes.py`, wired at
   `proxy_server.py:18897-18899` in a fork-appended block, pinned by
   `tests/unit/proxy/test_oicm_drop_detection.py`
+
+Those gateway figures are the 2026-10-12 read and are kept as the plan's starting snapshot. Current prod runs 6 gateway replicas of 8 Granian workers, and the prod overlay pins a newer image (`jya0-v1.108.34-prod`; live is still on `jya0-v1.108.33-prod` pending rollout approval). The current deployment manifests are authoritative
 
 ## The operating rule: everything lands on dev first
 

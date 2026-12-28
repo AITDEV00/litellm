@@ -21,10 +21,10 @@ commands from `oicm-litellm-layer/`.
 | `DISCOVERY_IMG` | `$(REGISTRY)/$(REPO_PATH)/oicm-discovery-controller` |
 | `LITELLM_HARBOR_IMG` | `$(REGISTRY)/$(REPO_PATH)/litellm` |
 | `LITELLM_SRC_HARBOR_IMG` | `$(REGISTRY)/$(REPO_PATH)/litellm-src` |
-| `LITELLM_SRC_TAG` | Sanitized current git branch name (slashes → `_`), e.g. `jya0-v1.106.6`. Override: `LITELLM_SRC_TAG=foo` |
+| `LITELLM_SRC_TAG` | Sanitized current git branch name (slashes → `_`), e.g. `jya0-v1.108.34`. Override: `LITELLM_SRC_TAG=foo` |
 | `CONTROLLER_VERSION` | Discovery controller semver release, e.g. `0.1.0`. Override: `CONTROLLER_VERSION=0.2.0` |
 | `GIT_SHA` / `BUILD_DATE` | Short git SHA and UTC build date, auto-derived |
-| `TAG` | `$(CONTROLLER_VERSION)-$(BUILD_DATE)-$(GIT_SHA)`, e.g. `0.1.0-20261103-4d922d8`. Override with `TAG=<exact-tag>` |
+| `TAG` | `$(CONTROLLER_VERSION)-$(BUILD_DATE)-$(GIT_SHA)`, e.g. `0.1.0-20261221-2cfe99e`. Override with `TAG=<exact-tag>` |
 | `BUILD` | `1` (default) builds and pushes. `BUILD=0` skips both, so a composite rolls out an already-built tag. Combine with `TAG=` |
 | `NAMESPACE` | `adeo-litellm`; both controllers are Deployments in this one namespace |
 | `ROLLOUT_TIMEOUT` | `300s`, the default wait for every `rollout status` |
@@ -60,7 +60,7 @@ make pull-litellm    # podman pull the vendored litellm image
 ### Discovery controller: primitives, then compositions
 
 The controller image is tagged `$(CONTROLLER_VERSION)-$(BUILD_DATE)-$(GIT_SHA)`,
-for example `0.1.0-20261103-4d922d8`. There is no `latest` tag. The tag is
+for example `0.1.0-20261221-2cfe99e`. There is no `latest` tag. The tag is
 immutable, so a node reboot or a rollout can never pull a different build than
 the one pinned in the manifest, and the deployed image always identifies the
 exact commit it was built from.
@@ -96,10 +96,10 @@ build that already passed in dev:
 
 ```bash
 # prod gets the same bytes dev validated, no rebuild
-make controller-deploy-prod BUILD=0 TAG=0.1.0-20261103-4d922d8
+make controller-deploy-prod BUILD=0 TAG=0.1.0-20261221-2cfe99e
 
 # or just repoint the manifest without touching the cluster
-make controller-pin-prod TAG=0.1.0-20261103-4d922d8
+make controller-pin-prod TAG=0.1.0-20261221-2cfe99e
 ```
 
 This is the recommended prod path: a tag that ran in dev is the thing worth
@@ -113,8 +113,9 @@ kubectl -n adeo-litellm logs deploy/oicm-discovery-controller-dev | tail
 make controller-deploy-prod BUILD=0 TAG=<the-dev-tag>
 ```
 
-Current state (2026-11-03): both controllers run
-`oicm-discovery-controller:0.1.0-20261103-4d922d8`, pinned from the same build.
+Current state: prod pins
+`oicm-discovery-controller:0.1.0-20261221-2cfe99e@sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c`
+and dev runs `oicm-discovery-controller:0.1.0-20261221-2cfe99e`.
 
 Legacy aliases kept so existing scripts keep working: `controller-build-dev`
 (alias of `controller-build`) and `controller-push-dev` (alias of
@@ -135,13 +136,13 @@ make litellm-src-push-dev         # tag + push <branch>-dev (needs `make login`)
 make litellm-src-push-prod        # tag + push <branch>-prod
 make litellm-src-build-push-dev   # build then push the dev channel
 make litellm-src-build-push-prod  # build then push the prod channel
-make litellm-src-pin-dev          # repoint deploy/base/gateway/proxy/deployment.yaml at <branch>-dev
+make litellm-src-pin-dev          # repoint base and dev gateway manifests at <branch>-dev
 make litellm-src-pin-prod         # pin the prod overlay at <branch>-prod@sha256:<digest>
 make litellm-src-deploy-dev       # pin-dev + apply dev overlay + restart dev gateway
 make litellm-src-release-dev      # build-push-dev + deploy-dev
 make litellm-src-deploy-prod      # apply prod overlay + ServiceMonitor + restart prod gateway
 make litellm-src-release-prod     # build-push-prod + pin-prod + deploy-prod
-make litellm-src-release-prod-image  build, tag -prod, push, pin prod overlay
+make litellm-src-release-prod-image  # build, tag -prod, push, pin prod overlay
 ```
 
 Dev and prod publish to and run from separate channel tags: dev floats on the
@@ -150,11 +151,18 @@ digest>`. The bare branch tag names the local build and is never pushed, so a
 dev rebuild cannot overwrite bytes prod names. (`litellm-src-deploy-prod` does
 not re-pin; run the pin first, or use the release composite that chains them.)
 
-Current state (2026-11-03): both gateways run
-`litellm-src:jya0-v1.106.6` at digest `sha256:c12a86ab…`, which predates the
-keyless-TTS fix (`87c91acdcc`). Prod masks that gap because its Deployment sets
-`HOSTED_VLLM_API_KEY`; dev does not, so a keyless `audio_speech` row (drama-3)
-fails its health probe there with `AuthenticationError`.
+Current state: the prod overlay pins the prepared
+`litellm-src:jya0-v1.108.34-prod@sha256:9a03b6067c8476b7b386357af1307e0c1698f6f876d26584e306fcd31bb20ce3`
+image and has not been rolled out. Live prod still runs
+`litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`.
+Dev runs the mutable `litellm-src:jya0-v1.108.34-dev` tag with 1 replica and 8
+workers.
+
+Historical note (2026-11-03): both gateways then ran
+`litellm-src:jya0-v1.106.6` at digest `sha256:c12a86ab…`, which predated the
+keyless-TTS fix (`87c91acdcc`). Prod masked that gap because its Deployment set
+`HOSTED_VLLM_API_KEY`; dev did not, so a keyless `audio_speech` row (drama-3)
+failed its health probe there with `AuthenticationError`.
 
 #### Rebuild speed
 
@@ -279,8 +287,8 @@ make smoke               # every read-only tier (excludes mutating tests)
 Typical post-merge run:
 
 ```bash
-KUBECONFIG=~/.kube/alain-oicm.conf \
-  kubectl -n adeo-litellm port-forward deploy/litellm-proxy-dev 14001:4000 &
+KUBECONFIG=~/.kube/oicm-alain.conf \
+  kubectl -n adeo-litellm port-forward svc/litellm-proxy-dev 14001:4000 &
 cd oicm-litellm-layer
 export KEY=sk-...
 make smoke
@@ -317,7 +325,7 @@ Two scripts own the audited release path; both are tested under
   `docs/operations/runbooks/rollback.md`.
 
 ## Notes
-- The kubeconfig default is `~/.kube/alain-oicm.conf` via the `ALAIN_KUBECONFIG`
+- The kubeconfig default is `~/.kube/oicm-alain.conf` via the `ALAIN_KUBECONFIG`
   variable (an exported `KUBECONFIG` still wins at run time).
 - `litellm-local-*` requires the LiteLLM venv at `$(LITELLM_SRC_DIR)/.venv`
   (run `uv sync --extra proxy && uv pip install -e .` in the repo root if missing).

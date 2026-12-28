@@ -194,11 +194,11 @@ All tests passed against the live proxy after both fixes were deployed.
 
 ### Note on Multi-Pod In-Memory Cache
 
-In a multi-pod deployment (2 replicas), in-memory cache entries on the pod that did NOT handle the mutation request may remain stale briefly. This is a pre-existing limitation of in-memory caching in distributed setups. Both fixes correctly handle:
+In a multi-pod deployment (6 replicas), in-memory cache entries on pods that did NOT handle the mutation request may remain stale briefly. This is a pre-existing limitation of in-memory caching in distributed setups. Both fixes correctly handle:
 - The current pod's in-memory cache (deleted immediately)
 - The shared Redis cache (deleted immediately, fresh value written)
 
-The other pod's in-memory cache expires naturally (within seconds for `internal_usage_cache.dual_cache`, within 60s for `user_api_key_cache`).
+The other pods' in-memory caches expire naturally (within seconds for `internal_usage_cache.dual_cache`, within 60s for `user_api_key_cache`).
 
 ## Cleanup
 

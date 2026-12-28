@@ -89,10 +89,10 @@ Worth stating plainly because it changes your rollout: `adma account add` calls 
 | `SAML_STRICT` true | `_build_settings`, default true | rejects malformed/unsigned |
 | `SAML_WANT_ASSERTIONS_SIGNED` true | `_build_settings`, default true | the whole security property |
 | `SAML_ALLOW_UNSOLICITED` false | `_enforce_response_binding`, default false | SP-initiated only, and requires Redis if true |
-| Shared Redis present | `_enforce_response_binding` + replay guard | assertion replay detection across the 4 worker processes and 2 replicas |
+| Shared Redis present | `_enforce_response_binding` + replay guard | assertion replay detection across the 8 worker processes and 6 replicas |
 | `PROXY_BASE_URL` set to the public host | `get_custom_url` | ACS and metadata URLs must be the externally visible ones |
 
-That Redis point matters more than it looks. The replay guard uses `cache.async_increment_cache` on the assertion ID, with a TTL spanning the assertion validity window (3600s default, 86400 max). Your gateway runs `--num_workers 4` with 2 replicas, so without shared Redis the guard is per-process and an assertion could be replayed into a different worker. You already run Redis, so this is satisfied, but it is a real dependency rather than an optional one.
+That Redis point matters more than it looks. The replay guard uses `cache.async_increment_cache` on the assertion ID, with a TTL spanning the assertion validity window (3600s default, 86400 max). The gateway runs `--num_workers 8` with 6 replicas, so without shared Redis the guard is per-process and an assertion could be replayed into a different worker. You already run Redis, so this is satisfied, but it is a real dependency rather than an optional one.
 
 ## 6. The certificate rollover caveat, made concrete
 
@@ -126,7 +126,7 @@ The research mentions Microsoft's signing-certificate rollover. Confirmed and it
 - `SAML_IDP_METADATA_URL` with no egress to the IdP: the metadata fetch fails.
 - Microsoft OIDC with only the pod blocked: every login fails at the token exchange.
 - Mirroring JWKS to fix OIDC: fixes signature only, not token exchange or Graph `/me`.
-- Disabling the shared Redis cache: SAML still works for a single worker but the replay guard and the two-replica login state stop being sound.
+- Disabling the shared Redis cache: SAML still works for a single worker but the replay guard and the cross-replica login state stop being sound.
 - Assuming SSO changes connector enrollment: it does not, `/sso/cli/password` is separate.
 
 ## Source files

@@ -1,5 +1,7 @@
 # LiteLLM Gateway Overhead and Resource Adequacy - Before Optimization
 
+> **Historical point-in-time benchmark (2026-07-07).** The baseline and recommendations below describe the deployment of that date and are preserved as measured. Current deployment shape and config are in [deployment](../deployment.md) and `deploy/README.md` (6 replicas x 8 Granian workers, admission 320 in-flight + 64 queued / 2.0s, 8 CPU / 24Gi request and 16 CPU / 64Gi limit, streaming caching enabled with a 65536-byte cap).
+
 Date: 2026-07-07
 
 Environment: litellm v1.89.3 on k8s (OICM cluster), `adeo-litellm` namespace (named `mlops` at the time), 1 replica, image `registry.adeoaiengine.ecouncil.ae/.../litellm-src:jya0-v1.89.3`
@@ -775,7 +777,7 @@ At low concurrency, Granian saves ~35ms per request (19% reduction vs uvicorn). 
 
 With 1 worker, Granian's Rust HTTP layer provides a massive advantage at moderate concurrency (c=50: 44% faster wall time, 79% more throughput). At very high concurrency (c=500), both servers hit the single-GIL ceiling and the advantage disappears.
 
-#### Granian 4-workers vs Uvicorn 1-worker (recommended production config)
+#### Granian 4-workers vs Uvicorn 1-worker (recommended at measurement time)
 
 | Concurrency | Direct | Uvicorn 1w | Granian 4w | Granian 4w vs Uvicorn 1w |
 |-------------|--------|------------|------------|--------------------------|
@@ -831,4 +833,4 @@ This replaces the current uvicorn 1-worker setup with Granian 4-worker, providin
 - Near-zero overhead vs direct vLLM at high concurrency
 - Rust HTTP layer that frees the Python GIL for application logic
 
-Note: Multi-worker requires Redis for shared state (auth cache, rate limits). Without Redis, each worker has its own in-memory cache, which means the first request to each worker hits the DB. For the current deployment with `{{ master_key }}` (master key), this is not an issue because the master key path skips DB lookup entirely.
+Note: Multi-worker requires Redis for shared state (auth cache, rate limits). Without Redis, each worker has its own in-memory cache, which means the first request to each worker hits the DB. For the deployment at measurement time with `{{ master_key }}` (master key), this is not an issue because the master key path skips DB lookup entirely.

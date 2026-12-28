@@ -150,7 +150,7 @@ See the isolated-service decision below for how code is packaged. The VSA still 
 
 ### 3.2 NEW: dedicated broker deployment
 
-The production gateway has two replicas and four Granian workers. Keeping one loopback listener per replica at an arbitrary fixed port would break MCP Sessions and would misroute ordinary traffic. Use an independent broker service instead.
+The production gateway has two replicas and four Granian workers. Keeping one loopback listener per replica at an arbitrary fixed port would break MCP Sessions and would misroute ordinary traffic. Use an independent broker service instead. *(Historical premise: current production runs 8 Granian workers per pod across 6 replicas; see [topology](../../source-broker-topology.md). The decision to use an independent broker service is unaffected.)*
 
 **Decision gated by session behavior: isolated broker Service, one broker replica, and one worker for the MCP execution Deployment.** Split `mcp-runtime` from ordinary inference serving before enabling this feature. The former uses one LiteLLM process and handles public `/mcp` plus its MCP-specific REST routes. Ordinary inference stays on the existing replicated Deployment. Its existing HTTP-tool paths need distributed session migration or an explicit prefix routing gate, not a claim that this split solves them automatically. All `/mcp` and source-alias `/mcp` downstream traffic reaches one owning `mcp-runtime` Service; HTTP-only MCP REST calls must either go through that same Service/session-binding layer or exclude native stateful servers. This is a deployment condition, not a cosmetic affinity annotation.
 

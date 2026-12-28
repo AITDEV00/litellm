@@ -17,12 +17,15 @@ deploy/
                Secrets, litellm-config, Deployment, Service, PDB
     rustfs-bootstrap/  bucket bootstrap Job, separate approval-gated overlay
   overlays/
-    prod/      applies base/ unchanged; renders exactly what prod runs
-    dev/       applies base/gateway with nameSuffix: -dev plus two patches
-               (gateway/deployment.yaml, gateway/config.yaml) that hold the
-               complete dev/prod delta. dev/shared renders the -dev copies.
-  prod/, dev/, rollback/   non-gateway resources (controller, redis, ingress,
-               postgres, janitor, servicemonitor, rollback sets)
+    prod/      applies base/shared, base/gateway, base/rustfs and mcp-source-broker
+               with prod gateway patches; renders exactly what prod runs
+    dev/       applies isolated -dev shared copies, base/gateway with
+               nameSuffix: -dev plus two patches (gateway/deployment.yaml,
+               gateway/config.yaml) that hold the complete dev/prod delta,
+               dev rustfs and the dev source broker
+  prod/, dev/, rollback/   non-gateway resources (controller, redis cache /
+               coordination / legacy, ingress, postgres, janitor, servicemonitor,
+               rollback sets)
 ```
 
 Postgres recovery is a runbook, not a manifest, because a
@@ -36,10 +39,12 @@ they diverge in any way those patches do not declare.
 
 | Manifest | Resources | Applies to |
 |----------|-----------|-----------|
-| `deploy/overlays/prod/` | Deployment `litellm-proxy`, Secrets `litellm-master-key` / `litellm-salt-key` / `litellm-db-credentials`, ConfigMaps `litellm-config` / `litellm-hooks`, Secret `litellm-redis-password`, Service, PDB | `adeo-litellm` |
+| `deploy/overlays/prod/` | Deployments `litellm-proxy` / `litellm-mcp-broker`, Secrets `litellm-master-key` / `litellm-salt-key` / `litellm-db-credentials` / `litellm-drain-token` / `litellm-mcp-source-broker` / `litellm-redis-password` / `litellm-rustfs-credentials`, ConfigMaps `litellm-config` / `litellm-hooks` / `litellm-rustfs-bootstrap`, Services `litellm-proxy` / `litellm-mcp-broker` / `rustfs`, StatefulSet `rustfs`, NetworkPolicies, PDB | `adeo-litellm` |
 | `deploy/overlays/dev/` | The same objects with `-dev` names, including isolated `litellm-hooks-dev` and `litellm-redis-password-dev` copies | `adeo-litellm` |
 | `deploy/prod/discovery-controller.yaml` | Deployment `oicm-discovery-controller` + RBAC + ServiceAccount | `adeo-litellm` (+ ClusterRole bindings reaching `adeo`) |
-| `deploy/prod/litellm-redis.yaml` | Redis StatefulSet | `redis` |
+| `deploy/prod/litellm-redis.yaml` | Legacy Redis ConfigMap `litellm-redis-config` + StatefulSet/Service `litellm-redis` (pre-split endpoint and rollback target) | `redis` |
+| `deploy/prod/litellm-redis-cache.yaml` | Dedicated cache Redis ConfigMap `litellm-redis-cache-config` + StatefulSet/Service `litellm-redis-cache` | `redis` |
+| `deploy/prod/litellm-redis-coordination.yaml` | Dedicated coordination Redis ConfigMap `litellm-redis-coordination-config` + StatefulSet/Service `litellm-redis-coordination` | `redis` |
 | `deploy/prod/litellm-ingress.yaml` | Ingress | `adeo-litellm` |
 | `deploy/prod/litellm-servicemonitor.yaml` | Prometheus ServiceMonitor | `adeo-litellm` |
 | `deploy/prod/litellm-network-policy-to-adeo.yaml` | NetworkPolicy (controller -> `adeo` namespace) | `adeo` |
@@ -65,7 +70,9 @@ baseline gateway, controller, broker and sidecar at their exact running digests,
 plus every supporting object a gateway release can change, including the Redis
 `litellm-redis-config` ConfigMap and the sanitized CNPG
 `Cluster adeo-litellm-postgres` spec. This is a configuration restore, not a data
-or fresh-cluster restoration.
+or fresh-cluster restoration. The prepared prod overlay pins the
+`litellm-src:jya0-v1.108.34-prod@sha256:9a03b6067c8476b7b386357af1307e0c1698f6f876d26584e306fcd31bb20ce3`
+gateway image, but no prod rollout has happened yet.
 
 The apply set is `apply-inputs.txt`: 30 non-Secret objects. `manifest.json`,
 `README.md`, `SHA256SUMS`, `rollback.sh`, `release-created.txt` and the other
@@ -165,7 +172,7 @@ To apply an already-validated controller tag without rebuilding, pass `BUILD=0`
 and the tag:
 
 ```bash
-make controller-deploy-prod BUILD=0 TAG=0.1.0-20261103-4d922d8
+make controller-deploy-prod BUILD=0 TAG=0.1.0-20261221-2cfe99e
 ```
 
 For source changes, build the controller first. Do not take a successful
@@ -226,11 +233,13 @@ while the tunnel is up. When kubectl fails with
 with the command in
 [Datasource Local Validation](runbooks/DATASOURCE-LOCAL-VALIDATION.md#step-1-open-the-ssh-tunnel).
 
-The kubeconfig on this machine is `~/.kube/alain-oicm.conf`, which is also the
+The kubeconfig on this machine is `~/.kube/oicm-alain.conf`, which is also the
 Makefile default for `ALAIN_KUBECONFIG`.
 
 ## Monitoring
 
-- Prometheus metrics at `/metrics` (proxy), scraped by a ServiceMonitor.
+- Prometheus metrics are scraped from container and Service port `4001` at
+  `/metrics/` (`PROMETHEUS_METRICS_PORT=4001`); the main port `4000` keeps
+  `require_auth_for_metrics_endpoint: true`.
 - The controller exposes `/health` on `HEALTH_PORT` (default 8090), served
   inline from `controller/controller.py` (liveness/readiness probes).

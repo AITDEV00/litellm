@@ -10,8 +10,8 @@
 
 > **Problem**: When a live endpoint is slow or intermittently fails (e.g. the
 > model performance dashboard 30d / MTD / YTD views), you cannot profile the
-> production pod in place. The production `litellm-proxy` runs `granian
-> --num_workers 4`, so `kubectl exec` lands on an arbitrary worker, you can't
+> production pod in place. The production `litellm-proxy` runs 6 replicas of
+> `granian --num_workers 8`, so `kubectl exec` lands on an arbitrary worker, you can't
 > attach a profiler to a specific PID, and you can't restart one worker to pick
 > up an instrumented code path. `kubectl logs` is mostly router noise. And any
 > change you make to the live Deployment risks an outage.
@@ -30,9 +30,9 @@
 
 | Production reality | Debug-pod workaround |
 |---|---|
-| Granian forks 4 workers; `exec` hits an arbitrary one | `--num_workers 1` → one stable PID |
+| Granian forks 8 workers; `exec` hits an arbitrary one | `--num_workers 1` → one stable PID |
 | Can't attach cProfile / pdb / py-spy to a specific worker | Attach to PID 1's worker reliably |
-| Restarting the Deployment risks an outage (0 maxUnavailable) | Recreate the debug Deployment freely |
+| Restarting the Deployment risks an outage | Recreate the debug Deployment freely |
 | Ingress timeout masks whether it's browser vs server | Hit the debug pod directly via port-forward |
 | Live logs are drowned by router/upsert noise | Instrument + log only the path under test |
 
@@ -76,8 +76,8 @@ file (`deploy/overlays/dev`) and change exactly these things:
 | `metadata.name` | `litellm-proxy` | `litellm-proxy-dev` |
 | label `app` | `litellm-proxy` | `litellm-proxy-dev` |
 | Service `selector` / name | `litellm-proxy` | `litellm-proxy-dev` |
-| `--num_workers` | `4` | `1` |
-| `replicas` | `2` | `1` |
+| `--num_workers` | `8` | `1` for the debug copy (the committed dev overlay runs `8`, so override it when profiling) |
+| `replicas` | `6` | `1` |
 | `strategy` | RollingUpdate | Recreate (simpler for a scratch pod) |
 
 Keep EVERYTHING else identical: image tag, env (secrets `litellm-master-key`,
@@ -96,7 +96,7 @@ kubectl -n adeo-litellm rollout status deploy/litellm-proxy-dev
 
 # It must NOT appear in the production Service's endpoints:
 kubectl -n adeo-litellm get endpoints litellm-proxy -o jsonpath='{.subsets[*].addresses[*].ip}'
-# -> only the 2 prod replicas' IPs; NOT the dev pod's IP
+# -> only the 6 prod replicas' IPs; NOT the dev pod's IP
 ```
 
 ### 4. Instrument + probe from inside the pod

@@ -2,6 +2,8 @@
 
 **Status:** verified in dev on 2026-11-28 against image manifest digest `sha256:9f8957a6c291...` (tag `litellm-src:jya0-v1.108.5-dev`, source commit `00dcafd6b21d`). Dev is the only environment measured. Prod has not been rolled with this image
 
+**Deployment-shape note (2026-12-28):** this runbook and its measured result describe the 2026-11-28 shape (prod 4 workers, dev 1 worker). Current base deployment is 6 replicas x 8 Granian workers per pod and dev runs 8 workers; adjust the patch and restore worker counts to the current dev overlay before re-running. The 2026-11-28 result remains dated evidence, not a statement about the current worker count
+
 This runbook is the repeatable way to answer one question: after a Granian worker recycles, does the pod still hold exactly one Prisma query engine per live worker, and is there any query engine adopted by PID 1
 
 It exists because healthy HTTP and green unit tests cannot answer that. Granian supervises its workers differently from uvicorn and gunicorn, and a clean in-process close can coexist with a parent-docked orphan engine
@@ -48,7 +50,7 @@ db_census() {
 
 2. Capture the immutable rollback point before changing anything: `kubectl -n adeo-litellm get deploy litellm-proxy-dev -o yaml`, the ReplicaSet of the previous revision, and the running pod `imageID`. Store them outside the repository in a mode 0700 directory
 
-3. Patch the dev Deployment to the production worker shape with a short lifetime. Four workers mirrors prod, and Granian refuses any lifetime below 60 seconds. Five minutes keeps a generation short while leaving room for the steady-state drain
+3. Patch the dev Deployment to the production worker shape with a short lifetime. Four workers mirrored prod at the time of this run (current prod shape is 8 workers), and Granian refuses any lifetime below 60 seconds. Five minutes keeps a generation short while leaving room for the steady-state drain
 
 ```bash
 kubectl -n adeo-litellm patch deploy litellm-proxy-dev --type=json -p '[
@@ -61,7 +63,7 @@ kubectl -n adeo-litellm rollout status deploy/litellm-proxy-dev --timeout=400s
 
 4. Sample `census` every 30 to 60 seconds for at least three full generations plus the drain, and run `db_census` at baseline, at each generation boundary and after the final drain. Keep PgBouncer disabled for the whole run
 
-5. Restore the standard one-worker shape by replacing the whole command array. Removing two adjacent JSON-patch indices in one patch fails because the second index shifts, so replace the array instead
+5. Restore the standard one-worker shape used in this 2026-11-28 run (current dev runs 8 workers) by replacing the whole command array. Removing two adjacent JSON-patch indices in one patch fails because the second index shifts, so replace the array instead
 
 ```bash
 kubectl -n adeo-litellm patch deploy litellm-proxy-dev --type=json -p '[

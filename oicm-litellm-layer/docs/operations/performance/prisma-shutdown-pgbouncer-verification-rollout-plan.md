@@ -2,6 +2,8 @@
 
 **Status:** Proposed verification and release plan, dated 2026-11-29. No environment write, image publication, pooler enablement, or production rollout has been approved by this document. A Dated deployment observation of the source data for the two workstreams is recorded below. Stop and recompute, not assume
 
+**Superseded state note (2026-12-28):** this plan reflects the 2026-11-28/29 deployment observation (prod 2 replicas with 4 workers each, `maxSurge: 1` / `maxUnavailable: 0`). Current base deployment is 6 replicas x 8 workers per pod with admission 320 in-flight + 64 queued / 2.0s, `maxSurge: 0` / `maxUnavailable: 1`, and 8 CPU / 24Gi request and 16 CPU / 64Gi limit. Before executing any step, re-read live state and [deployment](../deployment.md) / `deploy/README.md` rather than depending on the values recorded here
+
 ## Objective
 
 Prove that the current bounded Prisma shutdown change keeps one engine per live worker through Granian worker recycling, and use that evidence to gate rollout of existing commits. Optionally measure the existing in-container PgBouncer in dev, only after the lifecycle verification passes. No new engine ownership, reaper, cache, pooling, or observability implementation is authorized here
@@ -119,7 +121,7 @@ Check liveness and authenticated filtered readiness with in-memory key; then fol
 
 Worker reaper startup differs by ASGI server. During current source startup, `start_query_engine_reaper()` appears only on uvicorn multi-worker and gunicorn branches; `init_granian_server` does not call it. This makes the following process test mandatory even though single-worker dev already passed
 
-**Approval gate 2. Request temporary dev manifest change for four workers and short recycle lifetime.** Use existing declared dev overlay; preserve current settings and render before apply. Four workers mirrors prod concurrency; choose an explicitly approved short bounded `granian_workers_lifetime` (400 to 600 seconds is adequate for at least two generations if health permits). Keep PgBouncer disabled for the entire lifecycle acceptance phase
+**Approval gate 2. Request temporary dev manifest change for four workers and short recycle lifetime.** Use existing declared dev overlay; preserve current settings and render before apply. Four workers mirrored prod concurrency at plan time (current prod shape is 8 workers); choose an explicitly approved short bounded `granian_workers_lifetime` (400 to 600 seconds is adequate for at least two generations if health permits). Keep PgBouncer disabled for the entire lifecycle acceptance phase
 
 Record process parentage and density before, through, and after at least two genuine worker lifetime generations, including retirement draining. Wait after each recycle until ordinary work has drained and the 90-second retirement window has elapsed plus modest scheduling allowance. At steady state expect one active engine per live worker and **no PPID 1 query-engine**. A failed close inside the budget must show an informative bounded failure and correct retirement record, not a misleading success
 
@@ -164,7 +166,7 @@ make litellm-src-deploy-prod
 
 Do not use whole-layer `make deploy`. Actual live target, context, image, source revision and manifest diff need fresh verification at execution; do not trust stale images pinned in this document
 
-Preserve current prod `replicas:2`, `maxSurge:1`, `maxUnavailable:0`, PDB and worker-lifetime shape. Do not scale/stop unrelated workloads, change controller or broker configuration, nor roll both images at once unless reviewed as a combined action
+Preserve the prod replica, rollout strategy, PDB and worker-lifetime shape as verified at execution time (the plan-time shape was `replicas:2`, `maxSurge:1`, `maxUnavailable:0`; verify against the current base Deployment in `deploy/README.md` first). Do not scale/stop unrelated workloads, change controller or broker configuration, nor roll both images at once unless reviewed as a combined action
 
 After rollout require both new pod `imageID`s match the approved digest, 2/2 Ready, zero unintended restarts, correct ingress health and filtered authenticated DB readiness, controlled real-API smoke, memory and backend declines consistent with the A/B forecast, and no extra query-engine process per live worker. Watch at least one routine natural 12-hour worker generation before calling it production-proven
 

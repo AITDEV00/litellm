@@ -273,6 +273,8 @@ successful runs, vs 76.7 rps for the optimized setup.
 
 #### Executive summary: current setup performance
 
+> **Historical note (2026-12-28).** This entry records the 2026-07-07 benchmark configuration. The current deployment is 6 replicas x 8 Granian workers per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, and dedicated cache/coordination Redis in prod; the prod overlay pins `litellm-src:jya0-v1.108.34-prod` while live prod remains on `jya0-v1.108.33-prod` until explicit approval. See `deploy/README.md` and `docs/operations/deployment.md`.
+
 The current production configuration (2 replicas, 4 Granian workers each =
 8 total worker processes, dedicated Redis 7.4.3, AOF persistence) delivers
 robust, reliable throughput across the full concurrency range. Key numbers:

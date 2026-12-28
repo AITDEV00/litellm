@@ -1,5 +1,10 @@
 # Live-data evidence (analytics-reads prisma-engine OOM investigation)
 
+> **Dated artifacts (2026-09-15).** These are point-in-time captures; artifact
+> 10 records the then-current deployment shape (`--num_workers 4`, 12Gi limit),
+> not current configuration. See [deployment](../../deployment.md) and
+> `deploy/README.md` for present-day values.
+
 Raw artifacts captured from prod (`adeo-litellm`, 2026-09-15) backing
 `../analytics-reads-prisma-engine-oom-LOGIC-MAP.md`. Referenced from the
 logic map's evidence tables as `live-data/<n>`. Regenerate from the cluster

@@ -1,6 +1,6 @@
 # Dev DeepSeek one-token PgBouncer load result (2026-11-30)
 
-**Status:** measured in dev on 2026-11-30 with real `deepseek-ai/DeepSeek-V4.1-Flash` traffic. This is a bounded database-connection experiment, not a full provider-load benchmark. The final dev state is one worker with PgBouncer enabled. Production was not changed
+**Status:** measured in dev on 2026-11-30 with real `deepseek-ai/DeepSeek-V4.1-Flash` traffic. This is a bounded database-connection experiment, not a full provider-load benchmark. At experiment end the dev state was one worker with PgBouncer enabled (dev now runs 8 Granian workers per the current overlay). Production was not changed
 
 The requested campaign of **10,000 calls completed successfully**, plus 1,200 smaller calibration and corrected-probe calls and two initial functional calls. Every generated prefix included a fresh UUID before the question. Every model call specified `max_tokens: 1` and a tiny natural-language prompt. The response summaries all had `completion_tokens: 1`, and every call returned HTTP 200
 
@@ -68,4 +68,4 @@ The final runtime image is the same `litellm-src:jya0-v1.108.5-dev` image verifi
 
 The raw final `make smoke-fast` result was 27 passed and 6 failed. Five failed only because this run intentionally does not retain or expose `KEY`, and those five explicitly abort with `KEY not set: export a scoped llm_api key to run this check`. One failed on the pre-existing `zai-org/GLM-5.3-Flash` token-budget metadata rule. Neither category is caused by this DeepSeek workload or the pooler. This document does not claim that complete smoke tier passed; the scoped-key and metadata issues remain outside this experiment
 
-I should not pair PgBouncer enablement with a natural-recycle claim. Dev remains a one-worker disposable debug service, not a 12-hour natural production worker recycle proof
+I should not pair PgBouncer enablement with a natural-recycle claim. At the time, dev remained a one-worker disposable debug service, not a 12-hour natural production worker recycle proof

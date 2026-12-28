@@ -1,9 +1,9 @@
 # DATASOURCE-LOCAL-VALIDATION.md
 #
 # Run a LOCAL LiteLLM proxy against the deployed cluster's metrics
-# datasources (Postgres / Redis / Prometheus) without forwarding any LLM model
-# service. Use this to validate backend metric/UI/spend changes quickly against
-# real data.
+# datasources (Postgres / Redis cache + coordination / Prometheus) without
+# forwarding any LLM model service. Use this to validate backend metric/UI/spend
+# changes quickly against real data.
 #
 # End-to-end flow:
 #   1. Open the SSH tunnel to the Al Ain API server
@@ -19,20 +19,28 @@
 
 ## 1. Context
 
-The deployed proxy (`adeo-litellm` namespace) reads three datasources:
+The deployed proxy (`adeo-litellm` namespace) reads these datasources:
 
 | Datasource | Deployed URL / secret                                   | Kind   | Namespace             |
 |------------|----------------------------------------------------------|--------|-----------------------|
 | Postgres   | `postgresql://litellm:...@adeo-litellm-postgres-rw.adeo-litellm:5432/litellm` | svc | `adeo-litellm` |
-| Redis      | `litellm-redis.redis.svc.cluster.local:6379` (auth)      | svc    | `redis` |
+| Redis cache | `litellm-redis-cache.redis.svc.cluster.local:6379` (auth; `cache_params.host`) | svc | `redis` |
+| Redis coordination | `litellm-redis-coordination.redis.svc.cluster.local:6379` (auth; `coordination_redis.host`) | svc | `redis` |
+| Redis (legacy) | `litellm-redis.redis.svc.cluster.local:6379` (auth; pre-split endpoint, rollback target, base `REDIS_HOST`) | svc | `redis` |
 | Prometheus | `http://kube-prometheus-stack-prometheus.kube-prometheus-stack:9090` | svc | `kube-prometheus-stack` |
 
-Local mapping used by the forward script:
+The prod gateway splits Redis: `cache_params` points at `litellm-redis-cache`
+and `coordination_redis` points at `litellm-redis-coordination`, while the
+existing `litellm-redis` Service remains the legacy endpoint and rollback target.
+
+Local mapping:
 
 | Local port | Remote target                  | Purpose                                   |
 |------------|--------------------------------|-------------------------------------------|
 | `5432`     | `svc/adeo-litellm-postgres-rw:5432` | Prisma DB (models, keys, spend, logs)  |
-| `16379`    | `svc/litellm-redis:6379`       | Redis cache + auth cache                  |
+| `16379`    | `svc/litellm-redis-cache:6379` | Redis cache + auth cache                  |
+| `16380`    | `svc/litellm-redis-coordination:6379` | Redis coordination (rate limits, gauges, transaction buffer); optional for local validation |
+| `16381`    | `svc/litellm-redis:6379`       | Legacy Redis endpoint; optional, use only when testing the pre-split or rollback target |
 | `9090`     | `svc/kube-prometheus-stack-prometheus:9090` | /model/performance, per-model metrics |
 
 > The Al Ain API server `https://api.adeoaiengine.ecouncil.ae:6443` is only
@@ -65,8 +73,10 @@ kubectl cluster-info   # reachable via tunnel
 
 ## STEP 2 — Port-forward the datasources
 
-Use the provided script (it starts the three forwards in the background, prints
-a reachability check, and traps cleanup on Ctrl+C):
+Use the provided script for Postgres, Prometheus, and the legacy
+`svc/litellm-redis` Service. The script does not yet forward the split cache and
+coordination Services, so add those forwards separately when validating against
+the current prod Redis topology.
 
 ```bash
 cd oicm-litellm-layer/scripts
@@ -78,23 +88,27 @@ Expected output:
 ```
 Port-forwards active (Ctrl+C to stop):
   Postgres:   127.0.0.1:5432   (adeo-litellm/adeo-litellm-postgres-rw)
-  Redis:      127.0.0.1:16379  (redis/litellm-redis)
+  Redis:      127.0.0.1:16379  (redis/litellm-redis)   # legacy endpoint
   Prometheus: 127.0.0.1:9090   (kube-prometheus-stack/prometheus)
 cluster-info: API reachable via tunnel
 ```
 
-If you prefer raw commands (no script):
+For the split cache/coordination datasources, use raw commands (or stop the
+script's legacy Redis forward first so port 16379 is free):
 
 ```bash
 kubectl -n adeo-litellm port-forward svc/adeo-litellm-postgres-rw 5432:5432 &
-kubectl -n redis port-forward svc/litellm-redis 16379:6379 &
+kubectl -n redis port-forward svc/litellm-redis-cache 16379:6379 &
+kubectl -n redis port-forward svc/litellm-redis-coordination 16380:6379 &
 kubectl -n kube-prometheus-stack port-forward svc/kube-prometheus-stack-prometheus 9090:9090 &
+# Legacy endpoint, only when testing pre-split or rollback behavior:
+# kubectl -n redis port-forward svc/litellm-redis 16381:6379 &
 ```
 
 Verify each is bound:
 
 ```bash
-ss -tlnp | grep -E ':5432|:16379|:9090'
+ss -tlnp | grep -E ':5432|:16379|:16380|:9090'
 ```
 
 ---
@@ -111,12 +125,17 @@ cp oicm-litellm-layer/.env.datasource.example oicm-litellm-layer/.env.datasource
 ```
 DATABASE_URL=postgresql://litellm:litellm_proxy_2025@127.0.0.1:5432/litellm
 REDIS_HOST=127.0.0.1
-REDIS_PORT=16379
-REDIS_PASSWORD=litellm-redis-<...>
+REDIS_PORT=16379   # litellm-redis-cache; the cache/auth-cache datasource
+REDIS_PASSWORD=litellm-redis-<...>   # shared by cache, coordination and legacy
 PROMETHEUS_URL=http://127.0.0.1:9090
 LITELLM_MASTER_KEY={{ master_key }}
 STORE_MODEL_IN_DB=true
 ```
+
+`config/local_datasource.yaml` sets `cache_params` through `REDIS_HOST` and
+`REDIS_PORT`. To exercise `general_settings.coordination_redis` locally too, add
+a `coordination_redis` block pointing at `127.0.0.1:16380` with the same
+`REDIS_PASSWORD`; otherwise the local proxy exercises only the cache Redis.
 
 ---
 
@@ -140,7 +159,8 @@ export PATH="$PWD/.venv/bin:$PATH"
 On startup litellm should:
 
 1. connect Prisma to the forwarded Postgres (spend/keys/logs loaded)
-2. connect to the forwarded Redis for caching
+2. connect to the forwarded cache Redis for caching (and coordination Redis if
+   configured)
 3. expose the Prometheus callback so `/model/performance` reads the forwarded Prometheus
 
 Watch the startup log for `prisma migrate deploy ... No pending migrations`
@@ -191,7 +211,9 @@ http://localhost:4000/ui/?page=logs
 
 ## Verified (2026-08-05)
 
-The full flow was smoke-tested against the live cluster:
+This point-in-time run predates the prod cache/coordination Redis split; at that
+time the single `litellm-redis` Service was the Redis datasource. The full flow
+was smoke-tested against the live cluster:
 
 - `prisma migrate deploy` connected to the forwarded Postgres:
   `Datasource "client": PostgreSQL database "litellm", schema "public" at "127.0.0.1:5432" ... No pending migrations`
@@ -209,8 +231,9 @@ The full flow was smoke-tested against the live cluster:
 - Model generation will not work: the config has an empty `model_list` and no
   LLM service is port-forwarded. This validates the metric/admin/spend/UI
   surfaces, not live routing.
-- Values above are from the current `adeo-litellm` deployment; refresh them from the
-  live pod if they change (see `kubectl -n adeo-litellm get deploy litellm-proxy -o yaml`).
+- Values above were read from the `adeo-litellm` deployment when this runbook was
+  written; refresh them from the live pod if they change (see
+  `kubectl -n adeo-litellm get deploy litellm-proxy -o yaml`).
 - The `PROMETHEUS_URL` is read at import time in `prometheus_api.py`, so the env
   var must be set before the proxy starts.
 - `/model/performance` needs the `prometheus` callback in `litellm_settings.callbacks`

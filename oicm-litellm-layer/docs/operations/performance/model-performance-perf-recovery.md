@@ -1,5 +1,10 @@
 # Model Performance: Concurrency & Performance Work — Session Recovery Notes
 
+> **Dated session notes (2026-08).** The branch, worker count and local bring-up
+> details below describe that session. The current base deployment runs 6
+> replicas x 8 Granian workers per pod; see [deployment](../deployment.md) and
+> `deploy/README.md` for present-day configuration.
+>
 > Use this file to get back up to speed on the Model Performance feature work after a
 > gap. It records what was built, the decisions made, the current open question, and
 > where to resume.
@@ -135,9 +140,10 @@ pre-call and post-call payloads):
   from accumulating `.inc/.dec` across possibly-divergent label tuples. Any stale
   series for a `model_id` is forced to 0.
 - **Negative is impossible**: the count is clamped `>= 0`.
-- **Works with 4 granian workers**: the deployment runs granian with
-  `--num_workers 4` and no `PROMETHEUS_MULTIPROC_DIR`, so each worker owns a process
-  local gauge; the ledger is per-process and matches that model.
+- **Works with 4 granian workers**: at the time of this session the deployment
+  ran granian with `--num_workers 4` (current deployment runs 8 workers per pod)
+  and no `PROMETHEUS_MULTIPROC_DIR`, so each worker owns a process local gauge;
+  the ledger is per-process and matches that model.
 
 ### Tests
 

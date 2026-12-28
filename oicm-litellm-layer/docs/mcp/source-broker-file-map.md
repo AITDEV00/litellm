@@ -10,7 +10,7 @@ Use this as the index when a later question starts from "where does X live". Gro
 | `oicm-litellm-layer/deploy/overlays/dev/kustomization.yaml` | dev assembly: shared unsuffixed, gateway suffixed `-dev`, own rustfs, own broker |
 | `oicm-litellm-layer/deploy/base/shared/kustomization.yaml` | hooks ConfigMap + redis password, deliberately unsuffixed so dev cannot diverge |
 | `oicm-litellm-layer/deploy/base/gateway/kustomization.yaml` | the per-environment gateway set |
-| `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml` | gateway Deployment, 2 replicas, node pin rationale |
+| `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml` | gateway Deployment, 6 replicas and 8 Granian workers per pod, node pin rationale |
 | `oicm-litellm-layer/deploy/base/gateway/proxy/service.yaml` | gateway Service |
 | `oicm-litellm-layer/deploy/base/gateway/config/litellm-config.yaml` | gateway config, includes the MCP SSE and catalog URL allow entries |
 | `oicm-litellm-layer/deploy/base/gateway/secrets/litellm-mcp-source-broker.yaml` | the `pepper` and `service-token` secret |
@@ -26,6 +26,9 @@ Use this as the index when a later question starts from "where does X live". Gro
 | `oicm-litellm-layer/deploy/prod/mcp-tunnel-ingress.yaml` | separate GRPC Ingress, `/grpctunnel.v1.TunnelService/` to worker 8093 |
 | `oicm-litellm-layer/deploy/dev/mcp-source-broker/*` | dev broker: same shape, no ingress, port-forward only |
 | `oicm-litellm-layer/deploy/prod/litellm-postgres-cluster.yaml` | the CNPG database both gateway and broker use |
+| `oicm-litellm-layer/deploy/prod/litellm-redis.yaml` | legacy prod Redis `litellm-redis`, kept as the rollback target |
+| `oicm-litellm-layer/deploy/prod/litellm-redis-cache.yaml` | dedicated prod response-cache StatefulSet and Service `litellm-redis-cache` (`volatile-lru`) |
+| `oicm-litellm-layer/deploy/prod/litellm-redis-coordination.yaml` | dedicated prod coordination StatefulSet and Service `litellm-redis-coordination` (`noeviction`) |
 | `oicm-litellm-layer/deploy/base/rustfs/rustfs.yaml` | object store on 9000 |
 
 ## Go side (`oicm-litellm-layer/mcp-source-link/`)

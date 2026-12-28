@@ -20,7 +20,8 @@ deploy/
 ├── overlays/
 │   ├── prod/      prod patches + separate rustfs-bootstrap overlay
 │   └── dev/       dev patches, nameSuffix: -dev, isolated shared copies
-├── prod/          objects applied OUTSIDE the overlay (discovery controller, postgres cluster)
+├── prod/          objects applied OUTSIDE the overlay (discovery controller, postgres
+│                  cluster, legacy/cache/coordination Redis, ingress, janitor, servicemonitor)
 ├── dev/           objects applied OUTSIDE the overlay (dev equivalents)
 ├── oicm/          OICM tenant provisioning (not part of the gateway rollout)
 └── rollback/      point-in-time snapshots with a restore script
@@ -151,25 +152,26 @@ when the model has no TPM configured.
 The release adds dedicated cache and coordination Redis StatefulSets/Services in
 namespace `redis` and leaves the existing `litellm-redis` StatefulSet untouched as
 the rollback target. The cache instance uses 32gb maxmemory, `volatile-lru`, a
-128Gi PVC, 48Gi memory limit, 2/8 CPU, `maxclients 32768`, and `tcp-backlog 4096`.
-The coordination instance uses 8gb maxmemory, `noeviction`, a 32Gi PVC, 16Gi
-memory limit, 2/4 CPU, and `maxclients 16384`; limiter and gauge keys cannot be
-evicted there. The prod gateway config points `cache_params` at
+128Gi PVC, requests 2 CPU / 8Gi and limits 8 CPU / 48Gi, `maxclients 32768`, and
+`tcp-backlog 4096`. The coordination instance uses 8gb maxmemory, `noeviction`, a
+32Gi PVC, requests 2 CPU / 4Gi and limits 4 CPU / 16Gi, and `maxclients 16384`;
+limiter and gauge keys cannot be evicted there. The prod gateway config points
+`cache_params` at
 `litellm-redis-cache.redis.svc.cluster.local` and `coordination_redis` at
 `litellm-redis-coordination.redis.svc.cluster.local`, reusing the existing Redis
 password secret. The Postgres manifest requests 2 CPU / 8Gi memory and limits
 8 CPU / 16Gi with `shared_buffers 4GB`, `effective_cache_size 12GB`, and
 `max_connections 500`. That static parameter waits for the planned restart and
 backup window and is not part of the gateway overlay. Live prod still reports
-`max_connections` 200 and the Redis ConfigMap reports `maxmemory 512mb`; the
-rollback package pins those live values, so reconcile the drift before any rollout
-that expects the committed values.
+`max_connections` 200 and the legacy `litellm-redis-config` ConfigMap reports
+`maxmemory 512mb`; the rollback package pins those live values, so reconcile the
+drift before any rollout that expects the committed values.
 
 Connection budget: `database_connection_pool_limit: 6` keeps each worker's
 Prisma pool to loopback PgBouncer at 6, or 48 client connections per eight-worker
 pod. PgBouncer's `max_db_connections=20` caps upstream connections to Postgres at
-20 per pod, so 6 pods use at most 120 and a maxSurge rollout of 7 pods uses at
-most 140, well under the 500 ceiling.
+20 per pod, so 6 pods use at most 120; a `maxSurge: 0` / `maxUnavailable: 1`
+rollout runs five pods and uses at most 100, well under the 500 ceiling.
 
 | Capacity item | Value |
 |---|---|
@@ -189,6 +191,21 @@ Each pod also runs the collector sidecar at request 500m / 1Gi, limit 1 / 2Gi.
 The production image, replica count, Redis config, and Postgres static parameter
 change require the guarded prod rollout and the user's explicit approval before
 they reach the cluster.
+
+Scheduling check (2026-12-28): `adeo-gpu-03` has 184000m CPU allocatable and
+141285m requested, including the dev pod at 8500m. Replacing the six old prod
+gateway pods (6000m combined) with six new pods (51000m across `litellm` and the
+collector) puts requests at 186285m if the dev pod stays, so the last prod pod
+would remain Pending. Scale the dev deployment to zero, or free at least 2285m
+of CPU requests on the node, before the prod rollout. Without dev the six new
+pods total 177785m request.
+
+For 4000 concurrent image requests, the six-pod gateway has 15360 in-flight
+admission slots, which covers 4000 client connections; the single-replica dev
+deployment has 3072 slots and is expected to reject the excess with 503. The
+`Qwen/Qwen4-35B-A3B-SUPER-HOT` model cap remains 64 across all replicas, so
+4000 simultaneous requests to that model admit at the gateway but receive 429
+beyond 64 unless backend capacity and the cap are raised deliberately.
 
 ### What the prod overlay manages (21 objects)
 
@@ -222,6 +239,9 @@ outside it, and each must be applied on its own path:
 | ------ | ---- | ----------- |
 | `Deployment/oicm-discovery-controller` | `deploy/prod/discovery-controller.yaml` | Modelled separately; image pinned by digest |
 | CNPG `Cluster/adeo-litellm-postgres` | `deploy/prod/litellm-postgres-cluster.yaml` | Database cluster lifecycle is separate from the app |
+| Legacy Redis `ConfigMap/litellm-redis-config`, `StatefulSet/litellm-redis`, `Service/litellm-redis` | `deploy/prod/litellm-redis.yaml` | Existing Redis stays the rollback target; resizing it is separate from the gateway overlay |
+| Redis cache `ConfigMap/litellm-redis-cache-config`, `StatefulSet/litellm-redis-cache`, `Service/litellm-redis-cache` | `deploy/prod/litellm-redis-cache.yaml` | Dedicated cache Redis is outside the gateway overlay |
+| Redis coordination `ConfigMap/litellm-redis-coordination-config`, `StatefulSet/litellm-redis-coordination`, `Service/litellm-redis-coordination` | `deploy/prod/litellm-redis-coordination.yaml` | Dedicated coordination Redis is outside the gateway overlay |
 | `Ingress/litellm-proxy` | not in this folder | Created separately; see "Ingress" below |
 | `Ingress/litellm-mcp-tunnel` | `deploy/prod/mcp-tunnel-ingress.yaml` | Separate object so its `GRPC` backend protocol does not apply to the gateway's Ingress |
 | CNPG-generated Secrets (`*-app`, `*-server`, `*-ca`, `*-superuser`, `*-replication`) | generated | Owned by the operator, never hand-edit |
@@ -243,6 +263,11 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 | controller | `oicm-discovery-controller:0.1.0-20261221-2cfe99e` | `sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c` |
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
 | mc | `minio/mc` | `sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd` |
+
+The prod overlay pins the prepared `jya0-v1.108.34-prod` gateway image above; it
+has not been rolled out. Live prod still runs
+`litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`
+until the rollout is explicitly approved.
 
 The base gateway deployment names the mutable dev channel tag `litellm-src:jya0-v1.108.34-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild
@@ -396,7 +421,7 @@ mirrors the prod shape from `deploy/overlays/dev/gateway/drain-token.yaml`.
 `Secret/litellm-mcp-source-broker`
 carries generated
 values the same way. `Secret/litellm-rustfs-credentials` is declared inside
-`deploy/base/rustfs/rustfs.yaml` and in `deploy/prod/litellm-redis.yaml`. All of
+`deploy/base/rustfs/rustfs.yaml`. All of
 that is a known, accepted debt for this private repo, not a pattern to extend. A
 rotated value must be changed in the file and applied, or live silently keeps the
 old one.
@@ -551,7 +576,8 @@ layers, pinned by exact set and exact value in
 
 `max_parallel_workers` is postmaster-context and stays absent from both
 manifests; `max_parallel_workers_per_gather` is the reloadable one. Dev values
-are sized for its 1 CPU / 2Gi limit (90Gi data, 5Gi WAL); prod is 8Gi / 1 CPU.
+are sized for its 1 CPU / 2Gi limit (90Gi data, 5Gi WAL); prod requests 2 CPU /
+8Gi with limits 8 CPU / 16Gi.
 These manifests are outside the overlay. Prod uses `primaryUpdateMethod: restart`,
 is single-instance, and has no CNPG backup recorded, so any static-baseline
 change (CPU limit, memory, connection, postmaster, logging, or WAL archive

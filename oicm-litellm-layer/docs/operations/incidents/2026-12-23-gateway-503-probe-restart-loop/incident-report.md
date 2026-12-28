@@ -1,9 +1,9 @@
 # 2026-12-23 gateway 503 outage, probe restart loop, and stability plan
 
-**Status:** OPEN — immediate probe fix applied to dev and prod; stability code is merged and refactored on branch `litellm_stability-perf-research` and validated on dev with the rebuilt image; prod image rebuild and rollout remain pending explicit approval. See sections 8.2 and 8.3.
+**Status:** OPEN (updated 2026-12-28) — immediate probe fix applied to dev and prod; stability and overload-hardening code is merged and validated on dev. The prepared prod overlay pins `litellm-src:jya0-v1.108.34-prod@sha256:9a03b6067c8476b7b386357af1307e0c1698f6f876d26584e306fcd31bb20ce3`; live prod still runs `jya0-v1.108.33-prod` until explicit approval and has not been rolled out. Canonical rollback is `deploy/rollback/prod-live-20261228/`. See sections 8.2 through 8.5 and the current reference in [deployment](../../deployment.md) / `deploy/README.md`.
 **Trust labels:** Dated deployment observation (2026-12-23) + Plan (historical sections 3 to 5, superseded by section 8).
-**Scope:** `adeo-litellm` gateway (`litellm-proxy`, 2 replicas, Granian 4 workers each) and its Postgres (`adeo-litellm-postgres-1`).
-**Constraint:** keep `litellm-proxy` at 2 replicas (both currently pinned to `adeo-gpu-03` by the Submariner/Cilium nodeSelector).
+**Scope (at incident time):** `adeo-litellm` gateway (`litellm-proxy`, 2 replicas, Granian 4 workers each) and its Postgres (`adeo-litellm-postgres-1`). Current base Deployment is 6 replicas all on `adeo-gpu-03` with 8 Granian workers per pod; dev runs 1 replica with 8 workers.
+**Constraint (at incident time; superseded):** keep `litellm-proxy` at 2 replicas (both pinned to `adeo-gpu-03` by the Submariner/Cilium nodeSelector). Current base uses `maxSurge: 0` / `maxUnavailable: 1` at 6 replicas.
 
 ---
 
@@ -336,6 +336,8 @@ The four pending prod migrations were proved against the production database as 
 
 ## 8.5 Gateway overload hardening (2026-12-27, prepared, prod on hold)
 
+> **Configuration status (2026-12-28).** The hardening values in this section were an intermediate 2026-12-27 draft (4 workers per pod, 32 in-flight per worker with no queue, Granian backlog 512 / backpressure 64, streaming response caching off, 128 Redis connections, 4 GB maxmemory). They are superseded by the final current configuration: 6 replicas x 8 Granian workers per pod, admission 320 in-flight per worker plus 64 queued / 2.0s timeout, Granian backlog 4096 / backpressure 512, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / `coordination_redis` `max_connections: 128`, and dedicated cache/coordination Redis in prod. The 2026-12-28 dev benchmark results below were measured on the intermediate build. See [deployment](../../deployment.md) and `deploy/README.md`.
+
 The 2026-12-27 restart capture showed the remaining prod failure mode was load, not the earlier probe bug. An unconfigured streaming key drove one vLLM model (`Qwen/Qwen4-35B-A3B-SUPER-HOT`) to 3,000 to 4,000 in-flight requests. Per-pod CPU saturated the 4-core limit, the event loop could not answer liveness, and kubelet killed every pod at the graceful shutdown limit. The load was amplified by per-stream response-cache deep copies and writes into a 512 MB Redis with `timeout 60` and frequent AOF rewrites, concurrent auth and budget lookups with no single-flight, and a Postgres connection budget that allowed 240 connections against 197 usable
 
 The hardening changes prepared in the tree are:
@@ -348,7 +350,7 @@ The hardening changes prepared in the tree are:
 - streaming hot-path changes that append response text into a parts list, avoid eager verbose string formatting, skip empty `post_call_rules`, and skip cache copies when caching is ineligible
 - a `litellm_cache_writes_skipped_total` counter labelled by skip reason (`streaming_disabled`, `max_response_bytes`), HTB post-call token-counter writes skipped for models with no configured TPM, and a deploy test that checks the prod connection budget stays under `max_connections`
 
-No prod manifest apply, image rollout, scaling, Redis or Postgres change, or DOCPARSE key restore was run. Prod remains on the `jya0-v1.108.33-prod` image with its current replica count until the user approves the rollout. The rebuilt image was deployed to dev and the streaming benchmark passed: 80 concurrent Qwen4 streams produced 64 HTTP 200, 14 HTTP 429 from the model cap, and 2 HTTP 503 from admission queue rejection, with zero liveness failures and a 331 ms max liveness time; `/metrics/` returned non-empty admission and cache-skip series, and the post-run pod used 558m CPU while Postgres stayed at 100 max connections behind its per-pod PgBouncer pool. Remaining pre-rollout work is applying the static Postgres `max_connections=500` change in a planned restart window, restoring the DOCPARSE key with explicit RPM, TPM, and concurrency limits, and waiting for the user to approve the prod rollout
+No prod manifest apply, image rollout, scaling, Redis or Postgres change, or DOCPARSE key restore was run. Prod remains on the `jya0-v1.108.33-prod` image and its pre-release shape until the user approves the rollout; the prepared prod overlay pins `jya0-v1.108.34-prod` with the current 6-replica / 8-worker base. The rebuilt intermediate image was deployed to dev and the streaming benchmark passed: 80 concurrent Qwen4 streams produced 64 HTTP 200, 14 HTTP 429 from the model cap, and 2 HTTP 503 from admission queue rejection, with zero liveness failures and a 331 ms max liveness time; `/metrics/` returned non-empty admission and cache-skip series, and the post-run pod used 558m CPU while Postgres stayed at 100 max connections behind its per-pod PgBouncer pool. Remaining pre-rollout work is applying the static Postgres `max_connections=500` change in a planned restart window, restoring the DOCPARSE key with explicit RPM, TPM, and concurrency limits, and waiting for the user to approve the prod rollout
 
 ## 9. Key references
 

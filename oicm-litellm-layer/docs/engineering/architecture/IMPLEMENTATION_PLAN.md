@@ -10,7 +10,11 @@
 > `docs/platform/components/patches.md`). The `mlops` namespace referenced below is now
 > `adeo-litellm`, and the config now lives at
 > `deploy/base/gateway/config/litellm-config.yaml`. For the current state, see
-> `docs/platform/components/` and `docs/structure.md`.
+> `docs/platform/components/` and `docs/structure.md`. Deployment details below such
+> as `redis-master` and the original replica counts describe the 2026-10-08 state,
+> not the current cluster shape; current Redis state is in
+> `deploy/prod/litellm-redis*.yaml` and the gateway deployment in
+> `deploy/base/gateway/proxy/deployment.yaml`.
 
 ## Executive Summary
 

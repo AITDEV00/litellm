@@ -1,10 +1,12 @@
 # Executive Summary: LiteLLM Gateway Performance
 
+> **Historical point-in-time benchmark (2026-07-07).** The configuration described as "current" below was the deployed state when these benchmarks ran and is preserved as measured. It is superseded by the 2026-12-28 deployment: 6 replicas x 8 Granian workers per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, 8 CPU / 24Gi request and 16 CPU / 64Gi limit, and dedicated cache/coordination Redis in prod. See [deployment](../deployment.md) and `deploy/README.md`.
+
 ## Overview
 
 The LiteLLM gateway has been optimized from a single-replica, single-worker uvicorn deployment to a production-ready configuration using Granian (Rust-backed ASGI server), horizontal scaling, and dedicated Redis. This document summarizes the performance improvements validated through benchmark testing.
 
-**Current production configuration:**
+**Configuration at measurement time (2026-07-07):**
 - 2 replicas across separate k8s nodes (topology-spread enforced)
 - 4 Granian workers per replica (8 total worker processes)
 - Dedicated Redis 7.4.3 with AOF persistence
@@ -157,7 +159,7 @@ The baseline could not serve any traffic at 300+ concurrent requests. The produc
 
 ## Production Readiness
 
-The current configuration meets the following production requirements:
+The configuration at measurement time met the following production requirements:
 
 **High availability.** Two replicas on separate nodes with a PodDisruptionBudget (minAvailable: 1) ensure the gateway survives pod failures, node maintenance, and rolling deployments. The RollingUpdate strategy (maxUnavailable: 0) guarantees zero-downtime deploys.
 

@@ -1,5 +1,13 @@
 # Dashboard Analytics Reads -> Prisma Engine Bloat -> OOMKills — Logic Map
 
+> **Historical sizing note (2026-12-28).** This map records live evidence from
+> 2026-09-15 and 2026-11-26, when the gateway ran 4 Granian workers per pod in a
+> 12Gi (later 16Gi) memory limit. The `deploy/base/gateway` references and
+> 4-worker sizing analysis below describe that dated shape; current base
+> deployment is 6 replicas x 8 workers per pod with 8 CPU / 24Gi requests and
+> 16 CPU / 64Gi limits. See [deployment](../deployment.md) and
+> `deploy/README.md`.
+>
 > **Technique**: [Logic Mapping](../../engineering/techniques/logic_mapping_technique.md) —
 > trace-through-before-you-build. Phase 1 (Trace) + Phase 2 (Test) complete;
 > live-verified against prod (`adeo-litellm`, 2026-09-15; recurrence
@@ -116,7 +124,7 @@ restart resets to ~6GiB baseline  -->  cycle repeats (~1 day period)
 | Table scale driving cost | `LiteLLM_SpendLogs` 57GB / 14.7M rows; `LiteLLM_DailyUserSpend` 34,442 rows; cardinality: 345 api_keys x 273 models x 11 providers x 9 endpoints | `live-data/07` |
 | Worst single statement size | Replay of full-range GROUPING SETS = 26,816 rows in ONE statement | `live-data/08` |
 | Entry-point traffic | nginx 24h: `/model/performance` 28, `/user/daily/activity/aggregated` 16, `/gateway/daily/activity` 16 + UI spend-logs views | `live-data/09` |
-| Deployment shape (4 workers, 12Gi) | `deploy/base/gateway` — `--num_workers 4`, limits 12Gi | `live-data/10` |
+| Deployment shape (4 workers, 12Gi; 2026-09-15 state) | then-current `deploy/base/gateway` — `--num_workers 4`, limits 12Gi (now 6 replicas x 8 workers, 16Gi/64Gi limits) | `live-data/10` |
 
 ## 3. The exact code sections at fault
 
@@ -127,7 +135,7 @@ restart resets to ~6GiB baseline  -->  cycle repeats (~1 day period)
 | 3 | `global_view_all_end_users` — unbounded DISTINCT over the raw 57GB table | `litellm/proxy/spend_tracking/spend_management_endpoints.py:3534-3562` | `SELECT DISTINCT end_user FROM "LiteLLM_SpendLogs"` with no date bound. avg 7.2s, max 60s per call. |
 | 4 | `_view_spend_logs` session enrichment — GROUP BY over raw SpendLogs **on every logs page load** | `spend_management_endpoints.py:4083-4106` (`_count_logs_per_session` call at :4062) | Ships per-session aggregates for every UI logs page; 1,235 calls already. **FIXED 2026-10-13** (`d0b68e2465`): enrichment now bounded to the listing date window so partition pruning applies — see [spend-logs-ui-enrichment-window-fix-LOGIC-MAP.md](spend-logs-ui-enrichment-window-fix-LOGIC-MAP.md). Surfaced as ~14s/page only after session-identity populated `session_id` on every row. |
 | 5 | `_get_heavy_query_prisma_client` — lazily created EXTRA engine, never terminated | `litellm/proxy/model_metrics_endpoints/model_performance_endpoints.py:42-87`, used at :687/:872 for windows >= 14d | A dedicated `PrismaClient(timeout=600)` = a second engine subprocess per worker that also ratchets and is never recycled. |
-| 6 | Deployment shape: 4 workers x 1 cgroup | `oicm-litellm-layer/deploy/base/gateway` | 4 engines + 4 python heaps in one 12Gi cgroup; official floor is 4Gi **per worker** (16Gi for 4). The analytics engine's ratchet has no headroom. |
+| 6 | Deployment shape: 4 workers x 1 cgroup (2026-09-15 state) | `oicm-litellm-layer/deploy/base/gateway` | 4 engines + 4 python heaps in one 12Gi cgroup; official floor is 4Gi **per worker** (16Gi for 4). The analytics engine's ratchet had no headroom. Current base is 8 workers per pod, 8 CPU / 24Gi request and 16 CPU / 64Gi limit. |
 
 ## 4. Why it is NOT the earlier hypotheses
 
@@ -153,9 +161,10 @@ restart resets to ~6GiB baseline  -->  cycle repeats (~1 day period)
 3. **Fix the engine allocator's arena behavior** (section 3.6): upstream
    Prisma issue territory — `MALLOC_ARENA_MAX` / allocator tuning for the
    engine subprocess, or an engine restart policy tied to RSS.
-4. **Sizing truth** (section 3.6): 12Gi for 4 workers is below the documented
-   4Gi/worker floor even before analytics reads; whatever else changes, the
-   cgroup shape must match the official floor or the worker count must drop.
+4. **Sizing truth** (section 3.6): in the dated 4-worker shape, 12Gi was below
+   the documented 4Gi/worker floor even before analytics reads; whatever else
+   changes, the cgroup shape must match the official floor or the worker count
+   must drop.
 
 ## 6. Open questions the map does not yet answer
 

@@ -1,5 +1,7 @@
 # LiteLLM Gateway: Before + After Correct Configuration
 
+> **Historical point-in-time benchmark (2026-07-07).** The configuration labelled "current" below was the deployed state on that date (2 replicas with 4 Granian workers each, dedicated Redis). It is superseded by the 2026-12-28 deployment: 6 replicas x 8 Granian workers per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, and dedicated cache/coordination Redis in prod. See [deployment](../deployment.md) and `deploy/README.md`. Measurements below are preserved as taken.
+
 Date: 2026-07-07
 
 Environment: litellm v1.89.3 on k8s (OICM cluster), `adeo-litellm` namespace (named `mlops` at the time)
@@ -12,9 +14,9 @@ All benchmarks run from inside a litellm-proxy pod using httpx async client with
 
 ## Executive Summary
 
-The LiteLLM gateway went through four configuration phases. The original deployment (uvicorn 1-worker, no Redis) added 54ms of overhead per request at low concurrency and collapsed under load. The current production configuration (Granian 4-worker, 2 replicas, dedicated Redis with AOF persistence and spend buffering) eliminates overhead at low concurrency and handles realistic production traffic well.
+The LiteLLM gateway went through four configuration phases. The original deployment (uvicorn 1-worker, no Redis) added 54ms of overhead per request at low concurrency and collapsed under load. The configuration at measurement time (Granian 4-worker, 2 replicas, dedicated Redis with AOF persistence and spend buffering) eliminated overhead at low concurrency and handled realistic production traffic well.
 
-At c=200 (the peak concurrency expected for 1000 active users), the current 2-replica setup achieves 69.3 rps with p50 latency 35.6% lower than direct vLLM. The gateway adds measurable overhead only at c=500+ (sustained burst traffic), where it still delivers 49.0 rps with 75.5% p50 overhead. For context, 1000 concurrent users generating requests at human interaction speed produce a realistic peak concurrency of 50-100, not 500. The current configuration handles that range with near-zero overhead.
+At c=200 (the peak concurrency expected for 1000 active users), the 2-replica setup at measurement time achieved 69.3 rps with p50 latency 35.6% lower than direct vLLM. The gateway added measurable overhead only at c=500+ (sustained burst traffic), where it still delivered 49.0 rps with 75.5% p50 overhead. For context, 1000 concurrent users generating requests at human interaction speed produce a realistic peak concurrency of 50-100, not 500. That configuration handled that range with near-zero overhead.
 
 The key technical finding is that litellm issues 29 Redis commands per request across 5 code paths, and the rate limiter's post-call logging hook (`async_log_success_event`) does 6+ of those without `local_only=True`, causing unnecessary Redis round-trips. Scaling to 2 replicas distributes this event loop contention across two independent worker pools (8 total Granian workers), which is why the 2-replica setup outperforms 1-replica at every concurrency level.
 
@@ -27,7 +29,7 @@ The key technical finding is that litellm issues 29 Redis commands per request a
 | Before | uvicorn | 1 | 1 | none | n/a | n/a | 2026-07-07 |
 | After (Granian) | Granian | 1 | 4 | shared | no | no | 2026-07-07 |
 | After (dedicated Redis) | Granian | 1 | 4 | dedicated | no | no | 2026-07-07 |
-| **Current (2 replicas)** | **Granian** | **2** | **4 each (8 total)** | **dedicated** | **yes** | **yes** | **2026-07-07** |
+| **At measurement (2 replicas)** | **Granian** | **2** | **4 each (8 total)** | **dedicated** | **yes** | **yes** | **2026-07-07** |
 
 ---
 
@@ -78,10 +80,10 @@ No Redis, no cache, 1 Python process with 1 event loop and 1 GIL. The uvicorn h1
 
 ---
 
-## After: Current Configuration (Granian 4-worker, 2 replicas, dedicated Redis)
+## After: Configuration at Measurement Time (Granian 4-worker, 2 replicas, dedicated Redis)
 
 ```yaml
-# deploy/base/gateway (current)
+# deploy/base/gateway (state at 2026-07-07)
 spec:
   replicas: 2
   strategy:
@@ -126,7 +128,7 @@ spec:
 ```
 
 ```yaml
-# config.yaml (current)
+# config.yaml (state at 2026-07-07)
 litellm_settings:
   store_model_in_db: true
   cache: true
@@ -141,7 +143,7 @@ general_settings:
 ```
 
 ```yaml
-# deploy/prod/litellm-redis.yaml (current)
+# deploy/prod/litellm-redis.yaml (state at 2026-07-07)
 # Dedicated Redis 7.4.3 StatefulSet in redis namespace
 # Key config: dir /data, appendonly yes, appendfsync everysec,
 #   maxmemory 512mb, io-threads 4, timeout 60
@@ -239,7 +241,7 @@ This last scenario is unrealistic for human-driven traffic but can happen with a
 | Heavy usage (power users) | 1000 | 1 req / 5s / user | 2s | ~400 |
 | Extreme burst (all at once) | 1000 | 1 req simultaneously | n/a | ~1000 |
 
-### How the current configuration handles these
+### How the configuration at measurement time handled these
 
 | Scenario | Peak Concurrency | Gateway Overhead | Gateway RPS | Verdict |
 |----------|:---------------:|:----------------:|:-----------:|---------|
@@ -248,13 +250,13 @@ This last scenario is unrealistic for human-driven traffic but can happen with a
 | Heavy usage | ~400 | between -35.6% and +75.5% | ~60 | Handles well, slight overhead |
 | Extreme burst | ~1000 | +33.4% | 42.0 | Handles, degraded but functional |
 
-The current 2-replica configuration comfortably handles all realistic traffic patterns for 1000 users. The gateway adds zero overhead in the normal-to-heavy range (c=50-200) and only shows degradation under sustained extreme burst (c=500+), which is not a realistic human-driven traffic pattern.
+The 2-replica configuration at measurement time comfortably handled all realistic traffic patterns for 1000 users. The gateway added zero overhead in the normal-to-heavy range (c=50-200) and only showed degradation under sustained extreme burst (c=500+), which is not a realistic human-driven traffic pattern.
 
 ### Impact of the changes on this number
 
 The original configuration (uvicorn 1-worker, no Redis) could handle c=10 with 78ms overhead. At c=50+ it would have collapsed. For 1000 users with normal chat patterns (peak concurrency ~100), it would have added significant latency and likely become a bottleneck.
 
-The current configuration (Granian 4-worker, 2 replicas, dedicated Redis) handles c=200 with negative overhead (faster than direct). The practical concurrency limit before degradation is c=500, which corresponds to 1000 users in heavy usage mode. Scaling to 3-4 replicas would push this to c=1000 (extreme burst territory) if needed in the future.
+The configuration at measurement time (Granian 4-worker, 2 replicas, dedicated Redis) handled c=200 with negative overhead (faster than direct). The practical concurrency limit before degradation was c=500, which corresponds to 1000 users in heavy usage mode. Scaling to 3-4 replicas would push this to c=1000 (extreme burst territory) if needed in the future.
 
 ---
 
@@ -341,9 +343,9 @@ With `use_redis_transaction_buffer: true`, spend updates are buffered in Redis b
 
 ## Recommendations
 
-### Current state: production-ready
+### State at measurement time: production-ready
 
-The 2-replica Granian 4-worker configuration with dedicated Redis handles all realistic traffic patterns for 1000 users. No immediate changes needed.
+The 2-replica Granian 4-worker configuration with dedicated Redis handled all realistic traffic patterns for 1000 users at measurement time. No immediate changes were needed then.
 
 ### If traffic grows beyond 1000 users
 
@@ -358,5 +360,5 @@ The 2-replica Granian 4-worker configuration with dedicated Redis handles all re
 
 ### If Redis becomes a single point of failure
 
-- The current Redis is a single StatefulSet replica. If it goes down, the proxy falls back to in-memory cache (auth lookups hit the DB, rate limits become per-worker). The proxy does not crash, but DB load increases.
+- At measurement time Redis was a single StatefulSet replica. If it goes down, the proxy falls back to in-memory cache (auth lookups hit the DB, rate limits become per-worker). The proxy does not crash, but DB load increases.
 - For production HA, consider adding a Redis replica with Sentinel, or switching to a managed Redis service.
