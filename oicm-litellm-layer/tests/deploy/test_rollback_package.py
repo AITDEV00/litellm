@@ -19,12 +19,20 @@ import yaml
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _SCRIPT: Final = _LAYER_ROOT / "scripts" / "generate_rollback_package.py"
-_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261221"
+_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261228"
+_HISTORICAL_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261221"
 
 spec: Final = importlib.util.spec_from_file_location("generate_rollback_package", _SCRIPT)
 grm = importlib.util.module_from_spec(spec)
 sys.modules["generate_rollback_package"] = grm
 spec.loader.exec_module(grm)
+
+
+def _identities(package: Path) -> set[tuple[str, str, str]]:
+    return {
+        (doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace", ""))
+        for _, doc in grm.load_package(package)
+    }
 
 
 def _deployment(name: str, image: str) -> dict:
@@ -66,6 +74,8 @@ class TestCaptureList:
             ("deployment", "litellm-mcp-broker"),
             ("statefulset", "rustfs"),
             ("statefulset", "litellm-redis"),
+            ("configmap", "litellm-redis-config"),
+            ("cluster", "adeo-litellm-postgres"),
         ):
             assert required in keys, f"{required} missing from the rollback capture"
 
@@ -80,6 +90,8 @@ class TestCaptureList:
         assert entries[("networkpolicy", "allow-all-from-adeo-litellm")] == "adeo"
         assert entries[("statefulset", "litellm-redis")] == "redis"
         assert entries[("service", "litellm-redis")] == "redis"
+        assert entries[("configmap", "litellm-redis-config")] == "redis"
+        assert entries[("cluster", "adeo-litellm-postgres")] == "adeo-litellm"
 
     def test_janitor_objects_are_captured(self) -> None:
         keys: Final = {(plural, name) for plural, name, _ in grm.CAPTURED}
@@ -128,6 +140,65 @@ class TestSanitization:
             "data": {"general_settings": "kept"},
         }
         assert grm._sanitize(doc, credential_stub=False)["data"] == {"general_settings": "kept"}
+
+    def test_redis_configmap_keeps_redis_conf_without_metadata_noise(self) -> None:
+        doc = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "litellm-redis-config",
+                "namespace": "redis",
+                "annotations": {"kubectl.kubernetes.io/last-applied-configuration": "{}"},
+                "resourceVersion": "12",
+            },
+            "data": {"redis.conf": "maxmemory 512mb\n"},
+        }
+        sanitized = grm._sanitize(doc, credential_stub=False)
+        assert sanitized["data"] == {"redis.conf": "maxmemory 512mb\n"}
+        assert "annotations" not in sanitized["metadata"]
+        assert "resourceVersion" not in sanitized["metadata"]
+
+    def test_sanitize_cnpg_cluster_strips_status_managed_fields_annotations_and_secret_refs(self) -> None:
+        doc = {
+            "apiVersion": "postgresql.cnpg.io/v1",
+            "kind": "Cluster",
+            "metadata": {
+                "name": "adeo-litellm-postgres",
+                "namespace": "adeo-litellm",
+                "managedFields": [{"manager": "helm"}],
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{}",
+                    "cnpg.io/cluster": "runtime",
+                },
+            },
+            "spec": {
+                "instances": 1,
+                "postgresql": {"parameters": {"max_connections": "200"}},
+            },
+            "status": {
+                "phase": "Cluster in healthy state",
+                "secretsResourceVersion": {"applicationSecretVersion": "1"},
+                "certificates": {"serverTLSSecret": "adeo-litellm-postgres-server"},
+            },
+        }
+        sanitized = grm._sanitize(doc, credential_stub=False)
+        assert "status" not in sanitized
+        assert "managedFields" not in sanitized["metadata"]
+        assert "annotations" not in sanitized["metadata"]
+        assert sanitized["spec"] == {
+            "instances": 1,
+            "postgresql": {"parameters": {"max_connections": "200"}},
+        }
+        dumped: Final = yaml.safe_dump(sanitized)
+        assert "secretsResourceVersion" not in dumped
+        assert "adeo-litellm-postgres-server" not in dumped
+        assert "password" not in dumped
+
+    def test_sanitize_does_not_mutate_the_captured_document(self) -> None:
+        doc = _deployment("litellm-proxy", "img:1")
+        doc["status"] = {"readyReplicas": 1}
+        grm._sanitize(doc, credential_stub=False)
+        assert doc["status"] == {"readyReplicas": 1}
 
 
 class TestImageSelection:
@@ -191,6 +262,7 @@ class TestPackageShape:
             "credentials.txt",
             "required-objects.txt",
             "expected-images.txt",
+            "release-created.txt",
             "manifest.json",
             "rollback.sh",
         ):
@@ -199,8 +271,34 @@ class TestPackageShape:
     def test_manifest_records_provenance_and_context(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
         assert manifest["expected_context"] == grm.EXPECTED_CONTEXT
-        assert manifest["release_preceding"] == "jya0-v1.108.33"
+        assert manifest["release_preceding"] == "jya0-v1.108.33-prod"
+        assert manifest["baseline_gateway_tag"] == "jya0-v1.108.33-prod"
         assert manifest["captured_at_utc"]
+
+    def test_release_created_redis_objects_are_listed_but_not_apply_inputs(self) -> None:
+        listed: Final = {line for line in (_PACKAGE / "release-created.txt").read_text().splitlines() if line.strip()}
+        apply_names: Final = {p.name for p in grm.apply_inputs(_PACKAGE)}
+        assert "release-created.txt" not in apply_names
+        expected: Final = {
+            f"{obj.kind}|{obj.name}|{obj.namespace}" for obj in grm.release_created_objects()
+        }
+        assert listed == expected
+        manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
+        manifest_objects: Final = {
+            f"{entry['kind']}|{entry['name']}|{entry['namespace']}"
+            for entry in manifest["release_created_post_release"]
+        }
+        assert manifest_objects == expected
+
+    def test_captured_apply_set_includes_cnpg_cluster_and_redis_configmap(self) -> None:
+        identities: Final = _identities(_PACKAGE)
+        assert ("Cluster", "adeo-litellm-postgres", "adeo-litellm") in identities
+        assert ("ConfigMap", "litellm-redis-config", "redis") in identities
+
+    def test_release_created_objects_are_absent_from_the_pre_release_package(self) -> None:
+        identities: Final = _identities(_PACKAGE)
+        for obj in grm.release_created_objects():
+            assert (obj.kind, obj.name, obj.namespace) not in identities
 
     def test_manifest_credentials_are_identity_and_keys_only(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
@@ -251,9 +349,14 @@ class TestCredentialSpecs:
 
     def test_db_credentials_requires_the_assembled_url(self) -> None:
         """The committed Secret carries DATABASE_URL, not a username/password pair."""
-        specs: Final = {spec_entry.name: spec_entry for spec_entry in grm.CREDENTIAL_SETS}
-        assert specs["litellm-db-credentials"].required_keys == ("DATABASE_URL",)
+        specs: Final = {(spec_entry.name, spec_entry.namespace): spec_entry for spec_entry in grm.CREDENTIAL_SETS}
+        assert specs[("litellm-db-credentials", "adeo-litellm")].required_keys == ("DATABASE_URL",)
 
     def test_broker_credential_requires_both_pepper_and_token(self) -> None:
-        specs: Final = {spec_entry.name: spec_entry for spec_entry in grm.CREDENTIAL_SETS}
-        assert set(specs["litellm-mcp-source-broker"].required_keys) == {"pepper", "service-token"}
+        specs: Final = {(spec_entry.name, spec_entry.namespace): spec_entry for spec_entry in grm.CREDENTIAL_SETS}
+        assert set(specs[("litellm-mcp-source-broker", "adeo-litellm")].required_keys) == {"pepper", "service-token"}
+
+    def test_redis_namespace_password_secret_is_preserve_only(self) -> None:
+        specs: Final = {(spec_entry.name, spec_entry.namespace): spec_entry for spec_entry in grm.CREDENTIAL_SETS}
+        assert specs[("litellm-redis-password", "redis")].required_keys == ("password",)
+        assert specs[("litellm-redis-password", "adeo-litellm")].required_keys == ("password",)

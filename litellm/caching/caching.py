@@ -66,6 +66,10 @@ class _CacheWriteSkipCounter(Protocol):
     def labels(self, reason: str) -> _CacheWriteSkipCounterChild: ...
 
 
+class _BytesHasher(Protocol):
+    def update(self, data: bytes, /) -> None: ...
+
+
 @lru_cache(maxsize=1)
 def _cache_write_skip_counter() -> _CacheWriteSkipCounter | None:
     try:
@@ -80,11 +84,112 @@ def _cache_write_skip_counter() -> _CacheWriteSkipCounter | None:
         return None
 
 
+def response_payload_lower_bound_bytes(result: object) -> int:
+    total: int = 0
+    if isinstance(result, litellm.ModelResponse):
+        for choice in result.choices:
+            message = getattr(choice, "message", None)
+            content = getattr(message, "content", None)
+            if isinstance(content, str):
+                total += len(content.encode("utf-8"))
+            for tool_call in getattr(message, "tool_calls", None) or ():
+                function = getattr(tool_call, "function", None)
+                arguments = getattr(function, "arguments", None)
+                if isinstance(arguments, str):
+                    total += len(arguments.encode("utf-8"))
+        return total
+    result_mapping: Final = as_str_mapping(result)
+    if result_mapping is not None:
+        events: Final = result_mapping.get(CACHED_STREAM_EVENTS_KEY)
+        if isinstance(events, (list, tuple)):
+            for event in events:
+                if isinstance(event, str):
+                    total += len(event.encode("utf-8"))
+                elif isinstance(event, (bytes, bytearray)):
+                    total += len(event)
+            return total
+    return 0
+
+
 def record_cache_write_skip(reason: Literal["streaming_disabled", "max_response_bytes"]) -> None:
     counter: Final = _cache_write_skip_counter()
     if counter is None:
         return
     counter.labels(reason=reason).inc()
+
+
+def _update_hasher_with_string_repr(hasher: _BytesHasher, value: str) -> None:
+    quote: Final = "'" if "'" not in value or '"' in value else '"'
+    hasher.update(quote.encode("ascii"))
+    if value.isascii() and value.isprintable() and quote not in value and "\\" not in value:
+        for offset in range(0, len(value), 8192):
+            hasher.update(value[offset : offset + 8192].encode("ascii"))
+    else:
+        for char in value:
+            codepoint = ord(char)
+            if char in ("\\", quote):
+                hasher.update(b"\\")
+                hasher.update(char.encode("utf-8"))
+            elif char == "\n":
+                hasher.update(b"\\n")
+            elif char == "\r":
+                hasher.update(b"\\r")
+            elif char == "\t":
+                hasher.update(b"\\t")
+            elif codepoint < 0x20 or codepoint == 0x7F:
+                hasher.update(f"\\x{codepoint:02x}".encode("ascii"))
+            elif not char.isprintable():
+                if codepoint < 0x100:
+                    hasher.update(f"\\x{codepoint:02x}".encode("ascii"))
+                elif codepoint < 0x10000:
+                    hasher.update(f"\\u{codepoint:04x}".encode("ascii"))
+                else:
+                    hasher.update(f"\\U{codepoint:08x}".encode("ascii"))
+            else:
+                hasher.update(char.encode("utf-8"))
+    hasher.update(quote.encode("ascii"))
+
+
+def _update_hasher_with_python_repr(hasher: _BytesHasher, value: object) -> None:
+    if isinstance(value, str):
+        _update_hasher_with_string_repr(hasher, value)
+    elif isinstance(value, list):
+        hasher.update(b"[")
+        for index, item in enumerate(value):
+            if index:
+                hasher.update(b", ")
+            _update_hasher_with_python_repr(hasher, item)
+        hasher.update(b"]")
+    elif isinstance(value, tuple):
+        hasher.update(b"(")
+        for index, item in enumerate(value):
+            if index:
+                hasher.update(b", ")
+            _update_hasher_with_python_repr(hasher, item)
+        if len(value) == 1:
+            hasher.update(b",")
+        hasher.update(b")")
+    elif isinstance(value, dict):
+        hasher.update(b"{")
+        for index, (key, item) in enumerate(value.items()):
+            if index:
+                hasher.update(b", ")
+            _update_hasher_with_python_repr(hasher, key)
+            hasher.update(b": ")
+            _update_hasher_with_python_repr(hasher, item)
+        hasher.update(b"}")
+    else:
+        hasher.update(str(value).encode("utf-8"))
+
+
+def _update_hasher_with_param_material(hasher: _BytesHasher, param: str, value: object) -> None:
+    hasher.update(param.encode("utf-8"))
+    hasher.update(b": ")
+    if isinstance(value, str):
+        for offset in range(0, len(value), 8192):
+            hasher.update(value[offset : offset + 8192].encode("utf-8"))
+    else:
+        _update_hasher_with_python_repr(hasher, value)
 
 
 def _extra_body_cache_material(kwargs: Mapping[str, object]) -> str:
@@ -476,8 +581,10 @@ class Cache:
         Returns:
             str: The cache key generated from the arguments, or None if no cache key could be generated.
         """
-        cache_key = ""
-        # verbose_logger.debug("\nGetting Cache key. Kwargs: %s", kwargs)
+        # Hash each cache-key material piece directly into SHA-256 instead of
+        # concatenating every param (including large messages/base64) into one string.
+        hasher: Final = hashlib.sha256()
+        source_material_length = 0
 
         preset_cache_key: Final = self.get_preset_cache_key_from_kwargs(**kwargs)
         if preset_cache_key is not None:
@@ -491,32 +598,42 @@ class Cache:
             if param in scope_excluded_params:
                 continue
             if param in combined_kwargs or param in _ALWAYS_KEYED_PROVIDER_PARAMS:
-                param_value: str | None = self._get_param_value(param, kwargs)
+                param_value: object = self._get_param_value(param, kwargs)
                 if param in _ALWAYS_KEYED_PROVIDER_PARAMS and not param_value:
                     continue
                 if param_value is not None:
-                    cache_key += f"{param}: {param_value}"
+                    _update_hasher_with_param_material(hasher, param, param_value)
+                    source_material_length += len(param) + 2 + (len(param_value) if isinstance(param_value, str) else 0)
             elif not is_litellm_owned_kwarg(param):
                 if litellm.enable_caching_on_provider_specific_optional_params is True:  # feature flagged for now
-                    if kwargs[param] is None:
+                    optional_value = kwargs[param]
+                    if optional_value is None:
                         continue  # ignore None params
-                    cache_key += f"{param}: {kwargs[param]}"
+                    _update_hasher_with_param_material(hasher, param, optional_value)
+                    source_material_length += (
+                        len(param) + 2 + (len(optional_value) if isinstance(optional_value, str) else 0)
+                    )
 
         if is_semantic_cache:
-            cache_key += self._get_semantic_cache_tenant_scope(kwargs)
+            tenant_scope: Final = self._get_semantic_cache_tenant_scope(kwargs)
+            hasher.update(tenant_scope.encode("utf-8"))
+            source_material_length += len(tenant_scope)
 
         reasoning_summary: Final = peek_reasoning_summary_aliases(kwargs)
         reasoning_summary_material: Final = (
             "" if reasoning_summary is None else f"reasoning_summary: {reasoning_summary}"
         )
-        hashed_cache_key = Cache._get_hashed_cache_key(
-            cache_key + _extra_body_cache_material(kwargs) + reasoning_summary_material
-        )
-        hashed_cache_key = self.scoped_cache_key(self._add_namespace_to_cache_key(hashed_cache_key, **kwargs), kwargs)
+        extra_body_material: Final = _extra_body_cache_material(kwargs)
+        hasher.update(extra_body_material.encode("utf-8"))
+        hasher.update(reasoning_summary_material.encode("utf-8"))
+        source_material_length += len(extra_body_material) + len(reasoning_summary_material)
+        digest: Final = hasher.hexdigest()
+        verbose_logger.debug("Hashed cache key (SHA-256): %s", digest)
+        hashed_cache_key: Final = self.scoped_cache_key(self._add_namespace_to_cache_key(digest, **kwargs), kwargs)
         verbose_logger.debug(
             "\nCreated cache key: %s (source material length: %d)",
             hashed_cache_key,
-            len(cache_key),
+            source_material_length,
         )
         # Remove preset_cache_key from kwargs to avoid "got multiple values" TypeError
         # when kwargs already contains preset_cache_key from upstream callers
@@ -829,7 +946,17 @@ class Cache:
             return len(response.encode("utf-8")) > limit
         if isinstance(response, (bytes, bytearray)):
             return len(response) > limit
+        if isinstance(response, (Mapping, list, tuple)):
+            try:
+                serialized: Final = json.dumps(response)
+            except (TypeError, ValueError):
+                return False
+            return len(serialized.encode("utf-8")) > limit
         return False
+
+    def _exceeds_max_response_bytes_before_serialization(self, result: object) -> bool:
+        limit: Final = self.max_response_bytes
+        return limit is not None and response_payload_lower_bound_bytes(result) > limit
 
     def add_cache(self, result, **kwargs):
         """
@@ -844,6 +971,10 @@ class Cache:
         """
         try:
             if self.should_use_cache(**kwargs) is not True:
+                return
+            if self._exceeds_max_response_bytes_before_serialization(result):
+                record_cache_write_skip("max_response_bytes")
+                verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
                 return
             with response_cache_phase("set"):
                 cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
@@ -869,6 +1000,10 @@ class Cache:
         """
         try:
             if self.should_use_cache(**kwargs) is not True:
+                return
+            if self._exceeds_max_response_bytes_before_serialization(result):
+                record_cache_write_skip("max_response_bytes")
+                verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
                 return
             with response_cache_phase("set"):
                 if self.type == "redis" and self.redis_flush_size is not None:
@@ -1106,6 +1241,10 @@ class Cache:
         return False
 
     async def batch_cache_write(self, result, **kwargs):
+        if self._exceeds_max_response_bytes_before_serialization(result):
+            record_cache_write_skip("max_response_bytes")
+            verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+            return
         cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
         cached_mapping: Final = cast(Mapping[str, object], cached_data)  # cast-ok: untyped cache payload
         if self._exceeds_max_response_bytes(cached_data=cached_mapping):

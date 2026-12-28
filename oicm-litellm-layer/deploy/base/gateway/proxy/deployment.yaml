@@ -38,8 +38,11 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+      # Six pods is the hard maximum on adeo-gpu-03; a surge pod would breach it.
+      # One unavailable pod leaves 5 x 8 x 320 = 12,800 admission slots, above the
+      # 10,000 target.
+      maxUnavailable: 1
+      maxSurge: 0
   selector:
     matchLabels:
       app: litellm-proxy
@@ -128,6 +131,11 @@ spec:
                   key: password
             - name: REDIS_CONNECTION_POOL_TIMEOUT
               value: "10"
+            # 8 workers x 320 per-host / 640 total outbound provider connections.
+            - name: AIOHTTP_CONNECTOR_LIMIT_PER_HOST
+              value: "320"
+            - name: AIOHTTP_CONNECTOR_LIMIT
+              value: "640"
             - name: PROMETHEUS_METRICS_PORT
               value: "4001"
             - name: DRAIN_ENDPOINT_TOKEN
@@ -200,7 +208,7 @@ spec:
             - "4000"
             - "--run_granian"
             - "--num_workers"
-            - "4"
+            - "8"
             # Recycle each granian worker after 12h. Anything that only
             # ratchets per process (prisma engine high-water marks, arena
             # fragmentation) is reclaimed on recycle instead of accumulating
@@ -208,9 +216,10 @@ spec:
             - "--granian_workers_lifetime"
             - "43200"
             - "--granian_backlog"
-            - "512"
+            - "4096"
+            # Backpressure must exceed admission in-flight + queue (320 + 64).
             - "--granian_backpressure"
-            - "64"
+            - "512"
             - "--use_v2_migration_resolver"
           lifecycle:
             preStop:
@@ -431,6 +440,15 @@ spec:
               readOnly: true
             - name: drain-state
               mountPath: /tmp/litellm-drain
+          # Multi-worker Prisma startup can exceed the 60s liveness delay; the
+          # startup probe allows up to 5 minutes before liveness takes over.
+          startupProbe:
+            httpGet:
+              path: /health/liveliness
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
           # Probes must tolerate event-loop stalls >1s. Under streaming load a
           # 1s probe timeout caused a liveness-kill loop and 503 outages
           # (2026-12-23). 5s x 5 failures gives ~75s of tolerance before restart.
@@ -451,17 +469,15 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 5
           resources:
+            # 8 CPU matches the 8 worker loops; 24Gi covers baseline plus state.
             requests:
-              cpu: "500m"
-              memory: 2Gi
+              cpu: "8"
+              memory: 24Gi
+            # 64Gi covers transient one-copy 16MiB request work and allocator
+            # headroom without OOM.
             limits:
-              cpu: "4"
-              # 16Gi (was 12Gi): 4 granian workers hold ~2.5GB each + master +
-              # non-Python overhead = ~11-12GB steady state, right at the old
-              # 12Gi limit. Any transient spike (GC pause, retry burst to dead
-              # backends) OOMKilled the pod (11 restarts in 2 days). 16Gi gives
-              # ~4Gi headroom while the dead-backend churn is addressed.
-              memory: 16Gi
+              cpu: "16"
+              memory: 64Gi
       volumes:
         - name: config
           configMap:

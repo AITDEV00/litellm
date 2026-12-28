@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Final
 
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
-from litellm.proxy.db.db_url_settings import DatabaseURLSettings
+from litellm.proxy.db.db_url_settings import DatabaseURLSettings, apply_connection_limit
 from litellm.proxy.db.pgbouncer import (
     PgBouncerError,
     PgBouncerSettings,
@@ -49,6 +49,7 @@ from litellm.proxy.spend_tracking.spend_event_producer import (
 )
 
 MAX_EVENT_BYTES: Final = 64 * 1024 * 1024
+COLLECTOR_DATABASE_CONNECTION_LIMIT: Final = 4
 
 
 class SpendEventConsumer:
@@ -194,20 +195,42 @@ def pod_pgbouncer_database_url(
     return pooled_database_url(upstream_url, pgbouncer)
 
 
+def configure_collector_database_url(
+    database: DatabaseURLSettings,
+    pgbouncer: PgBouncerSettings,
+    *,
+    token_auth: bool,
+) -> PgBouncerError | None:
+    """Assemble the collector's DATABASE_URL with its explicit connection limit.
+
+    Runs the shared `DatabaseURLSettings` assembly (token mint or discrete fields),
+    adds `connection_limit=4`, then keeps the pod-PgBouncer routing: under PgBouncer
+    off or token auth the direct URL carries the limit itself.
+    """
+    database.apply_to_env()
+    pooled: Final = pod_pgbouncer_database_url(pgbouncer, os.environ, token_auth=token_auth)
+    if isinstance(pooled, PgBouncerError):
+        return pooled
+    if pooled is not None:
+        export_pooled_database_url(apply_connection_limit(pooled, COLLECTOR_DATABASE_CONNECTION_LIMIT))
+        return None
+    direct_url: Final = os.environ.get("DATABASE_URL")
+    if direct_url is not None:
+        os.environ["DATABASE_URL"] = apply_connection_limit(direct_url, COLLECTOR_DATABASE_CONNECTION_LIMIT)
+    return None
+
+
 def main(argv: Sequence[str]) -> None:
     os.environ.setdefault("LITELLM_JOB_ROLE", COLLECTOR_JOB_ROLE)
     apply_log_level(os.environ.get("LITELLM_LOG"))
     database: Final = DatabaseURLSettings.from_env()
-    database.apply_to_env()
-    pooled: Final = pod_pgbouncer_database_url(
+    failed: Final = configure_collector_database_url(
+        database,
         PgBouncerSettings(),
-        os.environ,
         token_auth=database.iam_token_db_auth or database.azure_postgresql_auth,
     )
-    if isinstance(pooled, PgBouncerError):
-        sys.exit(f"LiteLLM collector: cannot use the pod's pgbouncer: {pooled.reason}")
-    if pooled is not None:
-        export_pooled_database_url(pooled)
+    if failed is not None:
+        sys.exit(f"LiteLLM collector: cannot use the pod's pgbouncer: {failed.reason}")
     settings: Final = CollectorSettings()
     raw_address: Final = address_argument(argv, default=settings.address)
     address: Final = raw_address if isinstance(raw_address, AddressError) else parse_collector_address(raw_address)

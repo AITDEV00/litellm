@@ -34,6 +34,7 @@ from pydantic import ValidationError
 from litellm.proxy.db.db_url_settings import (
     PG_SSL_REQUEST,
     DatabaseURLSettings,
+    apply_connection_limit,
     token_refresh_params_from_url,
     translate_libpq_ssl_params,
     unsupported_db_scheme,
@@ -1314,3 +1315,39 @@ def test_connection_budget_message_survives_an_unparseable_limit() -> None:
 
     message: Final = postgres_connection_budget_message(writer_limit="ten", reader_limit=None, num_workers="2")
     assert "writer='ten'" in message
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_query"),
+    [
+        (
+            "postgresql://u:p@db.example.com:5432/litellm?schema=public",
+            {"schema": ["public"], "connection_limit": ["4"]},
+        ),
+        (
+            "postgresql://u:p@db.example.com:5432/litellm?connection_limit=9&schema=public",
+            {"connection_limit": ["9"], "schema": ["public"]},
+        ),
+        (
+            "postgresql://u:p%40corp@db.example.com:5432/litellm",
+            {"connection_limit": ["4"]},
+        ),
+    ],
+)
+def test_apply_connection_limit_preserves_existing_params_and_pinned_limits(
+    url: str, expected_query: dict[str, list[str]]
+) -> None:
+    limited: Final = apply_connection_limit(url, 4)
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(limited).query) == expected_query
+    assert urllib.parse.urlsplit(limited).netloc == urllib.parse.urlsplit(url).netloc
+
+
+def test_apply_connection_limit_is_idempotent() -> None:
+    once: Final = apply_connection_limit("postgresql://u:p@db.example.com:5432/litellm", 4)
+    assert apply_connection_limit(once, 4) == once
+
+
+@pytest.mark.parametrize("invalid", [0, -1])
+def test_apply_connection_limit_rejects_non_positive_limits(invalid: int) -> None:
+    with pytest.raises(ValueError, match="connection_limit must be at least 1"):
+        apply_connection_limit("postgresql://u:p@db.example.com:5432/litellm", invalid)

@@ -587,13 +587,13 @@ async def test_async_log_success_event_increments_by_actual_tokens(verified_lice
 
 
 @pytest.mark.asyncio
-async def test_success_event_skips_token_writes_when_model_has_no_token_limit(verified_license):
+async def test_success_event_skips_token_writes_when_model_has_no_token_limit(verified_license, monkeypatch):
     from unittest.mock import MagicMock
 
     from litellm.types.utils import ModelResponse, Usage
 
-    os.environ["LITELLM_LICENSE"] = "test-license-key"
-    litellm.priority_reservation = {"dev": 0.1, "prod": 0.9}
+    monkeypatch.setenv("LITELLM_LICENSE", "test-license-key")
+    monkeypatch.setattr(litellm, "priority_reservation", {"dev": 0.1, "prod": 0.9})
 
     handler = DynamicRateLimitHandler(internal_usage_cache=DualCache(), license_verifier=verified_license)
     model = "model-with-only-concurrency-cap"

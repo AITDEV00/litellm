@@ -14,6 +14,7 @@ from typing import Final
 
 import pytest
 import yaml
+from tests.deploy.helpers import PROD_STATE_CONFIG_KEYS
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _DEPLOY: Final = _LAYER_ROOT / "deploy"
@@ -57,7 +58,7 @@ _STATIC_BASELINE_PARAMS: Final = {
         "max_worker_processes": "32",
         "pg_stat_statements.max": "10000",
         "pg_stat_statements.track": "all",
-        "shared_buffers": "256MB",
+        "shared_buffers": "4GB",
         "shared_memory_type": "mmap",
         "shared_preload_libraries": "",
         "ssl_max_protocol_version": "TLSv1.3",
@@ -87,7 +88,7 @@ _RELOAD_SAFE_TUNING_PARAMS: Final = {
     "prod": {
         "autovacuum_work_mem": "256MB",
         "checkpoint_timeout": "10min",
-        "effective_cache_size": "6GB",
+        "effective_cache_size": "12GB",
         "idle_in_transaction_session_timeout": "60s",
         "log_lock_waits": "on",
         "log_min_duration_statement": "1000ms",
@@ -229,12 +230,21 @@ def _assert_overlay_is_base_plus(
     assert set(added) == allowed_added, f"overlay config adds undeclared keys: {sorted(set(added) - allowed_added)}"
 
 
-def test_prod_config_is_base_plus_jwt_only() -> None:
+def test_prod_config_is_base_plus_declared_env_additions() -> None:
     _assert_overlay_is_base_plus(
         _config_from_rendered("prod"),
-        allowed_added=_JWT_KEYS,
+        allowed_added=_JWT_KEYS | PROD_STATE_CONFIG_KEYS,
         allowed_changed=frozenset(),
     )
+
+
+def test_prod_cluster_resources_match_capacity_plan() -> None:
+    doc = _cluster("prod")
+    resources = doc["spec"]["resources"]
+    assert resources["requests"] == {"cpu": "2", "memory": "8Gi"}
+    assert resources["limits"] == {"cpu": "8", "memory": "16Gi"}
+    assert doc["spec"]["storage"]["size"] == "200Gi"
+    assert doc["spec"]["walStorage"]["size"] == "50Gi"
 
 
 def test_dev_config_adds_only_keda_callback_and_jwt() -> None:

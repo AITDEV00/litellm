@@ -569,7 +569,7 @@ ParallelGaugeCacheValue: TypeAlias = dict[str, object] | int | float | str | byt
 class _AsyncLuaScript(Protocol):
     """A Lua script registered against the async Redis client, called with KEYS and ARGV."""
 
-    def __call__(self, *, keys: Sequence[str], args: Sequence[object]) -> Awaitable[list[CacheCounterValue]]: ...
+    def __call__(self, keys: Sequence[str], args: Sequence[object]) -> Awaitable[list[CacheCounterValue]]: ...
 
 
 class RateLimitDescriptorRateLimitObject(TypedDict, total=False):
@@ -1906,13 +1906,20 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
                 )
 
         if self.parallel_acquire_script is not None:
+            acquire_args: Final = [
+                arg for gauge in gauges for arg in (gauge["limit"], PARALLEL_REQUEST_SLOT_TTL_SECONDS, slot_id)
+            ]
+            redis_cache: Final = self.internal_usage_cache.dual_cache.redis_cache
+            request_batch: Final = None if redis_cache is None else active_request_redis_batch(redis_cache)
             try:
-                raw: Final[list[CacheCounterValue]] = await self.parallel_acquire_script(
-                    keys=gauge_keys,
-                    args=[
-                        arg for gauge in gauges for arg in (gauge["limit"], PARALLEL_REQUEST_SLOT_TTL_SECONDS, slot_id)
-                    ],
+                acquire_reply: Final[object] = (
+                    await request_batch.script(
+                        PARALLEL_ACQUIRE_SCRIPT, self.parallel_acquire_script, gauge_keys, acquire_args
+                    )
+                    if request_batch is not None
+                    else await self.parallel_acquire_script(keys=gauge_keys, args=acquire_args)
                 )
+                raw: Final[list[CacheCounterValue]] = _as_counter_values(acquire_reply)
             except Exception as e:  # noqa: BLE001 - any Redis/Lua failure degrades to in-memory enforcement, never a 500
                 self._reject_if_rate_limit_unverifiable("parallel_acquire_script", e)
                 log_redis_failure(

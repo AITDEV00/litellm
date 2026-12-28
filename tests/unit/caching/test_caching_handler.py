@@ -3323,3 +3323,81 @@ async def test_async_get_cache_answers_400_for_a_single_object_embedding_input()
             call_type=CallTypes.aembedding.value,
             kwargs={"model": model, "custom_llm_provider": "gemini", "input": clip_block, "caching": True},
         )
+
+
+def _response_with_serialized_size(total_bytes: int) -> ModelResponse:
+    template: Final = ModelResponse(
+        id="chatcmpl-cap",
+        model="gpt-4o",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content=""))],
+    )
+    overhead: Final = len(template.model_dump_json(exclude_unset=True))
+    response: Final = ModelResponse(
+        id="chatcmpl-cap",
+        model="gpt-4o",
+        choices=[
+            litellm.Choices(message=litellm.Message(role="assistant", content="a" * (total_bytes - overhead)))
+        ],
+    )
+    assert len(response.model_dump_json(exclude_unset=True)) == total_bytes
+    return response
+
+
+@pytest.mark.asyncio
+async def test_async_cache_write_and_read_around_64kib() -> None:
+    cache: Final = setup_cache()
+    cache.max_response_bytes = 65536
+    kwargs: Final = {"model": "gpt-4o", "messages": _unique_messages()}
+    handler = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs=kwargs, start_time=_FIXED_START
+    )
+    under_limit: Final = _response_with_serialized_size(65536)
+    expected_content: Final = "a" * (65536 - len(
+        ModelResponse(
+            id="chatcmpl-cap",
+            model="gpt-4o",
+            choices=[litellm.Choices(message=litellm.Message(role="assistant", content=""))],
+        ).model_dump_json(exclude_unset=True)
+    ))
+
+    await handler.async_set_cache(
+        result=under_limit,
+        original_function=litellm.acompletion,
+        kwargs=kwargs,
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    assert _cached_content(litellm.cache.get_cache(**kwargs)) == expected_content
+
+    skipped_before: Final = _cache_write_skip_count("max_response_bytes")
+    over_limit: Final = _response_with_serialized_size(65537)
+    await handler.async_set_cache(
+        result=over_limit,
+        original_function=litellm.acompletion,
+        kwargs=kwargs,
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    assert _cache_write_skip_count("max_response_bytes") == skipped_before + 1
+
+
+@pytest.mark.asyncio
+async def test_async_cache_write_skips_anthropic_dict_payload_over_max_response_bytes() -> None:
+    cache: Final = setup_cache()
+    payload: Final = {
+        CACHED_STREAM_EVENTS_KEY: ['event: content_block_start\ndata: {"content_block": {"type": "text", "text": "' + "x" * 64 + '"}}\n\n']
+    }
+    cache.max_response_bytes = len(json.dumps(payload).encode("utf-8")) - 1
+    kwargs: Final = {"model": "gpt-4o", "messages": _unique_messages()}
+    handler = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs=kwargs, start_time=_FIXED_START
+    )
+    skipped_before: Final = _cache_write_skip_count("max_response_bytes")
+
+    await handler.async_set_cache(
+        result=payload,
+        original_function=litellm.acompletion,
+        kwargs=kwargs,
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert litellm.cache.get_cache(**kwargs) is None
+    assert _cache_write_skip_count("max_response_bytes") == skipped_before + 1

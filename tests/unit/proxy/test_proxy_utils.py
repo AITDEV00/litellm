@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Dict, Final, List, Optional, Union
 from unittest.mock import Mock
@@ -4057,6 +4057,20 @@ class _DeferredChatProviderStream:
     def __init__(self, logging_obj: Logging) -> None:
         self.logging_obj = logging_obj
         self.chunks: list[object] = []
+
+    def build_streamed_response(
+        self,
+        *,
+        messages: Sequence[object] | None = None,
+        logging_obj: Logging | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
+    ) -> object:
+        return litellm.stream_chunk_builder(
+            chunks=list(self.chunks),
+            messages=messages,
+            logging_obj=logging_obj,
+            count_prompt_tokens=count_prompt_tokens,
+        )
 
     def __aiter__(self) -> AsyncIterator[object]:
         return self._stream()

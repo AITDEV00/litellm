@@ -1,0 +1,27 @@
+---
+apiVersion: v1
+data:
+  sources.yaml: "sources:\n  # Al Ain. In-cluster ClusterIP services, not the public\
+    \ APISIX hostnames:\n  # that keeps status traffic off the ingress and needs no\
+    \ TLS.\n  #\n  # `cluster` is the cluster this OICM serves, and it is what a model\
+    \ row\n  # records as `oicm_cluster`. It defaults to the source name; it is set\n\
+    \  # explicitly here so renaming a source never silently moves a cluster.\n  #\
+    \ Cluster names must be unique across sources, because a model's cluster\n  #\
+    \ is how a consumer finds that cluster's heartbeat.\n  - name: alain\n    cluster:\
+    \ alain\n    base_url: http://s-mlops-nginx-be-app.mlops.svc.cluster.local\n \
+    \   auth_url: http://oicm-keycloak-keycloakx-http.oicm-keycloak.svc.cluster.local\n\
+    \    workspace_id: dfec2a9f-cc5c-4b7b-b608-990d3804e80c\n    realm: adeo\n   \
+    \ client_id: adeo\n    grant_type: password\n    verify_tls: true\n    timeout:\
+    \ 20\n    concurrency: 20\n\n  # Abu Dhabi, reached over Submariner. The clusterset.local\
+    \ names resolve\n  # only from pods on the Al Ain gateway node adeo-gpu-03, which\
+    \ is where\n  # the controller is pinned. OICM there is 1.7.1 and does not populate\n\
+    \  # status_detail[].metadata; availability falls back to the entry's own\n  #\
+    \ status, which both versions populate.\n  - name: abudhabi\n    cluster: abudhabi\n\
+    \    base_url: http://s-mlops-nginx-be-app.mlops.svc.clusterset.local\n    auth_url:\
+    \ http://keycloak.keycloak.svc.clusterset.local\n    workspace_id: d7bbdde9-c8e2-4c43-8b63-4fc1f0545686\n\
+    \    realm: adeo\n    client_id: adeo\n    grant_type: password\n    verify_tls:\
+    \ true\n    timeout: 20\n    concurrency: 20\n"
+kind: ConfigMap
+metadata:
+  name: oicm-sources
+  namespace: adeo-litellm

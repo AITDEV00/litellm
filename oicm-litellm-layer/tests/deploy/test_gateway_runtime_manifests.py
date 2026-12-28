@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -203,14 +204,14 @@ def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], d
         assert general["max_request_size_mb"] == 16
         assert general["proxy_batch_write_at"] == 30
         assert general["enable_drain_endpoint"] is True
-        assert general["max_in_flight_requests_per_worker"] == 32
-        assert general["max_queued_requests_per_worker"] == 0
-        assert general["admission_queue_timeout_seconds"] == 0.2
+        assert general["max_in_flight_requests_per_worker"] == 320
+        assert general["max_queued_requests_per_worker"] == 64
+        assert general["admission_queue_timeout_seconds"] == 2.0
         assert general["model_max_parallel_requests"] == {"Qwen/Qwen4-35B-A3B-SUPER-HOT": 64}
         assert general["database_connection_pool_limit"] == 6
         assert general["user_api_key_cache_max_size"] == 5000
-        assert cache_params["max_connections"] == 128
-        assert cache_params["cache_streaming_responses"] is False
+        assert cache_params["max_connections"] == 256
+        assert cache_params["cache_streaming_responses"] is True
         assert cache_params["max_response_bytes"] == 65536
         retry_policy = config["router_settings"]["retry_policy"]
         assert retry_policy["RateLimitErrorRetries"] == 0
@@ -218,9 +219,46 @@ def test_config_guards_are_enabled_in_both_environments(prod: dict[str, dict], d
         assert "spend_logs_metadata_fields" not in general
 
     for docs, name in ((prod, "litellm-proxy"), (dev, "litellm-proxy-dev")):
-        command = first_container(docs[f"Deployment/{name}"])["command"]
-        assert command[command.index("--granian_backlog") + 1] == "512"
-        assert command[command.index("--granian_backpressure") + 1] == "64"
+        container = first_container(docs[f"Deployment/{name}"])
+        command = container["command"]
+        assert command[command.index("--num_workers") + 1] == "8"
+        assert command[command.index("--granian_workers_lifetime") + 1] == "43200"
+        assert command[command.index("--granian_backlog") + 1] == "4096"
+        assert command[command.index("--granian_backpressure") + 1] == "512"
+        env = env_entries(container)
+        assert env["AIOHTTP_CONNECTOR_LIMIT_PER_HOST"]["value"] == "320"
+        assert env["AIOHTTP_CONNECTOR_LIMIT"]["value"] == "640"
+
+
+def test_gateway_capacity_shape_matches_ten_thousand_target(prod: dict[str, dict]) -> None:
+    deployment: Final = prod["Deployment/litellm-proxy"]
+    assert deployment["spec"]["replicas"] == 6
+    pod = pod_spec(deployment)
+    assert pod["nodeSelector"]["kubernetes.io/hostname"] == "adeo-gpu-03"
+    strategy = deployment["spec"]["strategy"]
+    assert strategy["type"] == "RollingUpdate"
+    assert strategy["rollingUpdate"] == {"maxUnavailable": 1, "maxSurge": 0}
+
+    container = first_container(deployment)
+    assert container["resources"] == {
+        "requests": {"cpu": "8", "memory": "24Gi"},
+        "limits": {"cpu": "16", "memory": "64Gi"},
+    }
+    startup_probe = container["startupProbe"]
+    assert startup_probe["httpGet"] == {"path": "/health/liveliness", "port": "http"}
+    assert startup_probe["periodSeconds"] == 5
+    assert startup_probe["timeoutSeconds"] == 5
+    assert startup_probe["failureThreshold"] == 60
+    readiness_probe = container["readinessProbe"]
+    assert readiness_probe["httpGet"] == {"path": "/health/readiness", "port": "http"}
+    assert readiness_probe["periodSeconds"] == 10
+    assert readiness_probe["timeoutSeconds"] == 5
+    assert readiness_probe["failureThreshold"] == 5
+    liveness_probe = container["livenessProbe"]
+    assert liveness_probe["httpGet"] == {"path": "/health/liveliness", "port": "http"}
+    assert liveness_probe["periodSeconds"] == 15
+    assert liveness_probe["timeoutSeconds"] == 5
+    assert liveness_probe["failureThreshold"] == 5
 
 
 def test_prod_postgres_connection_budget_has_headroom(prod: dict[str, dict]) -> None:
@@ -230,6 +268,7 @@ def test_prod_postgres_connection_budget_has_headroom(prod: dict[str, dict]) -> 
     command: Final = container["command"]
     workers: Final = int(command[command.index("--num_workers") + 1])
     assert "DATABASE_URL_READ_REPLICA" not in env_entries(container)
+    assert env_entries(container)["LITELLM_PGBOUNCER_ENABLED"]["value"] == "true"
 
     config: Final = yaml.safe_load(prod["ConfigMap/litellm-config"]["data"]["config.yaml"])
     writer_limit: Final = config["general_settings"]["database_connection_pool_limit"]
@@ -241,11 +280,45 @@ def test_prod_postgres_connection_budget_has_headroom(prod: dict[str, dict]) -> 
 
     # Postgres reserves 3 connections for superusers unless the cluster lowers it.
     usable_connections: Final = max_connections - 3
-    demand: Final = replicas * workers * writer_limit
-    assert demand < usable_connections, (
-        f"prod gateway can demand {demand} Postgres connections ({replicas} replicas x {workers} workers x "
-        f"{writer_limit} per engine), leaving no headroom under {usable_connections} usable connections"
+
+    # Budget terms documented in the 10k SSOT: each pod's PgBouncer caps
+    # upstream connections at max_db_connections (PgBouncerSettings default), the
+    # MCP broker holds 4, non-gateway workloads reserve 25, and failover
+    # reserves 50. Token-auth collectors can add 4 direct connections per pod
+    # when IAM/Azure token auth bypasses PgBouncer.
+    pgbouncer_source = Path(__file__).resolve().parents[3] / "litellm" / "proxy" / "db" / "pgbouncer.py"
+    pgbouncer_text = pgbouncer_source.read_text()
+    pgbouncer_field = re.search(r"max_db_connections: int = Field\(default=(\d+)", pgbouncer_text)
+    client_conn_field = re.search(r"max_client_conn: int = Field\(default=(\d+)", pgbouncer_text)
+    assert pgbouncer_field is not None, "could not read PgBouncerSettings.max_db_connections default"
+    assert client_conn_field is not None, "could not read PgBouncerSettings.max_client_conn default"
+    pgbouncer_upstream_per_pod: Final = int(pgbouncer_field.group(1))
+    pgbouncer_max_client_conn: Final = int(client_conn_field.group(1))
+    broker_connections: Final = 4
+    non_gateway_reserve: Final = 25
+    failover_reserve: Final = 50
+    collector_direct_per_pod: Final = 4
+
+    gateway_clients: Final = replicas * workers * writer_limit
+    assert gateway_clients <= pgbouncer_max_client_conn, (
+        f"prod gateway client demand {gateway_clients} exceeds PgBouncer max_client_conn={pgbouncer_max_client_conn}"
     )
+    base_demand: Final = (
+        replicas * pgbouncer_upstream_per_pod + broker_connections + non_gateway_reserve + failover_reserve
+    )
+    surge_demand: Final = (
+        (replicas + 1) * pgbouncer_upstream_per_pod + broker_connections + non_gateway_reserve + failover_reserve
+    )
+    token_auth_demand: Final = surge_demand + (replicas + 1) * collector_direct_per_pod
+    for label, demand in (
+        ("base", base_demand),
+        ("surge", surge_demand),
+        ("token-auth collector", token_auth_demand),
+    ):
+        assert demand < usable_connections, (
+            f"prod {label} Postgres demand {demand} leaves no headroom under "
+            f"{usable_connections} usable connections (max_connections={max_connections})"
+        )
 
 
 def test_collector_sidecar_is_wired_for_the_gateway(prod: dict[str, dict], dev: dict[str, dict]) -> None:

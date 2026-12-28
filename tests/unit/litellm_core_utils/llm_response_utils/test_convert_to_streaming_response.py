@@ -460,3 +460,16 @@ def test_sync_non_enumerated_delta_fields_only_on_first_chunk():
     assert getattr(chunks[0].choices[0].delta, "annotations", None) == annotations
     for c in chunks[1:]:
         assert getattr(c.choices[0].delta, "annotations", None) is None
+
+
+@pytest.mark.asyncio
+async def test_long_cached_replay_is_bounded_to_128_frames_and_lossless():
+    text: Final = " ".join(f"word{i}" for i in range(5000))
+    async_chunks: Final = await _collect_async(_async_payload(content=text))
+    sync_chunks: Final = list(convert_to_streaming_response(_async_payload(content=text)))
+
+    for chunks in (async_chunks, sync_chunks):
+        assert 1 < len(chunks) <= 128
+        assert "".join((chunk.choices[0].delta.content or "") for chunk in chunks) == text
+        assert chunks[-1].choices[0].finish_reason == "stop"
+        assert getattr(chunks[-1], "usage", None) is not None

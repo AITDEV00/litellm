@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import io
 import itertools
 import json
 import logging
@@ -15,6 +16,7 @@ import meteorjson
 import pytest
 import respx
 from fastapi import FastAPI, HTTPException
+from fastapi import UploadFile as FastAPIUploadFile
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.responses import Response
@@ -1458,3 +1460,27 @@ def test_an_image_rejected_after_serving_keeps_its_spend_under_the_served_model_
 
     assert response.status_code == 400, response.text
     assert settled == pytest.approx(spend)
+
+
+@pytest.mark.asyncio
+async def test_uploadfile_to_bytesio_copies_in_chunks_and_rewinds() -> None:
+    class _TrackingBuffer(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.read_sizes: list[int] = []
+
+        def read(self, size: int = -1) -> bytes:
+            self.read_sizes.append(size)
+            return super().read(size)
+
+    payload: Final = b"\x89PNG\r\n\x1a\ntree"
+    tracked: Final = _TrackingBuffer(payload)
+    upload: Final = FastAPIUploadFile(file=tracked, filename="tree.png")
+
+    buffer: Final = await endpoints.uploadfile_to_bytesio(upload)
+
+    assert buffer.getvalue() == payload
+    assert buffer.name == "tree.png"
+    assert buffer.tell() == 0
+    assert tracked.read_sizes
+    assert all(size > 0 for size in tracked.read_sizes)

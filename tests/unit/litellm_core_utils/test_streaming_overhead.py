@@ -519,7 +519,7 @@ def test_complete_response_cache_copy_is_skipped_when_predicate_is_false() -> No
     assert wrapper._copy_complete_response_for_cache(response, cache_hit=False) is None
 
 
-def test_complete_response_cache_copy_is_distinct_when_predicate_is_true() -> None:
+def test_complete_response_cache_copy_is_not_deep_copied_when_predicate_is_true() -> None:
     wrapper = _make_wrapper([], provider="openai")
     caching_handler = MagicMock()
     caching_handler.should_store_result_in_cache.return_value = True
@@ -528,6 +528,4 @@ def test_complete_response_cache_copy_is_distinct_when_predicate_is_true() -> No
 
     copied = wrapper._copy_complete_response_for_cache(response, cache_hit=False)
 
-    assert copied is not None
-    assert copied is not response
-    assert copied.model_dump() == response.model_dump()
+    assert copied is response

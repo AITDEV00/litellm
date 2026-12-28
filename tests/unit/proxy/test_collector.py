@@ -1,20 +1,26 @@
 import asyncio
 import logging
+import os
+import urllib.parse
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Final
+from unittest.mock import patch
 
 import pytest
 import uvloop
 
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
 from litellm.proxy.collector import (
+    COLLECTOR_DATABASE_CONNECTION_LIMIT,
     SpendEventConsumer,
     address_argument,
     apply_log_level,
+    configure_collector_database_url,
     pod_pgbouncer_database_url,
 )
-from litellm.proxy.db.pgbouncer import PgBouncerError, PgBouncerSettings
+from litellm.proxy.db.db_url_settings import DatabaseURLSettings
+from litellm.proxy.db.pgbouncer import PGBOUNCER_POOLED_ENV_VAR, PgBouncerError, PgBouncerSettings
 from litellm.proxy.spend_tracking.spend_event_producer import (
     AddressError,
     SpendEventProducer,
@@ -206,6 +212,91 @@ def test_pod_pgbouncer_database_url_goes_direct_under_token_auth():
         is None
     )
     assert pod_pgbouncer_database_url(PgBouncerSettings(enabled=True), {}, token_auth=True) is None
+
+
+def _query(url: str) -> dict[str, list[str]]:
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+
+
+@pytest.fixture
+def isolated_environ(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+
+
+def test_configure_collector_database_url_applies_limit_to_direct_url(
+    isolated_environ: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = "postgresql://u:p@db.internal:5432/litellm?schema=public"
+    monkeypatch.setenv("DATABASE_URL", upstream)
+    monkeypatch.delenv("IAM_TOKEN_DB_AUTH", raising=False)
+    monkeypatch.delenv("AZURE_POSTGRESQL_AUTH", raising=False)
+
+    failed: Final = configure_collector_database_url(
+        DatabaseURLSettings.from_env(),
+        PgBouncerSettings(enabled=False),
+        token_auth=False,
+    )
+
+    assert failed is None
+    assert _query(os.environ["DATABASE_URL"])["connection_limit"] == [str(COLLECTOR_DATABASE_CONNECTION_LIMIT)]
+    assert PGBOUNCER_POOLED_ENV_VAR not in os.environ
+
+
+def test_configure_collector_database_url_applies_limit_to_pgbouncer_url(
+    isolated_environ: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = "postgresql://u:p@db.internal:5432/litellm?schema=public"
+    monkeypatch.setenv("DATABASE_URL", upstream)
+    monkeypatch.setenv("LITELLM_PGBOUNCER_ENABLED", "true")
+    monkeypatch.setenv("LITELLM_PGBOUNCER_PORT", "6543")
+    monkeypatch.delenv(PGBOUNCER_POOLED_ENV_VAR, raising=False)
+    monkeypatch.delenv("IAM_TOKEN_DB_AUTH", raising=False)
+    monkeypatch.delenv("AZURE_POSTGRESQL_AUTH", raising=False)
+
+    failed: Final = configure_collector_database_url(
+        DatabaseURLSettings.from_env(),
+        PgBouncerSettings(enabled=True, port=6543),
+        token_auth=False,
+    )
+
+    assert failed is None
+    pooled_url: Final = os.environ["DATABASE_URL"]
+    parsed: Final = urllib.parse.urlsplit(pooled_url)
+    assert parsed.hostname == "127.0.0.1"
+    assert parsed.port == 6543
+    assert _query(pooled_url)["connection_limit"] == [str(COLLECTOR_DATABASE_CONNECTION_LIMIT)]
+    assert _query(pooled_url)["pgbouncer"] == ["true"]
+    assert os.environ[PGBOUNCER_POOLED_ENV_VAR] == "true"
+
+
+def test_configure_collector_database_url_keeps_token_auth_direct_and_limited(
+    isolated_environ: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("IAM_TOKEN_DB_AUTH", "true")
+    monkeypatch.setenv("DATABASE_HOST", "writer.example.com")
+    monkeypatch.setenv("DATABASE_USER", "litellm")
+    monkeypatch.setenv("DATABASE_NAME", "litellm_db")
+    monkeypatch.setenv("LITELLM_PGBOUNCER_ENABLED", "true")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv(PGBOUNCER_POOLED_ENV_VAR, raising=False)
+
+    with patch(
+        "litellm.proxy.auth.rds_iam_token.generate_iam_auth_token",
+        return_value="MINTED_TOKEN",
+    ):
+        failed: Final = configure_collector_database_url(
+            DatabaseURLSettings.from_env(),
+            PgBouncerSettings(enabled=True),
+            token_auth=True,
+        )
+
+    assert failed is None
+    direct_url: Final = os.environ["DATABASE_URL"]
+    parsed: Final = urllib.parse.urlsplit(direct_url)
+    assert parsed.hostname == "writer.example.com"
+    assert parsed.password == "MINTED_TOKEN"
+    assert _query(direct_url)["connection_limit"] == [str(COLLECTOR_DATABASE_CONNECTION_LIMIT)]
+    assert PGBOUNCER_POOLED_ENV_VAR not in os.environ
 
 
 @pytest.fixture

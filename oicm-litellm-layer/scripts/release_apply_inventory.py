@@ -513,6 +513,89 @@ def inventory() -> tuple[InvObj, ...]:
             environment=ENV_DEV,
         ),
         _o(
+            "ConfigMap",
+            "litellm-redis-cache-config",
+            "redis",
+            APPLIER,
+            "deploy/prod/litellm-redis-cache.yaml",
+            "redis",
+            "kubectl apply -f deploy/prod/litellm-redis-cache.yaml",
+            "Dedicated response-cache Redis config ConfigMap. New StatefulSet/SVC avoid mutating the "
+            "existing litellm-redis PVC, which is not rollback-safe; rollback restores the old "
+            "litellm-redis endpoint and leaves this object for optional explicit cleanup",
+            PROD_APPROVAL_REQUIRED,
+            environment=ENV_PROD,
+        ),
+        _o(
+            "StatefulSet",
+            "litellm-redis-cache",
+            "redis",
+            APPLIER,
+            "deploy/prod/litellm-redis-cache.yaml",
+            "redis",
+            "kubectl apply -f deploy/prod/litellm-redis-cache.yaml",
+            "Dedicated response-cache Redis StatefulSet with its own PVC. Existing litellm-redis stays "
+            "running as the rollback target; PVC expansion/shrink and volumeClaimTemplates mutation are "
+            "not rollback-safe, so rollback leaves this new StatefulSet for optional explicit cleanup, "
+            "never delete/prune",
+            PROD_APPROVAL_REQUIRED,
+            environment=ENV_PROD,
+        ),
+        _o(
+            "Service",
+            "litellm-redis-cache",
+            "redis",
+            APPLIER,
+            "deploy/prod/litellm-redis-cache.yaml",
+            "redis",
+            "kubectl apply -f deploy/prod/litellm-redis-cache.yaml",
+            "ClusterIP for the dedicated response-cache Redis; new object, left untouched by rollback "
+            "for optional explicit cleanup",
+            PROD_APPROVAL_REQUIRED,
+            environment=ENV_PROD,
+        ),
+        _o(
+            "ConfigMap",
+            "litellm-redis-coordination-config",
+            "redis",
+            APPLIER,
+            "deploy/prod/litellm-redis-coordination.yaml",
+            "redis",
+            "kubectl apply -f deploy/prod/litellm-redis-coordination.yaml",
+            "Dedicated coordination Redis config ConfigMap (noeviction). New object separate from the "
+            "rollback target litellm-redis; rollback leaves it for optional explicit cleanup, never "
+            "delete/prune",
+            PROD_APPROVAL_REQUIRED,
+            environment=ENV_PROD,
+        ),
+        _o(
+            "StatefulSet",
+            "litellm-redis-coordination",
+            "redis",
+            APPLIER,
+            "deploy/prod/litellm-redis-coordination.yaml",
+            "redis",
+            "kubectl apply -f deploy/prod/litellm-redis-coordination.yaml",
+            "Dedicated coordination Redis StatefulSet with its own PVC. Existing litellm-redis stays "
+            "running as the rollback target; rollback leaves this new StatefulSet and its PVC for "
+            "optional explicit cleanup, never delete/prune",
+            PROD_APPROVAL_REQUIRED,
+            environment=ENV_PROD,
+        ),
+        _o(
+            "Service",
+            "litellm-redis-coordination",
+            "redis",
+            APPLIER,
+            "deploy/prod/litellm-redis-coordination.yaml",
+            "redis",
+            "kubectl apply -f deploy/prod/litellm-redis-coordination.yaml",
+            "ClusterIP for the dedicated coordination Redis; new object, left untouched by rollback for "
+            "optional explicit cleanup",
+            PROD_APPROVAL_REQUIRED,
+            environment=ENV_PROD,
+        ),
+        _o(
             "Cluster",
             "adeo-litellm-postgres",
             "adeo-litellm",
@@ -994,7 +1077,13 @@ def _historical() -> tuple[InvObj, ...]:
             "deploy/rollback/prod-live-20261221/",
             "rollback",
             "restore only through its rollback.sh, driven by apply-inputs.txt",
-            "Canonical v1.108.21 configuration restore captured before the jya0-v1.108.33 release. Its apply set is the explicit apply-inputs.txt (28 non-Secret objects), never the directory, because a directory apply feeds manifest.json to kubectl and fails. Credential Secrets are preserve-only: credentials.txt records identity and key names, the stubs in audit-stubs/ are never applied, and the script aborts if a required key is absent. Restores configuration only: no SQL/Redis/RustFS data, no PVCs, no schema undo, no prune, no broker deletion",
+            "Historical v1.108.21 configuration restore captured before the jya0-v1.108.33 release, "
+            "superseded by the prod-live-20261228 package. Its apply set is the explicit "
+            "apply-inputs.txt (28 non-Secret objects), never the directory, because a directory apply "
+            "feeds manifest.json to kubectl and fails. Credential Secrets are preserve-only: "
+            "credentials.txt records identity and key names, the stubs in audit-stubs/ are never "
+            "applied, and the script aborts if a required key is absent. Restores configuration only: "
+            "no SQL/Redis/RustFS data, no PVCs, no schema undo, no prune, no broker deletion",
             environment=ENV_PROD,
         ),
         _o(
@@ -1006,6 +1095,52 @@ def _historical() -> tuple[InvObj, ...]:
             "rollback",
             "never applied; audit context only",
             "Metadata-only Secret stubs kept for provenance. They carry no data and are outside every apply input by construction; their presence does not mean credentials are restored",
+            environment=ENV_PROD,
+        ),
+        _o(
+            "ManifestSet",
+            "deploy/rollback/prod-live-20261228/",
+            "adeo-litellm",
+            HISTORICAL,
+            "deploy/rollback/prod-live-20261228/",
+            "rollback",
+            "restore only through its rollback.sh, driven by apply-inputs.txt",
+            "Canonical configuration restore captured read-only from live prod running "
+            "jya0-v1.108.33-prod. Its apply set is the explicit apply-inputs.txt (30 non-Secret "
+            "objects), adding the Redis litellm-redis-config ConfigMap and the sanitized CNPG Cluster "
+            "adeo-litellm-postgres spec to the 28 objects. Credential Secrets are preserve-only: "
+            "credentials.txt records identity and key names for both adeo-litellm and redis "
+            "namespaces, audit-stubs/ are never applied, and the script aborts if a required key is "
+            "absent. Restores configuration only: no SQL/Redis/RustFS data, no PVC shrink or expansion "
+            "undo, no CNPG data restore, no schema undo, no prune of release-created Redis objects, "
+            "no broker deletion",
+            environment=ENV_PROD,
+        ),
+        _o(
+            "ManifestSet",
+            "deploy/rollback/prod-live-20261228/audit-stubs/",
+            "adeo-litellm",
+            HISTORICAL,
+            "deploy/rollback/prod-live-20261228/audit-stubs/",
+            "rollback",
+            "never applied; audit context only",
+            "Metadata-only Secret stubs kept for provenance, including the redis-namespace "
+            "litellm-redis-password stub. They carry no data and are outside every apply input by "
+            "construction; their presence does not mean credentials are restored",
+            environment=ENV_PROD,
+        ),
+        _o(
+            "ManifestSet",
+            "deploy/rollback/prod-live-20261228/release-created.txt",
+            "adeo-litellm",
+            HISTORICAL,
+            "deploy/rollback/prod-live-20261228/release-created.txt",
+            "rollback",
+            "never applied; metadata only",
+            "Lists the release-created cache/coordination Redis ConfigMaps, StatefulSets and Services "
+            "absent from the pre-release capture. Rollback restores the old litellm-redis config and "
+            "endpoint; these objects remain untouched for optional explicit cleanup, never automatic "
+            "delete or prune",
             environment=ENV_PROD,
         ),
     )

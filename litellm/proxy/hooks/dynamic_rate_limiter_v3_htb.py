@@ -22,6 +22,7 @@ import litellm
 from litellm import ModelResponse, Router
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
+from litellm.caching.redis_batch import active_request_redis_batch
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.litellm_license import LicenseCheck
@@ -72,10 +73,10 @@ HTB_CHECK_AND_INCREMENT_SCRIPT = """
 -- HTB (Hierarchical Token Bucket) check-and-increment with demand-based borrowing.
 --
 -- A demand counter (sliding-window, same as the request counter) is incremented
--- BEFORE this script runs. The demand counter reflects how many requests a
--- priority has ATTEMPTED in the current window, including requests that were
--- denied. This makes a priority's demand visible to siblings immediately,
--- even before its first request is processed by this script.
+-- inside this script before the admission checks. The demand counter reflects
+-- how many requests a priority has ATTEMPTED in the current window, including
+-- requests that were denied. Folding the increment in keeps it atomic with the
+-- admission decision and removes a separate pre-script Redis round trip.
 --
 -- For each sibling, reservation = min(sibling_demand, sibling_guaranteed).
 -- This means:
@@ -97,8 +98,8 @@ HTB_CHECK_AND_INCREMENT_SCRIPT = """
 --   KEYS[2] = priority counter key (accepted requests)
 --   KEYS[3] = model window key
 --   KEYS[4] = model counter key (accepted requests)
---   KEYS[5] = (unused, reserved for backward compat)
---   KEYS[6] = (unused, reserved for backward compat)
+--   KEYS[5] = this priority's demand window key
+--   KEYS[6] = this priority's demand counter key
 --   KEYS[7..] = per sibling: (demand_window_key, demand_counter_key)
 --
 -- ARGV layout:
@@ -160,6 +161,11 @@ local function increment_counter(window_key, counter_key, window_expired, ttl, w
         return new_counter
     end
 end
+
+local demand_window_start = redis.call('GET', KEYS[5])
+local demand_window_expired = (not demand_window_start) or
+    ((now - tonumber(demand_window_start)) >= window_size)
+increment_counter(KEYS[5], KEYS[6], demand_window_expired, ttl, window_size)
 
 local priority_current, priority_window_expired = read_counter(priority_window, priority_counter_key)
 local model_current, model_window_expired = read_counter(model_window, model_counter_key)
@@ -270,10 +276,6 @@ class _PROXY_HtbMaxParallelRequestsHandlerV3(_PROXY_MaxParallelRequestsHandler_v
         model_window_key = f"{{{htb_hash}}}:window"
         model_counter_key = f"{{{htb_hash}}}:requests"
 
-        # Demand counter: incremented BEFORE the Lua script so siblings
-        # can see this priority's demand even if its request hasn't been
-        # processed yet. Uses the same sliding-window mechanism as the
-        # request counter.
         my_demand_window_key = f"{{{htb_hash}}}:{priority_suffix}:demand:window"
         my_demand_counter_key = f"{{{htb_hash}}}:{priority_suffix}:demand:requests"
 
@@ -290,8 +292,6 @@ class _PROXY_HtbMaxParallelRequestsHandlerV3(_PROXY_MaxParallelRequestsHandler_v
                 sibling_keys.append(sib_demand_counter_key)
                 sibling_args.append(int(sibling_limit))
 
-        # KEYS[5] and KEYS[6] are unused (reserved for backward compat with
-        # the old EWMA layout so the KEYS index numbering stays stable).
         keys = [
             priority_window_key,
             priority_counter_key,
@@ -310,27 +310,33 @@ class _PROXY_HtbMaxParallelRequestsHandlerV3(_PROXY_MaxParallelRequestsHandler_v
             0,
         ] + sibling_args
 
-        # Increment demand counter BEFORE the lock/Lua script so siblings
-        # can see this priority's demand even if its request hasn't been
-        # processed yet. This is best-effort and non-atomic; a race only
-        # means a sibling sees a slightly stale demand count.
+        if self.htb_check_and_increment_script is not None:
+            redis_cache: Final = self.internal_usage_cache.dual_cache.redis_cache
+            request_batch: Final = None if redis_cache is None else active_request_redis_batch(redis_cache)
+            try:
+                raw: Final = (
+                    await request_batch.script(
+                        HTB_CHECK_AND_INCREMENT_SCRIPT, self.htb_check_and_increment_script, keys, args
+                    )
+                    if request_batch is not None
+                    else await self.htb_check_and_increment_script(keys=keys, args=args)
+                )
+                if not isinstance(raw, (list, tuple)):
+                    raise TypeError(f"HTB Lua script returned {type(raw).__name__}, expected list")
+                return self._build_htb_response(list(raw), priority_limit, model_limit)
+            except Exception as e:  # noqa: BLE001 - any Redis/Lua failure degrades to in-memory HTB, never a 500
+                verbose_proxy_logger.error(
+                    f"htb_check_and_increment: Redis Lua failed ({type(e).__name__}: {e}). Falling back to in-memory."
+                )
+
         await self._increment_demand_counter(
             my_demand_window_key,
             my_demand_counter_key,
             window_size,
             ttl,
             parent_otel_span,
+            local_only=True,
         )
-
-        if self.htb_check_and_increment_script is not None:
-            try:
-                raw = await self.htb_check_and_increment_script(keys=keys, args=args)
-                return self._build_htb_response(raw, priority_limit, model_limit)
-            except Exception as e:  # noqa: BLE001 - any Redis/Lua failure degrades to in-memory HTB, never a 500
-                verbose_proxy_logger.error(
-                    f"htb_check_and_increment: Redis Lua failed ({type(e).__name__}: {e}). Falling back to in-memory."
-                )
-
         async with self._check_and_increment_lock:
             return await self._htb_in_memory(
                 priority_window_key=priority_window_key,
@@ -355,20 +361,21 @@ class _PROXY_HtbMaxParallelRequestsHandlerV3(_PROXY_MaxParallelRequestsHandler_v
         window_size: int,
         ttl: int,
         parent_otel_span: Span | None = None,
+        *,
+        local_only: bool = False,
     ) -> None:
-        """Increment the demand counter before the Lua script runs.
+        """Increment the demand counter for the in-memory HTB fallback.
 
-        Writes to both in-memory and Redis (local_only=False) so siblings on
-        other pods can read the demand via the Lua script's
-        redis.call('GET', ...). When the window is active, uses an atomic
-        Redis INCR (async_increment_cache) to eliminate the read-modify-write
-        race across pods.
+        Redis runs this increment inside the HTB Lua script; this path keeps the
+        in-memory demand mirror aligned when the script is absent or failed, and
+        with ``local_only=False`` retains the direct multi-writer path used by
+        callers without the script.
         """
         now = int(self._get_current_time().timestamp())
         window_start = await self.internal_usage_cache.async_get_cache(
             key=demand_window_key,
             litellm_parent_otel_span=parent_otel_span,
-            local_only=False,
+            local_only=local_only,
         )
         if window_start is None or (now - int(window_start)) >= window_size:
             await self.internal_usage_cache.async_set_cache(
@@ -376,21 +383,21 @@ class _PROXY_HtbMaxParallelRequestsHandlerV3(_PROXY_MaxParallelRequestsHandler_v
                 value=now,
                 ttl=window_size,
                 litellm_parent_otel_span=parent_otel_span,
-                local_only=False,
+                local_only=local_only,
             )
             await self.internal_usage_cache.async_set_cache(
                 key=demand_counter_key,
                 value=1,
                 ttl=ttl,
                 litellm_parent_otel_span=parent_otel_span,
-                local_only=False,
+                local_only=local_only,
             )
         else:
             await self.internal_usage_cache.async_increment_cache(
                 key=demand_counter_key,
                 value=1,
                 litellm_parent_otel_span=parent_otel_span,
-                local_only=False,
+                local_only=local_only,
                 ttl=ttl,
             )
         await asyncio.sleep(0)

@@ -63,13 +63,18 @@ MARKUP_ARRAY_FIELD: Final = "markup[]"
 BRACKETED_FILE_FIELDS: Final = frozenset({IMAGE_ARRAY_FIELD, MASK_ARRAY_FIELD, MARKUP_ARRAY_FIELD})
 
 
+_UPLOAD_COPY_CHUNK_BYTES: Final = 1024 * 1024
+
+
 async def uploadfile_to_bytesio(upload: UploadFile) -> io.BytesIO:
     """
     Read a FastAPI UploadFile into a BytesIO and set .name so OpenAI SDK
     infers filename/content-type correctly.
     """
-    data: Final = await upload.read()
-    buffer: Final = io.BytesIO(data)
+    buffer: Final = io.BytesIO()
+    while chunk := await upload.read(_UPLOAD_COPY_CHUNK_BYTES):
+        buffer.write(chunk)
+    buffer.seek(0)
     buffer.name = upload.filename
     return buffer
 

@@ -14,6 +14,7 @@ import fakeredis.aioredis
 import pytest
 
 from litellm.caching.dual_cache import DualCache
+from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
 from litellm.router_utils.session_identity.config import SessionIdentityConfig
 from litellm.router_utils.session_identity.lineage import (
@@ -429,6 +430,29 @@ async def test_lookup_bypasses_service_logged_redis_batch_path():
     hit = await store.lookup(chain=chain, model_group=MODEL, scope="s")
     assert _hit(hit).session_id == "sess-raw"
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_lookup_rides_the_request_pipeline_when_one_is_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inside a request scope, lineage lookup joins the request batch's MGET
+    instead of issuing its own raw read."""
+    from litellm.router_utils.session_identity.store import SessionIdentityStore
+
+    server = fakeredis.FakeServer()
+    cache = _make_cache(server)
+    store = SessionIdentityStore(cache=cache, ttl_seconds=3600, chunk_size_bytes=512)
+    chain = _long_chain()
+    assert await store.teach(chain=chain, session_id="sess-batch", model_group=MODEL, scope="s")
+
+    async def _forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError("lineage lookup must join the request batch")
+
+    assert cache.redis_cache is not None
+    monkeypatch.setattr(cache.redis_cache, "async_raw_mget", _forbidden)
+    with request_redis_batch_scope():
+        hit = await store.lookup(chain=chain, model_group=MODEL, scope="s")
+
+    assert _hit(hit).session_id == "sess-batch"
 
 
 @pytest.mark.asyncio

@@ -1788,3 +1788,74 @@ def test_cache_key_separates_model_ids_unless_a_model_group_owns_the_key() -> No
     assert key_a != bare
     assert key_a == key_a_again
     assert grouped_a == grouped_b
+
+
+def _legacy_get_cache_key_material(cache: Cache, kwargs: dict[str, object]) -> str:
+    from litellm.caching import caching as caching_mod
+
+    if (preset := cache.get_preset_cache_key_from_kwargs(**kwargs)) is not None:
+        return cache.scoped_cache_key(str(preset), kwargs)
+    combined_kwargs: Final = caching_mod.ModelParamHelper.get_all_llm_api_params()
+    is_semantic_cache: Final = cache._is_semantic_cache()
+    scope_excluded_params: Final = (
+        caching_mod._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
+    )
+    cache_key = ""
+    for param in kwargs:
+        if param in scope_excluded_params:
+            continue
+        if param in combined_kwargs or param in caching_mod._ALWAYS_KEYED_PROVIDER_PARAMS:
+            param_value: Final = cache._get_param_value(param, kwargs)
+            if param in caching_mod._ALWAYS_KEYED_PROVIDER_PARAMS and not param_value:
+                continue
+            if param_value is not None:
+                cache_key += f"{param}: {param_value}"
+        elif not caching_mod.is_litellm_owned_kwarg(param):
+            if litellm.enable_caching_on_provider_specific_optional_params is True:
+                if kwargs[param] is None:
+                    continue
+                cache_key += f"{param}: {kwargs[param]}"
+    if is_semantic_cache:
+        cache_key += cache._get_semantic_cache_tenant_scope(kwargs)
+    reasoning_summary: Final = caching_mod.peek_reasoning_summary_aliases(kwargs)
+    reasoning_summary_material: Final = (
+        "" if reasoning_summary is None else f"reasoning_summary: {reasoning_summary}"
+    )
+    hashed: Final = Cache._get_hashed_cache_key(
+        cache_key + caching_mod._extra_body_cache_material(kwargs) + reasoning_summary_material
+    )
+    return cache.scoped_cache_key(cache._add_namespace_to_cache_key(hashed, **kwargs), kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "data:image/png;base64," + "A" * 200}],
+        },
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "escaped ' and \" and \\ and \n next"}],
+        },
+        {"model": "gpt-4o", "messages": [{"role": "user", "content": "你好世界"}]},
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "order"}],
+            "temperature": 0.7,
+            "top_p": 0.9,
+        },
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "order"}],
+            "top_p": 0.9,
+            "temperature": 0.7,
+        },
+    ],
+)
+def test_incremental_cache_key_matches_legacy_material(kwargs: dict[str, object]) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    expected: Final = _legacy_get_cache_key_material(cache, dict(kwargs))
+    actual: Final = cache.get_cache_key(**dict(kwargs))
+
+    assert actual == expected

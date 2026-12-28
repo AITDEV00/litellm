@@ -120,11 +120,13 @@ cluster.
 
 ### Gateway overload controls and cache policy
 
-Under overload the gateway admits at most `max_in_flight_requests_per_worker: 32`
-per worker and queues 0 requests (`max_queued_requests_per_worker: 0`), so excess
-requests get an immediate 503 with `Retry-After` instead of waiting behind a
-growing backlog. Granian's own queue is bounded by `--granian_backlog 512` and
-`--granian_backpressure 64`. Health and metrics paths stay exempt.
+Under overload the gateway admits at most `max_in_flight_requests_per_worker: 320`
+per worker and queues 64 requests (`max_queued_requests_per_worker: 64`,
+`admission_queue_timeout_seconds: 2.0`), so excess requests get a bounded wait or
+503 with `Retry-After` instead of an unbounded backlog. Granian's own queue is
+bounded by `--granian_backlog 4096` and `--granian_backpressure 512`. Health and
+metrics paths stay exempt. The six-pod deployment runs `maxSurge: 0` and
+`maxUnavailable: 1`, leaving five pods and 12,800 admission slots during rollout.
 
 `general_settings.model_max_parallel_requests` caps a model group across every
 worker and replica. The v3 limiter turns the entry into a `model` descriptor
@@ -134,42 +136,51 @@ disconnect. The current cap is `Qwen/Qwen4-35B-A3B-SUPER-HOT: 64`; key it by the
 canonical model group name. Set that model's RPM/TPM row separately when HTB
 priority sharing is required.
 
-Response caching keeps small deterministic non-streaming responses and skips
-streaming and oversized bodies: `cache_streaming_responses: false`,
-`max_response_bytes: 65536`, and `max_connections: 128` per worker. The
-streaming handler checks the cache predicate before making the deep copy or
-scheduling the cache write, so disabled streaming cache no longer pays that copy
-per stream. Skipped writes are exposed as
-`litellm_cache_writes_skipped_total{reason}` (`streaming_disabled` or
-`max_response_bytes`).
+Response caching keeps small deterministic streaming and non-streaming responses:
+`cache_streaming_responses: true`, `max_response_bytes: 65536`, and
+`max_connections: 256` per worker. Streaming responses are assembled
+incrementally without retaining every chunk, and cache payloads are serialized
+once; writes above 65536 bytes are skipped and counted as
+`litellm_cache_writes_skipped_total{reason}` (`max_response_bytes`).
 
 Auth user lookups coalesce concurrent misses and back off per user for one second
 after a transient DB failure; budget-lookup failure warnings are throttled to one
 per entity every 30 seconds. HTB skips its post-call token-counter Redis writes
 when the model has no TPM configured.
 
-The Redis StatefulSet manifest raises `maxmemory` to 4gb, sets `timeout 0` so the
-server does not close idle clients, raises the AOF rewrite minimum to 512mb,
-disables fsync during rewrite, and allows 2 CPU / 8Gi. The Postgres manifest
-raises `max_connections` from 200 to 500. That is a static parameter, so it waits
-for the planned restart and backup window and is not part of the gateway overlay.
+The release adds dedicated cache and coordination Redis StatefulSets/Services in
+namespace `redis` and leaves the existing `litellm-redis` StatefulSet untouched as
+the rollback target. The cache instance uses 32gb maxmemory, `volatile-lru`, a
+128Gi PVC, 48Gi memory limit, 2/8 CPU, `maxclients 32768`, and `tcp-backlog 4096`.
+The coordination instance uses 8gb maxmemory, `noeviction`, a 32Gi PVC, 16Gi
+memory limit, 2/4 CPU, and `maxclients 16384`; limiter and gauge keys cannot be
+evicted there. The prod gateway config points `cache_params` at
+`litellm-redis-cache.redis.svc.cluster.local` and `coordination_redis` at
+`litellm-redis-coordination.redis.svc.cluster.local`, reusing the existing Redis
+password secret. The Postgres manifest requests 2 CPU / 8Gi memory and limits
+8 CPU / 16Gi with `shared_buffers 4GB`, `effective_cache_size 12GB`, and
+`max_connections 500`. That static parameter waits for the planned restart and
+backup window and is not part of the gateway overlay. Live prod still reports
+`max_connections` 200 and the Redis ConfigMap reports `maxmemory 512mb`; the
+rollback package pins those live values, so reconcile the drift before any rollout
+that expects the committed values.
 
 Connection budget: `database_connection_pool_limit: 6` keeps each worker's
-Prisma pool to loopback PgBouncer at 6, or 24 client connections per four-worker
+Prisma pool to loopback PgBouncer at 6, or 48 client connections per eight-worker
 pod. PgBouncer's `max_db_connections=20` caps upstream connections to Postgres at
 20 per pod, so 6 pods use at most 120 and a maxSurge rollout of 7 pods uses at
 most 140, well under the 500 ceiling.
 
 | Capacity item | Value |
 |---|---|
-| Gateway replicas | 6 (base Deployment) |
-| Granian workers per replica | 4 |
-| Gateway CPU / memory per replica | request 500m / 2Gi, limit 4 / 16Gi |
-| Admission limit | 32 in flight per worker, 0 queue, 0.2s timeout |
-| Per-replica in-flight ceiling | 128 |
-| Fleet in-flight ceiling at 6 replicas | 768 |
+| Gateway replicas | 6 (base Deployment, all on adeo-gpu-03) |
+| Granian workers per replica | 8 |
+| Gateway CPU / memory per replica | request 8 / 24Gi, limit 16 / 64Gi |
+| Admission limit | 320 in flight per worker, 64 queue, 2.0s timeout |
+| Per-replica in-flight ceiling | 2,560 |
+| Fleet in-flight ceiling at 6 replicas | 15,360 (12,800 at 5 pods during rollout) |
 | Hot model concurrency cap | 64 across all replicas |
-| Redis client pool per worker | 128 |
+| Redis client pool per worker | 256 cache / 128 coordination |
 | Prisma pool per worker | 6 |
 | PgBouncer upstream connections per pod | 20 |
 | Postgres `max_connections` (manifest) | 500 |
@@ -439,28 +450,47 @@ Peer authentication fails for `litellm` over the unix socket; connect over
 
 ## Rollback
 
-**Canonical: `deploy/rollback/prod-live-20261221/`**, generated from live prod
-on 2026-12-21 by `scripts/generate_rollback_package.py` before the
-jya0-v1.108.33 rollout. It pins the healthy v1.108.21 baseline (gateway,
-controller, broker and sidecar at their exact running digests) and restores
-only the explicit `apply-inputs.txt` set: 28 non-Secret objects, never the
-directory, so `manifest.json` cannot reach kubectl as an object. Credential
-Secrets are preserve-only and validated for presence, never applied. The script
-never deletes, never prunes, fails closed on any drift, wrong image, wrong
-context or failed health check:
+**Canonical: `deploy/rollback/prod-live-20261228/`**, generated from live prod
+at 2026-12-27T22:36:57Z UTC (2026-12-28 +04) by
+`scripts/generate_rollback_package.py` before the next prod gateway rollout. It
+pins the live jya0-v1.108.33-prod baseline (gateway, controller, broker and
+sidecar at their exact running digests), adds the Redis `litellm-redis-config`
+ConfigMap and the sanitized CNPG `Cluster adeo-litellm-postgres` spec, and
+restores only the explicit `apply-inputs.txt` set: 30 non-Secret objects, never
+the directory, so `manifest.json` cannot reach kubectl as an object. Credential
+Secrets are preserve-only in both `adeo-litellm` and `redis`, validated for
+presence, never applied. The script never deletes, never prunes, fails closed on
+any drift, wrong image, wrong context or failed health check:
 
 ```bash
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"
-bash deploy/rollback/prod-live-20261221/rollback.sh
+bash deploy/rollback/prod-live-20261228/rollback.sh
 ```
+
+Stateful caveats: the release creates dedicated cache and coordination Redis
+ConfigMaps, StatefulSets and Services (`litellm-redis-cache-*`,
+`litellm-redis-coordination-*`) instead of resizing the existing `litellm-redis`
+PVC, because PVC expansion and `volumeClaimTemplates` mutation are not
+rollback-safe. Rollback restores the old `litellm-redis` config and endpoint;
+the release-created objects are listed in `release-created.txt` and remain for
+optional explicit cleanup with no automatic delete or prune. The captured CNPG
+`Cluster` restores config/spec only, not data; a parameter change such as
+`max_connections` can restart the Postgres primary. Live prod reports
+`max_connections` 200 while the committed manifest says 500, and the package
+captures the live 200 baseline; reconcile that drift in a planned restart window
+before a release that expects 500. Restoring configuration does not undo Prisma
+migrations; check the newest `_prisma_migrations` row against the capture
+timestamp first. No prod rollout without explicit user approval.
 
 See `docs/operations/runbooks/rollback.md` for the full contract,
 deliberate exclusions and the migration-compatibility rule.
 
 The older packages are immutable history, not current shell commands:
 
+- `deploy/rollback/prod-live-20261221/` pins the v1.108.21 baseline, superseded
+  by prod-live-20261228.
 - `deploy/rollback/prod-live-20261201/` pins the v1.108.5 baseline, superseded
-  by prod-live-20261221.
+  by prod-live-20261228.
 - `deploy/rollback/prod-live-20261119/rollback.sh` deletes the four broker
   objects, which is destructive against the current live broker. Do not run
   it as a rollback.

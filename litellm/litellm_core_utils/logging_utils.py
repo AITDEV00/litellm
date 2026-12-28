@@ -26,6 +26,9 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (
         Logging as LiteLLMLoggingObject,
     )
+    from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
+        StreamAccumulator,
+    )
 
     LiteLLMModelResponse = _ModelResponse
     Span: TypeAlias = _Span
@@ -232,7 +235,7 @@ def assemble_complete_response_from_streaming_chunks(
     start_time: datetime,
     end_time: datetime,
     request_kwargs: Mapping[str, object],
-    streaming_chunks: list[object],
+    streaming_chunks: "list[object] | StreamAccumulator",  # mutable-ok: legacy chunk list updated in place
     is_async: bool,
 ) -> ModelResponse | TextCompletionResponse | None:
     """
@@ -259,16 +262,25 @@ def assemble_complete_response_from_streaming_chunks(
     if isinstance(result, ModelResponse):
         return result
 
+    from litellm.litellm_core_utils.streaming_chunk_builder_utils import StreamAccumulator
+
+    accumulator: Final = streaming_chunks if isinstance(streaming_chunks, StreamAccumulator) else StreamAccumulator()
+    if not isinstance(streaming_chunks, StreamAccumulator):
+        for chunk in streaming_chunks:
+            accumulator.observe(chunk)
+
     if result.choices[0].finish_reason is not None:  # if it's the last chunk
-        streaming_chunks.append(result)
+        if not isinstance(streaming_chunks, StreamAccumulator):
+            streaming_chunks.append(result)
+        try:
+            _ = result["object"]
+        except (KeyError, AttributeError, TypeError):
+            verbose_logger.exception("Error occurred building stream chunk in success logging: missing object")
+            return None
+        accumulator.observe(result)
         try:
             messages: Final = cast(list[dict[str, object]] | None, request_kwargs.get("messages", None))
-            complete_streaming_response = litellm.stream_chunk_builder(
-                chunks=streaming_chunks,
-                messages=messages,
-                start_time=start_time,
-                end_time=end_time,
-            )
+            complete_streaming_response = accumulator.build(messages=messages)
         except Exception as e:
             log_message: Final = "Error occurred building stream chunk in {} success logging: {}".format(
                 "async" if is_async else "sync", str(e)
@@ -276,7 +288,9 @@ def assemble_complete_response_from_streaming_chunks(
             verbose_logger.exception(log_message)
             complete_streaming_response = None
     else:
-        streaming_chunks.append(result)
+        if not isinstance(streaming_chunks, StreamAccumulator):
+            streaming_chunks.append(result)
+        accumulator.observe(result)
     return complete_streaming_response
 
 

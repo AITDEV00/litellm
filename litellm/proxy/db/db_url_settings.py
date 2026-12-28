@@ -136,6 +136,18 @@ def add_missing_query_params(url: str, params: Mapping[str, str | int | float]) 
     return urllib.parse.urlunsplit(parsed._replace(query=query))
 
 
+def apply_connection_limit(url: str, connection_limit: int) -> str:
+    """Return ``url`` with an explicit Prisma ``connection_limit``.
+
+    Shared by the gateway, collector and MCP broker so every Prisma query engine
+    is sized explicitly instead of falling back to the CPU-derived default. An
+    operator-pinned value on the URL wins.
+    """
+    if connection_limit < 1:
+        raise ValueError(f"connection_limit must be at least 1, got {connection_limit}")
+    return add_missing_query_params(url, MappingProxyType({"connection_limit": connection_limit}))
+
+
 LIBPQ_VERIFY_SSLMODES: Final[frozenset[str]] = frozenset({"verify-ca", "verify-full"})
 PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset({"sslmode", "sslcert", "sslaccept"})
 PEM_CERT_HEADER: Final = b"-----BEGIN CERTIFICATE-----"

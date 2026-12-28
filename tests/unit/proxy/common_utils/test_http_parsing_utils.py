@@ -35,7 +35,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 from fastapi import Request as Request_http_parsing
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.utils import _invalidate_model_cost_lowercase_map
-from starlette.types import Message
+from starlette.types import Message, Receive, Scope, Send
 from starlette.websockets import WebSocket
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -2247,3 +2247,131 @@ async def test_body_at_the_repair_limit_takes_the_json_read(
     )
     over_by_one: Final = await _signed_in(_request_with(body, "application/x-protobuf"))
     assert over_by_one == (_REFUSED if body.startswith(b'{"') else {})
+
+
+@pytest.mark.asyncio
+async def test_read_request_body_reraises_request_entity_too_large() -> None:
+    from litellm.proxy.middleware.request_size_limit_middleware import RequestEntityTooLarge
+
+    scope: Final = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"",
+    }
+
+    async def receive() -> Message:
+        raise RequestEntityTooLarge()
+
+    request: Final = Request(scope, receive)
+
+    with pytest.raises(RequestEntityTooLarge):
+        await read_request_body(request)
+
+
+@pytest.mark.asyncio
+async def test_request_size_limit_middleware_returns_413_for_a_chunked_body_read_by_read_request_body() -> None:
+    from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        request: Final = Request(scope, receive)
+        await read_request_body(request)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}", "more_body": False})
+
+    middleware: Final = RequestSizeLimitMiddleware(
+        app,
+        get_max_request_size_mb=lambda: 1,
+        is_request_size_limit_enabled=lambda: True,
+    )
+    inbound: Final = [
+        {"type": "http.request", "body": b"x" * (1024 * 1024), "more_body": True},
+        {"type": "http.request", "body": b"y", "more_body": False},
+    ]
+    sent: list[Message] = []  # mutable-ok: recorder for ASGI send messages
+
+    async def receive() -> Message:
+        return inbound.pop(0)
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await middleware(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+        send,
+    )
+
+    assert sent[0]["type"] == "http.response.start"
+    assert sent[0]["status"] == 413
+
+
+@pytest.mark.asyncio
+async def test_rewrite_request_model_patches_the_raw_body_without_full_reserialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original: Final = b'{ "model" : "gpt-4o", "messages": [{"role": "user", "content": "hi"}] }'
+    request: Final = _starlette_request(original, "application/json")
+    parsed: Final = await read_request_body(request)
+    assert parsed == {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
+
+    def _forbid_full_dump(value: object) -> bytes:
+        raise AssertionError("rewrite_request_model re-serialized the body")
+
+    monkeypatch.setattr(http_parsing_utils.meteorjson, "dumps", _forbid_full_dump)
+
+    http_parsing_utils.rewrite_request_model(parsed, request, "gpt-4.1-mini")
+
+    expected_body: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}
+    assert request._json == expected_body
+    assert request.scope["parsed_body"][1] == expected_body
+    assert request._body == original.replace(b'"gpt-4o"', b'"gpt-4.1-mini"')
+
+
+@pytest.mark.asyncio
+async def test_rewrite_request_model_inserts_a_missing_model_in_the_raw_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original: Final = b'{"messages":[{"role":"user","content":"hi"}]}'
+    request: Final = _starlette_request(original, "application/json")
+    parsed: Final = await read_request_body(request)
+    assert parsed == {"messages": [{"role": "user", "content": "hi"}]}
+
+    monkeypatch.setattr(
+        http_parsing_utils.meteorjson,
+        "dumps",
+        lambda value: (_ for _ in ()).throw(AssertionError("rewrite_request_model re-serialized the body")),
+    )
+
+    http_parsing_utils.rewrite_request_model(parsed, request, "gpt-4.1-mini")
+
+    assert json.loads(request._body) == {
+        "messages": [{"role": "user", "content": "hi"}],
+        "model": "gpt-4.1-mini",
+    }
+
+
+@pytest.mark.asyncio
+async def test_rewrite_request_model_handles_a_raw_body_without_a_model_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original: Final = b"{}"
+    request: Final = _starlette_request(original, "application/json")
+    parsed: Final = await read_request_body(request)
+    assert parsed == {}
+
+    monkeypatch.setattr(
+        http_parsing_utils.meteorjson,
+        "dumps",
+        lambda value: (_ for _ in ()).throw(AssertionError("rewrite_request_model re-serialized the body")),
+    )
+
+    http_parsing_utils.rewrite_request_model(parsed, request, "gpt-4.1-mini")
+
+    assert json.loads(request._body) == {"model": "gpt-4.1-mini"}

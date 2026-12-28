@@ -6,6 +6,10 @@
 #
 # This file carries reload-safe parameter tuning. Postmaster-context or static
 # parameters wait for a planned restart and backup window.
+#
+# NOTE for production prep/rollback: this manifest keeps max_connections at 500,
+# while live prod currently reports 200. Reconcile that drift before finalizing
+# the prod rollout and rollback plan.
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -46,7 +50,7 @@ spec:
       autovacuum_work_mem: 256MB
       checkpoint_timeout: 10min
       dynamic_shared_memory_type: posix
-      effective_cache_size: 6GB
+      effective_cache_size: 12GB
       full_page_writes: "on"
       idle_in_transaction_session_timeout: 60s
       jit: "off"
@@ -68,7 +72,7 @@ spec:
       max_worker_processes: "32"
       pg_stat_statements.max: "10000"
       pg_stat_statements.track: all
-      shared_buffers: 256MB
+      shared_buffers: 4GB
       shared_memory_type: mmap
       shared_preload_libraries: ""
       ssl_max_protocol_version: TLSv1.3
@@ -94,11 +98,11 @@ spec:
     updateInterval: 30
   resources:
     limits:
-      cpu: "1"
-      memory: 8G
+      cpu: "8"
+      memory: 16Gi
     requests:
-      cpu: 500m
-      memory: 2G
+      cpu: "2"
+      memory: 8Gi
   smartShutdownTimeout: 180
   startDelay: 30
   stopDelay: 100

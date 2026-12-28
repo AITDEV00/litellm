@@ -1,0 +1,46 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: litellm-mcp-broker
+  namespace: adeo-litellm
+spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  - ports:
+    - port: 5432
+      protocol: TCP
+    - port: 9000
+      protocol: TCP
+    to:
+    - podSelector: {}
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: litellm-proxy
+    ports:
+    - port: 9091
+      protocol: TCP
+    - port: 9092
+      protocol: TCP
+  - ports:
+    - port: 8093
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app: litellm-mcp-broker
+  policyTypes:
+  - Ingress
+  - Egress

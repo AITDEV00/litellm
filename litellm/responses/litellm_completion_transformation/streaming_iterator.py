@@ -12,7 +12,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
-from litellm.main import stream_chunk_builder
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import StreamAccumulator
 from litellm.responses.litellm_completion_transformation.custom_tools import (
     build_tool_call_item_kwargs,
     extract_custom_tool_names,
@@ -155,9 +155,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
         self.custom_llm_provider: str | None = custom_llm_provider
         self.litellm_metadata: Mapping[str, object] | None = litellm_metadata or {}
-        # Store lightweight dict snapshots for stream_chunk_builder to reduce
-        # repeated Pydantic attribute access in end-of-stream assembly.
-        self.collected_chat_completion_chunks: list[dict[str, object]] = []
+        self._chat_completion_accumulator: StreamAccumulator = StreamAccumulator()
         self.finished: bool = False
         self.litellm_logging_obj = litellm_custom_stream_wrapper.logging_obj
         self.sent_response_created_event: bool = False
@@ -837,10 +835,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def create_litellm_model_response(self) -> ModelResponse | None:
         response: Final = cast(
             ModelResponse | None,
-            stream_chunk_builder(
-                chunks=self.collected_chat_completion_chunks,
-                logging_obj=self.litellm_logging_obj,
-            ),
+            self._chat_completion_accumulator.build(logging_obj=self.litellm_logging_obj),
         )
         if response is not None and self._accumulated_provider_specific_fields:
             response_hidden_params: Final = get_or_create_hidden_params(response)
@@ -849,26 +844,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
             provider_specific_fields.update(self._accumulated_provider_specific_fields)
         return response
-
-    @staticmethod
-    def _snapshot_chunk_for_stream_chunk_builder(
-        chunk: ModelResponseStream,
-    ) -> dict[str, object]:
-        """
-        Convert a streaming chunk into a plain dict for end-of-stream assembly.
-        Keep _hidden_params so downstream usage/header behavior is preserved.
-        """
-        chunk_dict: Final = chunk.model_dump()
-        hidden_params: Final = getattr(chunk, "_hidden_params", None)
-        if hidden_params is not None:
-            chunk_dict["_hidden_params"] = dict(hidden_params) if isinstance(hidden_params, dict) else hidden_params
-        if (
-            chunk_dict.get("usage") is None
-            and isinstance(hidden_params, dict)
-            and hidden_params.get("usage") is not None
-        ):
-            chunk_dict["usage"] = hidden_params["usage"]
-        return chunk_dict
 
     def create_reasoning_summary_text_done_event(
         self,
@@ -1215,9 +1190,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         self._queue_web_search_calls_opening_the_output(chunk)
                         self._ensure_output_item_for_chunk(chunk)
                         # Proceed to transformation
-                        self.collected_chat_completion_chunks.append(
-                            self._snapshot_chunk_for_stream_chunk_builder(chunk)
-                        )
+                        self._chat_completion_accumulator.observe(chunk)
                         if self._reasoning_active and not self._reasoning_done_emitted:
                             # Incrementally accumulate reasoning content instead of
                             # calling stream_chunk_builder on every chunk (O(n²))
@@ -1325,9 +1298,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     # finish_reason (e.g. content_filter) is captured even when
                     # _ensure_output_item_for_chunk queues events on the same chunk.
                     # This mirrors the async path (see __anext__).
-                    self.collected_chat_completion_chunks.append(
-                        self._snapshot_chunk_for_stream_chunk_builder(cast(ModelResponseStream, chunk))
-                    )
+                    self._chat_completion_accumulator.observe(chunk)
                     self._queue_arrived_web_search_calls(chunk)
                     response_api_chunk = self._transform_chat_completion_chunk_to_response_api_chunk(chunk)
                     if response_api_chunk:
@@ -1470,10 +1441,26 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return False
         return not any(getattr(part, "text", None) for part in getattr(item, "content", None) or ())
 
+    @property
+    def collected_chat_completion_chunks(self) -> list[ModelResponseStream]:
+        override: Final = getattr(self, "_legacy_collected_chunks", None)
+        if override is not None:
+            return cast(list[ModelResponseStream], override)  # cast-ok: legacy test double injects raw chunks
+        return self._chat_completion_accumulator.materialize_chunks()
+
+    @collected_chat_completion_chunks.setter
+    def collected_chat_completion_chunks(self, chunks: list[ModelResponseStream]) -> None:
+        self._legacy_collected_chunks = chunks
+
+    def _all_streamed_chunks_accumulator(self) -> StreamAccumulator:
+        wrapper: Final = self.litellm_custom_stream_wrapper
+        if isinstance(wrapper, litellm.CustomStreamWrapper):
+            return wrapper.stream_accumulator
+        return self._chat_completion_accumulator
+
     def _with_usage_of_every_streamed_chunk(self, built: ModelResponse, messages: Sequence[object]) -> ModelResponse:
         try:
-            every_chunk: Final = stream_chunk_builder(
-                chunks=self.litellm_custom_stream_wrapper.chunks,
+            every_chunk: Final = self._all_streamed_chunks_accumulator().build(
                 messages=messages,
                 logging_obj=self.litellm_logging_obj,
             )
@@ -1500,15 +1487,20 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         from every chunk the provider sent, so a usage-only chunk such as Anthropic's
         message_start bills its input count instead of LiteLLM's estimate.
         """
-        relayed_or_kept: Final = self.collected_chat_completion_chunks or self.litellm_custom_stream_wrapper.chunks
-        if self.completed_response is not None or not relayed_or_kept:
+        if self.completed_response is not None:
+            return None
+        accumulator: Final = (
+            self._chat_completion_accumulator
+            if not self._chat_completion_accumulator.is_empty
+            else self._all_streamed_chunks_accumulator()
+        )
+        if accumulator.is_empty:
             return None
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
             input=self.request_input,
             responses_api_request=dict(self.responses_api_request),
         )
-        built: Final = stream_chunk_builder(
-            chunks=relayed_or_kept,
+        built: Final = accumulator.build(
             messages=messages,
             logging_obj=self.litellm_logging_obj,
         )

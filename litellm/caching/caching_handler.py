@@ -27,7 +27,12 @@ import litellm
 from litellm._internal_context import post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.caching.caching import S3Cache, record_cache_write_skip, response_cache_phase
+from litellm.caching.caching import (
+    S3Cache,
+    record_cache_write_skip,
+    response_cache_phase,
+    response_payload_lower_bound_bytes,
+)
 from litellm.constants import CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS, RESPONSE_CACHE_EXCLUDED_PROVIDERS
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
@@ -41,6 +46,7 @@ from litellm.litellm_core_utils.llm_response_utils.transcriptions import (
 from litellm.litellm_core_utils.logging_utils import (
     assemble_complete_response_from_streaming_chunks,
 )
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import StreamAccumulator
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
 from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.audio_transcription import NativeAudioDocumentResponse
@@ -289,8 +295,8 @@ class LLMCachingHandler:
     ):
         from litellm.caching import DualCache, RedisCache
 
-        self.async_streaming_chunks: list[object] = []
-        self.sync_streaming_chunks: list[object] = []
+        self.async_streaming_accumulator: StreamAccumulator = StreamAccumulator()
+        self.sync_streaming_accumulator: StreamAccumulator = StreamAccumulator()
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
         self.preset_cache_key: str | None = None
         self.original_function = original_function
@@ -1208,8 +1214,15 @@ class LLMCachingHandler:
                         )
                     )
                 else:
-                    result_json: Final = cacheable_result.model_dump_json(exclude_unset=True)
                     max_response_bytes: Final = getattr(cache, "max_response_bytes", None)
+                    if (
+                        max_response_bytes is not None
+                        and response_payload_lower_bound_bytes(cacheable_result) > max_response_bytes
+                    ):
+                        record_cache_write_skip("max_response_bytes")
+                        verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+                        return
+                    result_json: Final = cacheable_result.model_dump_json(exclude_unset=True)
                     if max_response_bytes is not None and len(result_json.encode("utf-8")) > max_response_bytes:
                         record_cache_write_skip("max_response_bytes")
                         verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
@@ -1336,7 +1349,7 @@ class LLMCachingHandler:
 
 
         - If 'streaming_chunk' has a 'finish_reason' then assemble a litellm.ModelResponse object
-        - Else append the chunk to self.async_streaming_chunks
+        - Else observe the chunk in self.async_streaming_accumulator
 
         """
 
@@ -1351,7 +1364,7 @@ class LLMCachingHandler:
                 start_time=self.start_time,
                 end_time=datetime.datetime.now(),
                 request_kwargs=self.request_kwargs,
-                streaming_chunks=self.async_streaming_chunks,
+                streaming_chunks=self.async_streaming_accumulator,
                 is_async=True,
             )
         )
@@ -1380,7 +1393,7 @@ class LLMCachingHandler:
                 start_time=self.start_time,
                 end_time=datetime.datetime.now(),
                 request_kwargs=self.request_kwargs,
-                streaming_chunks=self.sync_streaming_chunks,
+                streaming_chunks=self.sync_streaming_accumulator,
                 is_async=False,
             )
         )

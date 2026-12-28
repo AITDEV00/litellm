@@ -2053,3 +2053,107 @@ def test_get_modified_max_tokens_leaves_a_gemini_4_long_decode_budget_alone(monk
         )
         == 200_000
     )
+
+
+def _b64_data_url(data: bytes) -> str:
+    return "data:image/png;base64," + base64.b64encode(data).decode()
+
+
+def _synthetic_png(width: int, height: int) -> bytes:
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + (13).to_bytes(4, "big")
+        + b"IHDR"
+        + width.to_bytes(4, "big")
+        + height.to_bytes(4, "big")
+        + b"\x08\x06\x00\x00\x00"
+    )
+
+
+def _synthetic_gif(width: int, height: int) -> bytes:
+    return b"GIF89a" + width.to_bytes(2, "little") + height.to_bytes(2, "little") + b"\x00" * 8
+
+
+def _synthetic_webp(header: bytes, width: int, height: int) -> bytes:
+    data = bytearray(32)
+    data[0:4] = b"RIFF"
+    data[8:12] = b"WEBP"
+    data[12:16] = header
+    if header == b"VP8X":
+        data[24:27] = (width - 1).to_bytes(3, "little")
+        data[27:30] = (height - 1).to_bytes(3, "little")
+    elif header == b"VP8 ":
+        data[26:28] = width.to_bytes(2, "little")
+        data[28:30] = height.to_bytes(2, "little")
+    elif header == b"VP8L":
+        bits: Final = (width - 1) | ((height - 1) << 14)
+        data[21:25] = bits.to_bytes(4, "little")
+    return bytes(data)
+
+
+def _synthetic_jpeg(width: int, height: int) -> bytes:
+    app0_payload: Final = b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    sof_payload: Final = b"\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x01\x01\x11\x00"
+    return (
+        b"\xff\xd8"
+        + b"\xff\xe0"
+        + (len(app0_payload) + 2).to_bytes(2, "big")
+        + app0_payload
+        + b"\xff\xc0"
+        + (len(sof_payload) + 2).to_bytes(2, "big")
+        + sof_payload
+    )
+
+
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        (_synthetic_png(768, 432), (768, 432)),
+        (_synthetic_gif(320, 240), (320, 240)),
+        (_synthetic_webp(b"VP8X", 1024, 512), (1024, 512)),
+        (_synthetic_webp(b"VP8 ", 640, 360), (640, 360)),
+        (_synthetic_webp(b"VP8L", 800, 600), (800, 600)),
+        (_synthetic_jpeg(640, 480), (640, 480)),
+    ],
+    ids=["png", "gif", "webp-vp8x", "webp-vp8", "webp-vp8l", "jpeg"],
+)
+def test_get_image_dimensions_matches_full_decode_for_valid_images(
+    image: bytes, expected: tuple[int, int]
+) -> None:
+    from litellm.litellm_core_utils.token_counter import get_image_dimensions
+
+    assert get_image_dimensions(_b64_data_url(image)) == expected
+
+
+def test_get_image_dimensions_decodes_only_a_prefix_of_a_large_data_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.litellm_core_utils import token_counter as token_counter_module
+
+    calls: list[int] = []  # mutable-ok: recorder for the bounded b64decode wrapper
+    original_b64decode: Final = token_counter_module.base64.b64decode
+
+    def _bounded_b64decode(data: str, *args: object, **kwargs: object) -> bytes:
+        calls.append(len(data))
+        assert len(data) <= 4096
+        return original_b64decode(data, *args, **kwargs)  # pyright: ignore[reportArgumentType]  # passes through the stdlib call unchanged
+
+    monkeypatch.setattr(token_counter_module.base64, "b64decode", _bounded_b64decode)
+
+    data_url: Final = _b64_data_url(_synthetic_png(768, 432) + b"x" * (2 * 1024 * 1024))
+    assert token_counter_module.get_image_dimensions(data_url) == (768, 432)
+    assert calls
+
+
+@pytest.mark.parametrize(
+    "data_url",
+    [
+        "data:image/png;base64," + "not-base64!!!",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xe0\x00\x02").decode(),
+        "not-a-data-uri",
+    ],
+)
+def test_get_image_dimensions_falls_back_to_default_dimensions_for_malformed_images(data_url: str) -> None:
+    from litellm.constants import DEFAULT_IMAGE_HEIGHT, DEFAULT_IMAGE_WIDTH
+    from litellm.litellm_core_utils.token_counter import get_image_dimensions
+
+    assert get_image_dimensions(data_url) == (DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT)

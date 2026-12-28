@@ -15,6 +15,19 @@ import yaml
 LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 OVERLAYS: Final = LAYER_ROOT / "deploy" / "overlays"
 
+# Prod-only config keys wiring the gateway to the dedicated cache and
+# coordination Redis Services; dev keeps the shared base wiring.
+PROD_STATE_CONFIG_KEYS: Final = frozenset(
+    {
+        "general_settings.coordination_redis.host",
+        "general_settings.coordination_redis.port",
+        "general_settings.coordination_redis.password",
+        "general_settings.coordination_redis.max_connections",
+        "litellm_settings.cache_params.host",
+        "litellm_settings.cache_params.port",
+    }
+)
+
 
 def render_overlay(overlay: str) -> list[dict]:
     result = subprocess.run(

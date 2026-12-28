@@ -184,6 +184,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import StreamAccumulator
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.llms import load_guardrail_translation_mappings
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -587,6 +588,17 @@ class _UpstreamStreamBoundary(Generic[_T]):
 @runtime_checkable
 class _ClosableAsyncIterator(Protocol):
     def aclose(self) -> object: ...
+
+
+@runtime_checkable
+class _ChatStreamProvider(Protocol):
+    def build_streamed_response(
+        self,
+        *,
+        messages: Sequence[object] | None = None,
+        logging_obj: Logging | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
+    ) -> object: ...
 
 
 class _StreamIteratorHook(Protocol[_T]):
@@ -1963,7 +1975,11 @@ class ProxyLogging:
         self.file_usage_cache: Final = InternalUsageCache(
             dual_cache=DualCache(in_memory_cache=InMemoryCache(max_size_in_memory=FILE_USAGE_MAX_TRACKED_COUNTERS))
         )
-        self.max_parallel_request_limiter = PROXY_MaxParallelRequestsHandler(self.internal_usage_cache)
+        self.max_parallel_request_limiter = (
+            PROXY_MaxParallelRequestsHandler(self.internal_usage_cache)
+            if os.getenv("LEGACY_MULTI_INSTANCE_RATE_LIMITING", "false").lower() == "true"
+            else None
+        )
         self.cache_control_check = PROXY_CacheControlCheck()
         self.alerting: list[str] | None = None
         self.alerting_threshold: float = 300  # default to 5 min. threshold
@@ -2130,7 +2146,9 @@ class ProxyLogging:
             passed_in_args: Final[Mapping[str, object]] = {
                 name: value for name, value in available_args.items() if name in expected_args
             }
-            proxy_hook_obj: Final[CustomLogger] = cast(CustomLogger, proxy_hook(**passed_in_args))
+            proxy_hook_obj = cast(  # cast-ok: callback class narrowed by hook config
+                CustomLogger, proxy_hook(**passed_in_args)
+            )
             if hasattr(proxy_hook_obj, "update_variables") and llm_router is not None:
                 proxy_hook_obj.update_variables(llm_router=llm_router)
             litellm.logging_callback_manager.add_litellm_callback(proxy_hook_obj)
@@ -4916,14 +4934,14 @@ class ProxyLogging:
             )
             guarded_layers.append(current_response)
 
-        served_chunks: Final[list[object]] = []  # mutable-ok: accumulates while yielding to the client
+        served_accumulator: Final = StreamAccumulator()
         try:
             async for chunk in current_response:
-                served_chunks.append(chunk)
+                served_accumulator.observe(chunk)
                 yield chunk
         except (GeneratorExit, asyncio.CancelledError):
             await ProxyLogging._close_guarded_layers(guarded_layers)
-            await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+            await ProxyLogging._record_served_stream_output(request_data, served_accumulator)
             raise
         except Exception as e:
             unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(
@@ -4935,7 +4953,7 @@ class ProxyLogging:
             if unlogged_billing is None and not ProxyLogging._discard_deferred_stream_logging_for_failure(
                 request_data, e
             ):
-                await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+                await ProxyLogging._record_served_stream_output(request_data, served_accumulator)
                 ProxyLogging.drop_unfinished_chat_stream_dispatch(
                     request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
                     upstream,
@@ -4947,7 +4965,7 @@ class ProxyLogging:
                 raise
             await ProxyLogging._bill_refused_stream(
                 request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
-                served_chunks,
+                served_accumulator,
                 unlogged_billing,
                 partial(
                     self.post_call_failure_hook,
@@ -4962,7 +4980,7 @@ class ProxyLogging:
         # completed.  unified_guardrail writes guardrail_information during
         # its end-of-stream block (inside current_response), so by the time
         # we reach this point the metadata is fully populated.
-        await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+        await ProxyLogging._record_served_stream_output(request_data, served_accumulator)
         ProxyLogging.drop_unfinished_chat_stream_dispatch(
             request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
             upstream,
@@ -5222,11 +5240,18 @@ class ProxyLogging:
                 )
 
     @staticmethod
-    async def _record_served_stream_output(request_data: Mapping[str, object], served_chunks: Sequence[object]) -> None:
+    async def _record_served_stream_output(
+        request_data: Mapping[str, object],
+        served_chunks: Sequence[object] | StreamAccumulator,
+    ) -> None:
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if not isinstance(logging_obj, Logging):
             return
-        texts: Final = await offload_token_count(served_stream_output_texts)(served_chunks)
+        texts: Final = (
+            await offload_token_count(StreamAccumulator.served_texts)(served_chunks)
+            if isinstance(served_chunks, StreamAccumulator)
+            else await offload_token_count(served_stream_output_texts)(served_chunks)
+        )
         record_served_output_texts(logging_obj.model_call_details, texts)
 
     @staticmethod
@@ -5287,7 +5312,7 @@ class ProxyLogging:
     def drop_unfinished_chat_stream_dispatch(request_data: Mapping[str, object], provider_stream: object) -> None:
         """A chat stream bridged to the Responses API parks its inner stream's dispatch before the chat wrapper
         finishes, where a plain chat stream parks nothing, so a stream cut off there ends as a plain one would."""
-        if not isinstance(getattr(provider_stream, "chunks", None), list):
+        if not isinstance(provider_stream, _ChatStreamProvider):
             return
         match request_data.get("litellm_logging_obj"):
             case Logging(_deferred_stream_complete_args=(BilledRoundsDispatch() as billed,)) as logging_obj:
@@ -5325,7 +5350,7 @@ class ProxyLogging:
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if not isinstance(logging_obj, Logging) or not isinstance(error, _STREAM_REFUSAL_ERRORS):
             return False
-        if logging_obj.stream_success_claimed or not isinstance(getattr(provider_stream, "chunks", None), list):
+        if logging_obj.stream_success_claimed or not isinstance(provider_stream, _ChatStreamProvider):
             return False
         if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
             return False
@@ -5360,7 +5385,7 @@ class ProxyLogging:
     @staticmethod
     async def _bill_refused_stream(
         request_data: Mapping[str, object],
-        served_chunks: Sequence[object],
+        served_chunks: Sequence[object] | StreamAccumulator,
         unlogged_billing: "Callable[[Logging], Awaitable[None]] | None",
         fail_request: Callable[[], Awaitable[HTTPException | None]],
     ) -> None:
@@ -5383,7 +5408,7 @@ class ProxyLogging:
     @staticmethod
     async def _record_refused_stream(
         request_data: Mapping[str, object],
-        served_chunks: Sequence[object],
+        served_chunks: Sequence[object] | StreamAccumulator,
         unlogged_billing: "Callable[[Logging], Awaitable[None]] | None",
     ) -> None:
         await ProxyLogging._record_served_stream_output(request_data, served_chunks)
@@ -5402,13 +5427,13 @@ class ProxyLogging:
 
     @staticmethod
     def _assemble_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
-        from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
-
-        chunks: Final = list(object_items(getattr(provider_stream, "chunks", None)))
-        if not chunks:
+        if not isinstance(provider_stream, _ChatStreamProvider):
             return None
         messages: Final = list(object_items(getattr(provider_stream, "messages", None)))
-        assembled: Final = stream_chunk_builder(chunks=chunks, messages=messages or None, logging_obj=logging_obj)
+        assembled: Final = provider_stream.build_streamed_response(
+            messages=messages or None,
+            logging_obj=logging_obj,
+        )
         return assembled if isinstance(assembled, ModelResponse) else None
 
     @staticmethod

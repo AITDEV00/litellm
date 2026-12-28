@@ -59,6 +59,20 @@ def test_proxy_logging_init_missing_cache_raises():
         ProxyLogging()  # type: ignore[call-arg]
 
 
+def test_proxy_logging_skips_legacy_parallel_limiter_by_default(monkeypatch, mock_callbacks_disabled):
+    monkeypatch.delenv("LEGACY_MULTI_INSTANCE_RATE_LIMITING", raising=False)
+    proxy_logging = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    assert proxy_logging.max_parallel_request_limiter is None
+
+
+def test_proxy_logging_constructs_legacy_parallel_limiter_with_flag(monkeypatch, mock_callbacks_disabled):
+    from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+
+    monkeypatch.setenv("LEGACY_MULTI_INSTANCE_RATE_LIMITING", "true")
+    proxy_logging = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    assert isinstance(proxy_logging.max_parallel_request_limiter, PROXY_MaxParallelRequestsHandler)
+
+
 # ---------------------------------------------------------------------------
 # update_values
 # ---------------------------------------------------------------------------

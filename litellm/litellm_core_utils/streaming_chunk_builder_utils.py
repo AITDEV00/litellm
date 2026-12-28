@@ -1,19 +1,19 @@
 import base64
 import builtins
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import chain, groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, TypeAlias, TypedDict, Union, cast
+from typing import TYPE_CHECKING, Final, Optional, TypeAlias, TypedDict, cast
 
 from pydantic import BaseModel
 from typing_extensions import ReadOnly, Required
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import BEDROCK_TRACE_FIELDS, object_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
@@ -21,15 +21,17 @@ from litellm.types.llms.openai import (
     ChatCompletionAssistantContentValue,
     ChatCompletionAudioDelta,
 )
+from litellm.types.llms.vertex_ai import VERTEX_AI_PROVIDER_METADATA_FIELDS
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
     ChatCompletionDeltaCustomToolCall,
-    ChatCompletionDeltaCustomToolCallPayload,
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    ChatCompletionRedactedThinkingBlock,
+    ChatCompletionThinkingBlock,
     Choices,
     CompletionTokensDetails,
     CompletionTokensDetailsWrapper,
@@ -54,10 +56,6 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.types.litellm_core_utils.streaming_chunk_builder_utils import (
         UsagePerChunk,
-    )
-    from litellm.types.llms.openai import (
-        ChatCompletionRedactedThinkingBlock,
-        ChatCompletionThinkingBlock,
     )
 
 
@@ -245,8 +243,1099 @@ def apply_grounding_request_counts(
     return counted.model_copy(update=updates)
 
 
+def _as_string_dict(value: object) -> dict[str, object] | None:
+    if isinstance(value, dict):
+        return cast(dict[str, object], value)  # cast-ok: runtime dict fields validated at read sites
+    return None
+
+
+def _field_of(obj: object, key: str, default: object = None) -> object:
+    mapping: Final = as_str_mapping(obj)
+    if mapping is not None:
+        return mapping.get(key, default)
+    getter: Final = getattr(obj, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except TypeError:
+            return getattr(obj, key, default)
+    return getattr(obj, key, default)
+
+
+def _chunk_delta(choice: object) -> object:
+    delta: Final = _field_of(choice, "delta", None)
+    return {} if delta is None else delta
+
+
+def _chunk_hidden_params(chunk: object) -> object:
+    chunk_mapping: Final = as_str_mapping(chunk)
+    if chunk_mapping is not None:
+        return chunk_mapping.get("_hidden_params", {})
+    return getattr(chunk, "_hidden_params", None)
+
+
+def _apply_response_hidden_params(model_response: ModelResponse | None, hidden_params: object) -> None:
+    if model_response is None or not hasattr(model_response, "_hidden_params"):
+        return
+    hidden_dict: Final = _as_string_dict(hidden_params)
+    if hidden_dict is not None:
+        set_hidden_params(model_response, hidden_dict)
+    else:
+        setattr(model_response, HIDDEN_PARAMS_ATTR, hidden_params)
+
+
+def _apply_last_hidden_provider_specific_fields(model_response: ModelResponse, present: bool, fields: object) -> None:
+    fields_mapping: Final = as_str_mapping(fields)
+    if not present or fields_mapping is None:
+        return
+    existing: Final = model_response.hidden_params.setdefault("provider_specific_fields", {})
+    existing_mapping: Final = _as_string_dict(existing)
+    if existing_mapping is not None:
+        existing_mapping.update(fields_mapping)
+
+
+def _apply_bedrock_guardrail_trace_accumulated(
+    carried: Mapping[str, object], response: ModelResponse, logging_obj: Optional["Logging"]
+) -> None:
+    for field, trace in carried.items():
+        setattr(response, field, trace)
+    if logging_obj is not None:
+        logging_obj.record_native_bedrock_guardrail(response)
+
+
+def _apply_accumulated_vertex_metadata(
+    response: ModelResponse,
+    vertex_metadata: Mapping[str, list[object]],  # mutable-ok: accepts accumulated per-field values
+    logging_obj: Optional["Logging"],
+) -> None:
+    if not vertex_metadata:
+        return
+    ChunkProcessor.apply_provider_assembled_streaming_metadata(response, [dict(vertex_metadata)], logging_obj)
+
+
+def _vertex_stream_chunk_attr(chunk: object, field_name: str) -> object:
+    chunk_mapping: Final = as_str_mapping(chunk)
+    if chunk_mapping is not None:
+        value: Final = chunk_mapping.get(field_name)
+        if value is not None:
+            return value
+        model_extra: Final = _as_string_dict(chunk_mapping.get("model_extra"))
+        if model_extra is not None:
+            extra_value: Final = model_extra.get(field_name)
+            if extra_value is not None:
+                return extra_value
+        hidden_params: Final = _as_string_dict(chunk_mapping.get("_hidden_params"))
+        if hidden_params is not None:
+            return hidden_params.get(field_name)
+        return None
+    return getattr(chunk, field_name, None)
+
+
+_ANTHROPIC_SERVED_TEXT_EVENT_TYPES: Final = frozenset(
+    {
+        "message_start",
+        "message_delta",
+        "message_stop",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "ping",
+        "error",
+    }
+)
+
+
+class StreamAccumulator:
+    """Compact incremental state behind stream_chunk_builder's response assembly.
+
+    Observes each streaming chunk once and keeps only derived state (assembled text,
+    merged tool calls/thinking/audio, usage summary, metadata). Nothing here retains
+    the per-chunk objects or a duplicate list of chunk text, so retained memory is
+    O(output bytes) rather than O(chunk count).
+    """
+
+    def __init__(self) -> None:
+        self._chunk_count: int = 0
+        self._id: object = ""
+        self._object: object = None
+        self._created: object = None
+        self._first_chunk_model: object = None
+        self._model: object = None
+        self._system_fingerprint: object = None
+        self._first_provider_specific_fields: object = None
+        self._first_hidden_params: object = {}
+        self._role: str = "assistant"
+        self._role_seen: bool = False
+        self._finish_reason: object = "stop"
+        self._service_tier: str | None = None
+        self._prm_first: str | None = None
+        self._prm_diff: str | None = None
+        self._last_hidden_psf_present: bool = False
+        self._last_hidden_psf: object = None
+        self._bedrock_trace: Mapping[str, object] = MappingProxyType({})
+        self._is_text_completion: bool = False
+        self._text_completion_parts: list[str] = []  # mutable-ok: incremental accumulation state
+        self._text_completion_finish: object = None
+        self._text_completion_logprobs: object = None
+        self._simple_text: bool = True
+        self._simple_parts: list[str] = []  # mutable-ok: incremental accumulation state
+        self._content_seen: bool = False
+        self._content_parts: list[str] = []  # mutable-ok: incremental accumulation state
+        self._reasoning_content_seen: bool = False
+        self._reasoning_content_parts: list[str] = []  # mutable-ok: incremental accumulation state
+        self._function_call_seen: bool = False
+        self._function_call_name: object = None
+        self._function_call_name_seen: bool = False
+        self._function_call_parts: list[str] = []  # mutable-ok: incremental accumulation state
+        self._tool_call_seen: bool = False
+        self._tool_call_map: dict[_ToolCallKey, _ToolCallAccumulator] = {}  # mutable-ok: incremental accumulation state
+        self._tool_call_fragments: dict[  # mutable-ok: incremental accumulation state
+            tuple[_ToolCallKey, str], list[str]
+        ] = {}
+        self._thinking_seen: bool = False
+        self._thinking_blocks: list[  # mutable-ok: incremental accumulation state
+            ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock
+        ] = []
+        self._thinking_parts: list[str] = []  # mutable-ok: incremental accumulation state
+        self._thinking_signature: object = None
+        self._audio_seen: bool = False
+        self._audio_bytes: bytearray = bytearray()
+        self._audio_transcript_parts: list[str] = []  # mutable-ok: incremental accumulation state
+        self._audio_expires_at: object = None
+        self._audio_id: object = None
+        self._annotations_seen: bool = False
+        self._annotations: list[object] = []  # mutable-ok: incremental accumulation state
+        self._images_seen: bool = False
+        self._images: list[object] = []  # mutable-ok: incremental accumulation state
+        self._provider_fields_combined: dict[str, object] = {}  # mutable-ok: incremental accumulation state
+        self._provider_fields_citations: list[object] = []  # mutable-ok: incremental accumulation state
+        self._provider_fields_seen: bool = False
+        self._reasoning_items: list[object] = []  # mutable-ok: incremental accumulation state
+        self._vertex_metadata: dict[str, list[object]] = {}  # mutable-ok: incremental accumulation state
+        self._served_parts_by_choice: dict[int, list[str]] = {}  # mutable-ok: incremental served text per choice
+        self._max_choice_index: int = -1
+        self._saw_usage: bool = False
+        self._usage_prompt_tokens: int | None = None
+        self._usage_completion_tokens: int | None = None
+        self._usage_completion_updates: int = 0
+        self._usage_cache_creation_input_tokens: int | None = None
+        self._usage_cache_read_input_tokens: int | None = None
+        self._usage_server_tool_use: ServerToolUse | None = None
+        self._usage_web_search_requests: int | None = None
+        self._usage_google_maps_grounding_requests: int | None = None
+        self._usage_completion_tokens_details: CompletionTokensDetails | None = None
+        self._usage_prompt_tokens_details: PromptTokensDetailsWrapper | None = None
+        self._usage_cache_creation_token_details: CacheCreationTokenDetails | None = None
+        self._usage_cost: float | None = None
+        self._usage_inference_geo: str | None = None
+        self._usage_speed: str | None = None
+        self._saw_finish_reason: bool = False
+        self._saw_anthropic_message_start: bool = False
+        self._raw_sse_pending: bytearray = bytearray()
+        self._raw_sse_seen: bool = False
+        self._raw_sse_is_anthropic: bool = False
+        self._raw_sse_has_message_start: bool = False
+
+    def observe(self, chunk: object) -> None:
+        self._chunk_count += 1
+        if isinstance(chunk, (str, bytes, bytearray)):
+            self._observe_raw_sse_chunk(chunk)
+            return
+        self._observe_metadata(chunk)
+        self._observe_text_completion(chunk)
+        self._observe_served_text(chunk)
+        self._observe_content_fields(chunk)
+        self._observe_tool_calls(chunk)
+        self._observe_function_call(chunk)
+        self._observe_thinking(chunk)
+        self._observe_audio(chunk)
+        self._observe_annotations_and_images(chunk)
+        self._observe_provider_fields(chunk)
+        self._observe_reasoning_items(chunk)
+        self._observe_vertex_metadata(chunk)
+        self._observe_usage(chunk)
+
+    @property
+    def is_empty(self) -> bool:
+        return self._chunk_count == 0
+
+    @property
+    def chunk_count(self) -> int:
+        return self._chunk_count
+
+    def served_text_for_choice(self, index: int = 0) -> str:
+        parts: Final = self._served_parts_by_choice.get(index)
+        return "".join(parts) if parts is not None else ""
+
+    def served_texts(self) -> tuple[str | None, ...] | None:
+        self._drain_raw_sse_events(final=True)
+        if self._raw_sse_seen and (not self._raw_sse_is_anthropic or not self._raw_sse_has_message_start):
+            return None
+        if self._max_choice_index < 0:
+            return None
+        texts: Final = tuple(
+            "".join(parts) if (parts := self._served_parts_by_choice.get(index)) is not None else None
+            for index in range(self._max_choice_index + 1)
+        )
+        return texts if any(text is not None for text in texts) else None
+
+    def _append_served_part(self, choice_index: int, text: str) -> None:
+        self._max_choice_index = max(self._max_choice_index, choice_index)
+        self._served_parts_by_choice.setdefault(choice_index, []).append(text)
+
+    def _observe_served_text(self, chunk: object) -> None:
+        for choice in ChunkProcessor.chunk_choices(chunk):
+            raw_index = _field_of(choice, "index", 0)
+            choice_index = raw_index if isinstance(raw_index, int) else 0
+            self._max_choice_index = max(self._max_choice_index, choice_index)
+            delta = _chunk_delta(choice)
+            content = _field_of(delta, "content", None)
+            if isinstance(content, str):
+                self._append_served_part(choice_index, content)
+            elif isinstance(_field_of(choice, "text", None), str):
+                text = cast(str, _field_of(choice, "text", None))  # cast-ok: narrowed by isinstance above
+                self._append_served_part(choice_index, text)
+
+    def _observe_raw_sse_chunk(self, chunk: str | bytes | bytearray) -> None:
+        self._raw_sse_seen = True
+        raw: Final = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+        self._raw_sse_pending.extend(raw)
+        self._drain_raw_sse_events(final=False)
+
+    def _drain_raw_sse_events(self, *, final: bool) -> None:
+        if not self._raw_sse_pending:
+            return
+        while (boundary := self._raw_sse_pending.find(b"\n\n")) != -1:
+            frame = bytes(self._raw_sse_pending[:boundary])
+            del self._raw_sse_pending[: boundary + 2]
+            self._observe_raw_sse_frame(frame)
+        if final and self._raw_sse_pending:
+            frame = bytes(self._raw_sse_pending)
+            self._raw_sse_pending.clear()
+            self._observe_raw_sse_frame(frame)
+
+    def _observe_raw_sse_frame(self, frame: bytes) -> None:
+        from litellm.llms.anthropic.pass_through.stream_assembly import extract_sse_data
+
+        try:
+            event_text: Final = frame.decode("utf-8")
+        except UnicodeDecodeError:
+            return
+        event_data: Final = as_str_mapping(extract_sse_data(event_text))
+        if event_data is None:
+            return
+        event_type: Final = event_data.get("type")
+        if not isinstance(event_type, str):
+            return
+        if event_type in _ANTHROPIC_SERVED_TEXT_EVENT_TYPES:
+            self._raw_sse_is_anthropic = True
+        if event_type == "message_start" and as_str_mapping(event_data.get("message")) is not None:
+            self._raw_sse_has_message_start = True
+            self._max_choice_index = max(self._max_choice_index, 0)
+            self._served_parts_by_choice.setdefault(0, [])
+        if event_type == "content_block_start":
+            block: Final = as_str_mapping(event_data.get("content_block"))
+            if block is not None and block.get("type") == "text" and isinstance(block.get("text"), str):
+                self._append_served_part(0, cast(str, block.get("text")))  # cast-ok: narrowed by isinstance above
+        elif event_type == "content_block_delta":
+            delta: Final = as_str_mapping(event_data.get("delta"))
+            if delta is not None and delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                self._append_served_part(0, cast(str, delta.get("text")))  # cast-ok: narrowed by isinstance above
+
+    # ------------------------------------------------------------------
+    # Metadata
+    # ------------------------------------------------------------------
+
+    def _observe_metadata(self, chunk: object) -> None:
+        if self._chunk_count == 1:
+            self._object = _field_of(chunk, "object", None)
+            self._created = _field_of(chunk, "created", None)
+            self._first_chunk_model = _field_of(chunk, "model", None)
+            self._system_fingerprint = _field_of(chunk, "system_fingerprint", None)
+            self._first_provider_specific_fields = _field_of(chunk, "provider_specific_fields", None)
+            self._first_hidden_params = _chunk_hidden_params(chunk)
+
+        chunk_id: Final = _field_of(chunk, "id", None)
+        if not self._id and chunk_id:
+            self._id = chunk_id
+
+        chunk_model: Final = _field_of(chunk, "model", None)
+        if self._model is None and chunk_model and chunk_model != self._first_chunk_model:
+            self._model = chunk_model
+
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if choices:
+            if not self._role_seen:
+                self._role = ChunkProcessor.role_of_choice(choices[0])
+                self._role_seen = True
+            finish_reason: Final = ChunkProcessor.finish_reason_of_choice(choices[0])
+            if finish_reason is not None:
+                self._finish_reason = finish_reason
+
+        service_tier: Final = _field_of(chunk, "service_tier", None)
+        if isinstance(service_tier, str) and service_tier:
+            self._service_tier = service_tier
+
+        hidden: Final = as_str_mapping(_chunk_hidden_params(chunk))
+        if hidden is not None:
+            provider_response_model: Final = hidden.get("provider_response_model")
+            if isinstance(provider_response_model, str) and provider_response_model:
+                if self._prm_first is None:
+                    self._prm_first = provider_response_model
+                if provider_response_model != self._first_chunk_model and self._prm_diff is None:
+                    self._prm_diff = provider_response_model
+            if _as_string_dict(hidden) is not None and "provider_specific_fields" in hidden:
+                self._last_hidden_psf_present = True
+                self._last_hidden_psf = hidden["provider_specific_fields"]
+
+        trace: Final = _bedrock_trace_fields(chunk)
+        if trace:
+            self._bedrock_trace = trace
+
+    # ------------------------------------------------------------------
+    # Text completion
+    # ------------------------------------------------------------------
+
+    def _observe_text_completion(self, chunk: object) -> None:
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if not choices:
+            return
+        if not self._is_text_completion and isinstance(choices[0], litellm.utils.TextChoices):
+            self._is_text_completion = True
+        if self._is_text_completion:
+            for choice in choices:
+                if hasattr(choice, "text") and _field_of(choice, "text", None) is not None:
+                    self._text_completion_parts.append(
+                        cast(str, _field_of(choice, "text"))  # cast-ok: validated non-None above
+                    )
+            self._text_completion_finish = ChunkProcessor.finish_reason_of_choice(choices[0])
+            self._text_completion_logprobs = _field_of(choices[0], "logprobs", None)
+
+    # ------------------------------------------------------------------
+    # Content / reasoning text
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def text_chunk_parts(chunk: object, delta_key: str) -> tuple[str, ...] | None:
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if not choices:
+            return None
+        first_delta: Final = _chunk_delta(choices[0])
+        if _field_of(first_delta, delta_key, None) is None:
+            return None
+        parts: list[str] = []  # mutable-ok: per-chunk text parts joined once at assembly
+        for choice in choices:
+            delta = _chunk_delta(choice)
+            value = _field_of(delta, delta_key, "")
+            if value is None:
+                continue
+            parts.append(cast(str, value))  # cast-ok: validated non-None above
+        return tuple(parts)
+
+    def _observe_content_fields(self, chunk: object) -> None:
+        simple_choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if simple_choices:
+            deltas: Final = tuple(_chunk_delta(choice) for choice in simple_choices)
+            if any(_delta_carries_more_than_text(delta) for delta in deltas):
+                self._simple_text = False
+            else:
+                content: Final = _field_of(deltas[0], "content", None)
+                part: Final = content if isinstance(content, str) else ""
+                if part:
+                    self._simple_parts.append(part)
+
+        content_parts: Final = self.text_chunk_parts(chunk, "content")
+        if content_parts is not None:
+            self._content_seen = True
+            self._content_parts.extend(content_parts)
+
+        reasoning_parts: Final = self.text_chunk_parts(chunk, "reasoning_content")
+        if reasoning_parts is not None:
+            self._reasoning_content_seen = True
+            self._reasoning_content_parts.extend(reasoning_parts)
+
+    # ------------------------------------------------------------------
+    # Tool calls / function calls
+    # ------------------------------------------------------------------
+
+    def _observe_tool_calls(self, chunk: object) -> None:  # noqa: C901  # linear provider field merge
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if not choices:
+            return
+        for choice in choices:
+            delta = _chunk_delta(choice)
+            tool_calls = _field_of(delta, "tool_calls", None)
+            if tool_calls is not None:
+                self._tool_call_seen = True
+            raw_choice_index = _field_of(choice, "index", 0)
+            choice_index = raw_choice_index if isinstance(raw_choice_index, int) else 0
+            for tool_call in cast(Sequence[object], tool_calls or ()):  # cast-ok: validated sequence above
+                if not tool_call:
+                    continue
+                function = _field_of(tool_call, "function", None)
+                custom = _field_of(tool_call, "custom", None)
+                if function is None and custom is None:
+                    continue
+                raw_tool_index = _field_of(tool_call, "index", 0)
+                tool_index = raw_tool_index if isinstance(raw_tool_index, int) else 0
+                key = (choice_index, tool_index)
+                entry = self._tool_call_map.get(key, _ToolCallAccumulator())
+                if fragment_id := _field_of(tool_call, "id", None):
+                    entry = replace(entry, id=cast(str, fragment_id))  # cast-ok: truthy-checked str
+                if fragment_type := _field_of(tool_call, "type", None):
+                    entry = replace(entry, type=cast(str, fragment_type))  # cast-ok: truthy-checked str
+                if fragment_name := _field_of(function, "name", None):
+                    entry = replace(entry, name=cast(str, fragment_name))  # cast-ok: truthy-checked str
+                if custom_name := _field_of(custom, "name", None):
+                    entry = replace(entry, custom_name=cast(str, custom_name))  # cast-ok: truthy-checked str
+                provider_fields = _field_of(tool_call, "provider_specific_fields", None) or _field_of(
+                    function, "provider_specific_fields", None
+                )
+                provider_fields_mapping = as_str_mapping(provider_fields)
+                if provider_fields_mapping:
+                    entry = replace(
+                        entry,
+                        provider_specific_fields={
+                            **(entry.provider_specific_fields or {}),
+                            **provider_fields_mapping,
+                        },
+                    )
+                self._tool_call_map[key] = entry
+
+            for tool_call in cast(Sequence[object], tool_calls or ()):  # cast-ok: validated sequence above
+                if not tool_call:
+                    continue
+                raw_tool_index = _field_of(tool_call, "index", 0)
+                tool_index = raw_tool_index if isinstance(raw_tool_index, int) else 0
+                key = (choice_index, tool_index)
+                function = _field_of(tool_call, "function", None)
+                if fragment_arguments := _field_of(function, "arguments", None):
+                    self._append_tool_fragment(
+                        key,
+                        "arguments",
+                        cast(str, fragment_arguments),  # cast-ok: truthy-checked str
+                    )
+                custom = _field_of(tool_call, "custom", None)
+                if custom_input := _field_of(custom, "input", None):
+                    custom_input_text = cast(str, custom_input)  # cast-ok: truthy-checked str
+                    self._append_tool_fragment(key, "custom_input", custom_input_text)
+
+    def _append_tool_fragment(self, key: _ToolCallKey, field: str, fragment: str) -> None:
+        fragment_key: Final = (key, field)
+        existing: Final = self._tool_call_fragments.get(fragment_key)
+        if existing is None:
+            self._tool_call_fragments[fragment_key] = [fragment]
+        else:
+            existing.append(fragment)
+
+    def tool_calls(
+        self,
+    ) -> list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall]:  # mutable-ok: pydantic list
+        joined_fragments: Final = MappingProxyType(
+            {key: "".join(parts) for key, parts in self._tool_call_fragments.items()}
+        )
+        tool_calls_list: list[  # mutable-ok: building return value
+            ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall
+        ] = []
+        for index in sorted(self._tool_call_map.keys()):
+            tool_call_data = self._tool_call_map[index]
+            if tool_call_data.id and tool_call_data.custom_name:
+                tool_calls_list.append(
+                    ChatCompletionMessageCustomToolCall(
+                        id=tool_call_data.id,
+                        custom=ChatCompletionCustomToolCallPayload(
+                            name=tool_call_data.custom_name,
+                            input=joined_fragments.get((index, "custom_input"), ""),
+                        ),
+                    )
+                )
+            elif tool_call_data.id and tool_call_data.name:
+                combined_arguments = joined_fragments.get((index, "arguments"), "") or "{}"
+                function = Function(arguments=combined_arguments, name=tool_call_data.name)
+                tool_calls_list.append(
+                    ChatCompletionMessageToolCall(
+                        id=tool_call_data.id,
+                        function=function,
+                        type=tool_call_data.type or "function",
+                        **(
+                            {"provider_specific_fields": dict(tool_call_data.provider_specific_fields)}
+                            if tool_call_data.provider_specific_fields
+                            else {}
+                        ),
+                    )
+                )
+        return tool_calls_list
+
+    def _observe_function_call(self, chunk: object) -> None:
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if not choices:
+            return
+        first_delta: Final = _chunk_delta(choices[0])
+        first_function_call: Final = _field_of(first_delta, "function_call", None)
+        if first_function_call is None:
+            return
+        self._function_call_seen = True
+        if not self._function_call_name_seen:
+            self._function_call_name = _field_of(first_function_call, "name", None)
+            self._function_call_name_seen = True
+        for choice in choices:
+            delta = _chunk_delta(choice)
+            function_call = _field_of(delta, "function_call", "")
+            if function_call:
+                arguments = _field_of(function_call, "arguments", None)
+                self._function_call_parts.append(cast(str, arguments))  # cast-ok: truthy-checked str
+
+    def function_call(self) -> FunctionCall:
+        return FunctionCall(
+            name=cast(str | None, self._function_call_name),  # cast-ok: Optional[str] field
+            arguments="".join(self._function_call_parts),
+        )
+
+    # ------------------------------------------------------------------
+    # Thinking / audio / annotations / images / provider fields
+    # ------------------------------------------------------------------
+
+    def _flush_thinking_block(self) -> None:
+        if self._thinking_signature:
+            self._thinking_blocks.append(
+                ChatCompletionThinkingBlock(
+                    type="thinking",
+                    thinking="".join(self._thinking_parts),
+                    signature=cast(str | None, self._thinking_signature),  # cast-ok: Optional[str] field
+                )
+            )
+        self._thinking_parts = []
+        self._thinking_signature = None
+
+    def _observe_thinking(self, chunk: object) -> None:
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if not choices:
+            return
+        first_delta: Final = _chunk_delta(choices[0])
+        if _field_of(first_delta, "thinking_blocks", None) is None:
+            return
+        self._thinking_seen = True
+        for choice in choices:
+            delta = _chunk_delta(choice)
+            thinking = _field_of(delta, "thinking_blocks", None)
+            if not thinking or not isinstance(thinking, list):
+                continue
+            for thinking_block in cast(Sequence[object], thinking):  # cast-ok: validated sequence above
+                thinking_type = _field_of(thinking_block, "type", None)
+                if thinking_type and thinking_type == "redacted_thinking":
+                    self._flush_thinking_block()
+                    redacted_data = _field_of(thinking_block, "data", None)
+                    if redacted_data:
+                        self._thinking_blocks.append(
+                            ChatCompletionRedactedThinkingBlock(
+                                type="redacted_thinking",
+                                data=cast(str, redacted_data),  # cast-ok: isinstance-checked str
+                            )
+                        )
+                    continue
+                thinking_text = _field_of(thinking_block, "thinking", None)
+                if thinking_text:
+                    self._thinking_parts.append(cast(str, thinking_text))  # cast-ok: isinstance-checked str
+                signature = _field_of(thinking_block, "signature", None)
+                if signature:
+                    self._thinking_signature = signature
+                    self._flush_thinking_block()
+
+    def thinking_blocks(
+        self,
+    ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None:  # mutable-ok: pydantic list
+        self._flush_thinking_block()
+        return self._thinking_blocks if self._thinking_blocks else None
+
+    def _observe_audio(self, chunk: object) -> None:
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if not choices:
+            return
+        first_delta: Final = _chunk_delta(choices[0])
+        if _field_of(first_delta, "audio", None) is None:
+            return
+        self._audio_seen = True
+        for choice in choices:
+            delta = _chunk_delta(choice)
+            audio = _field_of(delta, "audio", None)
+            audio_mapping = as_str_mapping(audio)
+            if audio_mapping is None and isinstance(audio, BaseModel):
+                audio_mapping = as_str_mapping(audio.model_dump())
+            if audio_mapping is None:
+                continue
+            for audio_key, audio_value in audio_mapping.items():
+                if audio_key == "data" and audio_value is not None and isinstance(audio_value, str):
+                    self._audio_bytes.extend(base64.b64decode(audio_value))
+                elif audio_key == "transcript" and audio_value is not None and isinstance(audio_value, str):
+                    self._audio_transcript_parts.append(audio_value)
+                elif audio_key == "expires_at" and audio_value is not None and isinstance(audio_value, int):
+                    self._audio_expires_at = audio_value
+                elif audio_key == "id" and audio_value is not None and isinstance(audio_value, str):
+                    self._audio_id = audio_value
+
+    def audio(self) -> ChatCompletionAudioResponse:
+        return ChatCompletionAudioResponse(
+            data=base64.b64encode(bytes(self._audio_bytes)).decode("utf-8"),
+            expires_at=cast(int, self._audio_expires_at or int(time.time() + 3600)),  # cast-ok: int fallback for expiry
+            transcript="".join(self._audio_transcript_parts),
+            id=cast(str | None, self._audio_id),  # cast-ok: Optional[str] field
+        )
+
+    def _observe_annotations_and_images(self, chunk: object) -> None:
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if not choices:
+            return
+        first_delta: Final = _chunk_delta(choices[0])
+        annotations: Final = _field_of(first_delta, "annotations", None)
+        if annotations is not None:
+            self._annotations_seen = True
+            if isinstance(annotations, (list, tuple)):
+                self._annotations.extend(annotations)
+        images: Final = _field_of(first_delta, "images", None)
+        if images is not None:
+            self._images_seen = True
+            if isinstance(images, (list, tuple)):
+                self._images.extend(images)
+
+    def _observe_provider_fields(self, chunk: object) -> None:
+        choices: Final = ChunkProcessor.chunk_choices(chunk)
+        if not choices:
+            return
+        first_delta: Final = _chunk_delta(choices[0])
+        fields: Final = _field_of(first_delta, "provider_specific_fields", None)
+        if fields is None:
+            return
+        self._provider_fields_seen = True
+        if isinstance(fields, dict):
+            if fields.get("citation") is not None:
+                self._provider_fields_citations.append(fields["citation"])
+            for key, value in fields.items():
+                if key != "citation":
+                    self._provider_fields_combined[key] = value
+
+    def combined_provider_specific_fields(self) -> Mapping[str, object]:
+        if not self._provider_fields_seen:
+            return MappingProxyType({})
+        citation_fields: Final = (
+            {"citations": _joined_streamed_citations(tuple(self._provider_fields_citations))}
+            if self._provider_fields_citations
+            else {}
+        )
+        combined: Final = {
+            key: value
+            for fields in (citation_fields, self._provider_fields_combined)
+            for key, value in fields.items()
+            if key != "citation"
+        }
+        return combined
+
+    def _observe_reasoning_items(self, chunk: object) -> None:
+        choices_raw: Final = _field_of(chunk, "choices", None)
+        if not isinstance(choices_raw, list) or not choices_raw:
+            return
+        delta: Final = _chunk_delta(choices_raw[0])
+        items: Final = _field_of(delta, "reasoning_items", None)
+        if isinstance(items, list):
+            self._reasoning_items.extend(items)
+
+    def _observe_vertex_metadata(self, chunk: object) -> None:
+        for field_name in VERTEX_AI_PROVIDER_METADATA_FIELDS:
+            value = _vertex_stream_chunk_attr(chunk, field_name)
+            if not value:
+                continue
+            merged = self._vertex_metadata.get(field_name)
+            if merged is None:
+                merged = []
+                self._vertex_metadata[field_name] = merged
+            if isinstance(value, list):
+                merged.extend(value)
+            else:
+                merged.append(value)
+
+    # ------------------------------------------------------------------
+    # Usage
+    # ------------------------------------------------------------------
+
+    def observe_unreported_usage(self, chunk: object) -> None:
+        if self._saw_usage:
+            return
+        usage_chunk: Final = ChunkProcessor.extract_usage_chunk(chunk)
+        if usage_chunk is None:
+            return
+        self._saw_usage = True
+        self._observe_usage_values(usage_chunk)
+
+    def _observe_usage(self, chunk: object) -> None:
+        if ChunkProcessor.saw_finish_reason((chunk,)):
+            self._saw_finish_reason = True
+        if ChunkProcessor.streamed_anthropic_message_start(chunk):
+            self._saw_anthropic_message_start = True
+
+        usage_chunk: Final = ChunkProcessor.extract_usage_chunk(chunk)
+        if usage_chunk is None:
+            return
+        self._saw_usage = True
+        self._observe_usage_values(usage_chunk)
+
+    def _observe_usage_values(self, usage_chunk: Usage) -> None:  # noqa: C901  # linear metadata merge
+        usage_summary: Final = ChunkProcessor.usage_chunk_calculation_helper(usage_chunk)
+        prompt_tokens: Final = usage_summary["prompt_tokens"]
+        if prompt_tokens is not None and (prompt_tokens > 0 or self._usage_prompt_tokens is None):
+            self._usage_prompt_tokens = prompt_tokens
+        completion_tokens: Final = usage_summary["completion_tokens"]
+        if completion_tokens is not None and (completion_tokens > 0 or self._usage_completion_tokens is None):
+            self._usage_completion_tokens = completion_tokens
+        if completion_tokens is not None and completion_tokens > 0:
+            self._usage_completion_updates += 1
+        cache_creation_input_tokens: Final = usage_summary["cache_creation_input_tokens"]
+        if cache_creation_input_tokens is not None and (
+            _reports_prompt_side_usage(usage_summary) or self._usage_cache_creation_input_tokens is None
+        ):
+            self._usage_cache_creation_input_tokens = cache_creation_input_tokens
+        cache_read_input_tokens: Final = usage_summary["cache_read_input_tokens"]
+        if cache_read_input_tokens is not None and (
+            _reports_prompt_side_usage(usage_summary) or self._usage_cache_read_input_tokens is None
+        ):
+            self._usage_cache_read_input_tokens = cache_read_input_tokens
+        if usage_summary["completion_tokens_details"] is not None:
+            self._usage_completion_tokens_details = usage_summary["completion_tokens_details"]
+        if hasattr(usage_chunk, "server_tool_use") and usage_chunk.server_tool_use is not None:
+            if isinstance(usage_chunk.server_tool_use, dict):
+                self._usage_server_tool_use = ServerToolUse(**usage_chunk.server_tool_use)
+            elif isinstance(usage_chunk.server_tool_use, ServerToolUse):
+                self._usage_server_tool_use = usage_chunk.server_tool_use
+            else:
+                self._usage_server_tool_use = ServerToolUse.model_validate(usage_chunk.server_tool_use)
+        if usage_summary["prompt_tokens_details"] is not None:
+            chunk_web_search_requests: Final = getattr(
+                usage_summary["prompt_tokens_details"], "web_search_requests", None
+            )
+            if chunk_web_search_requests is not None:
+                self._usage_web_search_requests = chunk_web_search_requests
+            chunk_google_maps_grounding_requests: Final = getattr(
+                usage_summary["prompt_tokens_details"], "google_maps_grounding_requests", None
+            )
+            if chunk_google_maps_grounding_requests is not None:
+                self._usage_google_maps_grounding_requests = chunk_google_maps_grounding_requests
+        self._usage_prompt_tokens_details = usage_summary["prompt_tokens_details"] or self._usage_prompt_tokens_details
+        self._usage_cache_creation_token_details = capture_cache_creation_token_details(
+            self._usage_prompt_tokens_details, self._usage_cache_creation_token_details
+        )
+        if usage_summary["cost"] is not None:
+            self._usage_cost = usage_summary["cost"]
+        inference_geo: Final = getattr(usage_chunk, "inference_geo", None)
+        if isinstance(inference_geo, str):
+            self._usage_inference_geo = inference_geo
+        speed: Final = getattr(usage_chunk, "speed", None)
+        if isinstance(speed, str):
+            self._usage_speed = speed
+
+    def reported_total_usage(self) -> Usage | None:
+        if not self._saw_usage:
+            return None
+        prompt_tokens: Final = self._usage_prompt_tokens or 0
+        completion_tokens: Final = self._usage_completion_tokens or 0
+        returned_usage: Final = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            prompt_tokens_details=attach_cache_creation_token_details(
+                self._usage_prompt_tokens_details, self._usage_cache_creation_token_details
+            ),
+            completion_tokens_details=cast(  # cast-ok: Usage.__init__ accepts CompletionTokensDetails at runtime
+                CompletionTokensDetailsWrapper | None, self._usage_completion_tokens_details
+            ),
+        )
+        if self._usage_cost is not None:
+            returned_usage.cost = self._usage_cost
+        return returned_usage
+
+    def usage_per_chunk(self) -> "UsagePerChunk":
+        from litellm.types.litellm_core_utils.streaming_chunk_builder_utils import UsagePerChunk
+
+        prompt_tokens_details: Final = attach_cache_creation_token_details(
+            self._usage_prompt_tokens_details, self._usage_cache_creation_token_details
+        )
+        saw_non_cursor_completion: Final = self._usage_completion_updates >= 2 or self._saw_finish_reason
+        recovered_completion_tokens: Final = (
+            self._usage_completion_tokens
+            if saw_non_cursor_completion or not self._saw_anthropic_message_start
+            else None
+        )
+        cursor_was_reset: Final = recovered_completion_tokens != self._usage_completion_tokens
+        return UsagePerChunk(
+            prompt_tokens=self._usage_prompt_tokens,
+            completion_tokens=recovered_completion_tokens,
+            cache_creation_input_tokens=self._usage_cache_creation_input_tokens,
+            cache_read_input_tokens=self._usage_cache_read_input_tokens,
+            server_tool_use=self._usage_server_tool_use,
+            web_search_requests=self._usage_web_search_requests,
+            google_maps_grounding_requests=self._usage_google_maps_grounding_requests,
+            completion_tokens_details=None if cursor_was_reset else self._usage_completion_tokens_details,
+            prompt_tokens_details=prompt_tokens_details,
+            cost=self._usage_cost,
+            inference_geo=self._usage_inference_geo,
+            speed=self._usage_speed,
+        )
+
+    def streamed_service_tier(self) -> str | None:
+        return self._service_tier
+
+    def content_text(self) -> ChatCompletionAssistantContentValue:
+        return "".join(self._content_parts)
+
+    def reasoning_content_text(self) -> ChatCompletionAssistantContentValue:
+        return "".join(self._reasoning_content_parts)
+
+    def first_hidden_params(self) -> dict[str, object]:  # mutable-ok: hidden params copy contract
+        if isinstance(self._first_hidden_params, Mapping):
+            return dict(self._first_hidden_params)
+        return {}
+
+    def materialize_chunks(self) -> list[ModelResponseStream]:  # mutable-ok: compatibility chunks list
+        if self._chunk_count == 0:
+            return []
+        response: Final = self.build()
+        if not isinstance(response, ModelResponse) or not response.choices:
+            return []
+        response_service_tier: Final = getattr(response, "service_tier", None)
+        first_chunk: Final = ModelResponseStream(
+            id=response.id,
+            created=response.created,
+            model=cast(str | None, self._first_chunk_model),  # cast-ok: Optional[str] stream field
+            object=response.object,
+            system_fingerprint=response.system_fingerprint,
+            service_tier=response_service_tier,
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(role=self._role),
+                    finish_reason=None,
+                )
+            ],
+        )
+        set_hidden_params(first_chunk, self.first_hidden_params())
+        message: Final = response.choices[0].message
+        delta_fields: dict[str, object] = {  # mutable-ok: kwargs for Delta constructor
+            "role": self._role,
+            "content": message.content,
+        }
+        if message.tool_calls is not None:
+            delta_fields["tool_calls"] = [
+                {
+                    **tool_call.model_dump(exclude_none=True),
+                    "index": index,
+                }
+                for index, tool_call in enumerate(message.tool_calls)
+            ]
+        if message.function_call is not None:
+            delta_fields["function_call"] = message.function_call
+        if getattr(message, "reasoning_content", None) is not None:
+            delta_fields["reasoning_content"] = getattr(message, "reasoning_content")  # noqa: B009  # optional field
+        if getattr(message, "thinking_blocks", None) is not None:
+            delta_fields["thinking_blocks"] = getattr(message, "thinking_blocks")  # noqa: B009  # optional field
+        if getattr(message, "annotations", None) is not None:
+            delta_fields["annotations"] = getattr(message, "annotations")  # noqa: B009  # optional field
+        if getattr(message, "provider_specific_fields", None) is not None:
+            delta_fields["provider_specific_fields"] = dict(
+                cast(  # cast-ok: validated non-None above
+                    Mapping[str, object], getattr(message, "provider_specific_fields", None)
+                )
+            )
+        final_chunk: Final = ModelResponseStream(
+            id=response.id,
+            created=response.created,
+            model=response.model,
+            object=response.object,
+            system_fingerprint=response.system_fingerprint,
+            service_tier=response_service_tier,
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(**delta_fields),  # pyright: ignore[reportArgumentType]  # validated response fields
+                    finish_reason=response.choices[0].finish_reason if self._saw_finish_reason else None,
+                )
+            ],
+            usage=cast(Usage | None, _field_of(response, "usage", None)),  # cast-ok: built response usage is Usage
+        )
+        hidden: Final = response.hidden_params if isinstance(response.hidden_params, Mapping) else {}
+        set_hidden_params(final_chunk, dict(hidden))
+        return [first_chunk, final_chunk]
+
+    # ------------------------------------------------------------------
+    # Assembly
+    # ------------------------------------------------------------------
+
+    def build(  # noqa: C901  # linear field assembly
+        self,
+        *,
+        messages: Sequence[object] | None = None,
+        logging_obj: Optional["Logging"] = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
+    ) -> ModelResponse | TextCompletionResponse | None:
+        if self._chunk_count == 0:
+            return None
+        if self._is_text_completion:
+            return self._build_text_completion(messages=messages)
+
+        model: Final = self._model if self._model is not None else self._first_chunk_model
+        service_tier: Final = self._service_tier
+        response: Final = ModelResponse(
+            **{
+                "id": self._id,
+                "object": self._object,
+                "created": self._created,
+                "model": model,
+                "system_fingerprint": self._system_fingerprint,
+                **(
+                    {"provider_specific_fields": self._first_provider_specific_fields}
+                    if self._system_fingerprint == "fp_ollama"
+                    else {}
+                ),
+                **(
+                    MappingProxyType({"service_tier": service_tier})
+                    if service_tier is not None
+                    else MappingProxyType({})
+                ),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": self._role, "content": ""},
+                        "finish_reason": self._finish_reason,
+                    }
+                ],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            }
+        )
+
+        _apply_response_hidden_params(response, self._first_hidden_params)
+        provider_response_model: Final = self._prm_diff if self._prm_diff is not None else self._prm_first
+        if provider_response_model is not None:
+            response._hidden_params = dict(  # pyright: ignore[reportPrivateUsage]  # ModelResponse exposes no public hidden-params setter
+                response._hidden_params,  # pyright: ignore[reportPrivateUsage]  # ModelResponse exposes no public hidden-params getter
+                provider_response_model=provider_response_model,
+            )
+
+        model_for_usage: Final = self._first_chunk_model
+        if self._simple_text:
+            if self._simple_parts:
+                response["choices"][0]["message"]["content"] = "".join(self._simple_parts)
+            simple_completion_output: Final = get_content_from_model_response(response)
+            simple_usage: Final = _build_usage(
+                calculated_usage_per_chunk=self.usage_per_chunk(),
+                model=cast(str, model_for_usage),  # cast-ok: stream model is str
+                completion_output=simple_completion_output,
+                messages=messages,
+                reasoning_tokens=0,
+                count_prompt_tokens=count_prompt_tokens,
+            )
+            setattr(response, "usage", simple_usage)  # noqa: B010  # dynamic response usage field
+            _apply_last_hidden_provider_specific_fields(response, self._last_hidden_psf_present, self._last_hidden_psf)
+            _apply_bedrock_guardrail_trace_accumulated(self._bedrock_trace, response, logging_obj)
+            _stamp_streaming_usage_cost(simple_usage, response, logging_obj)
+            _set_stream_builder_response_cost(response, logging_obj)
+            _apply_accumulated_vertex_metadata(response, self._vertex_metadata, logging_obj)
+            return response
+
+        if self._tool_call_seen:
+            tool_calls_list: Final = self.tool_calls()
+            tool_choice: Final = response.choices[0]
+            tool_choice.message.content = None
+            tool_choice.message.tool_calls = tool_calls_list
+
+        if self._function_call_seen:
+            function_choice: Final = response.choices[0]
+            function_choice.message.content = None
+            function_choice.message.function_call = self.function_call()
+
+        if self._content_seen:
+            response["choices"][0]["message"]["content"] = "".join(self._content_parts)
+
+        if self._thinking_seen:
+            response["choices"][0]["message"]["thinking_blocks"] = self.thinking_blocks()
+
+        if self._reasoning_content_seen:
+            response["choices"][0]["message"]["reasoning_content"] = "".join(self._reasoning_content_parts)
+
+        if self._reasoning_items:
+            response["choices"][0]["message"]["reasoning_items"] = list(self._reasoning_items)
+
+        if self._annotations_seen:
+            response["choices"][0]["message"]["annotations"] = list(self._annotations)
+
+        if self._audio_seen:
+            response.choices[0].message.audio = self.audio()
+
+        if self._images_seen:
+            response["choices"][0]["message"]["images"] = list(self._images)
+
+        combined_provider_fields: Final = self.combined_provider_specific_fields()
+        if combined_provider_fields:
+            provider_choice: Final = response.choices[0]
+            provider_choice.message.provider_specific_fields = cast(  # cast-ok: combined fields mapping
+                dict[str, object], combined_provider_fields
+            )
+
+        completion_output = get_content_from_model_response(response)
+        reasoning_tokens: Final = ChunkProcessor.count_reasoning_tokens(response)
+        usage = _build_usage(
+            calculated_usage_per_chunk=self.usage_per_chunk(),
+            model=cast(str, model_for_usage),  # cast-ok: stream model is str
+            completion_output=completion_output,
+            messages=messages,
+            reasoning_tokens=reasoning_tokens,
+            count_prompt_tokens=count_prompt_tokens,
+        )
+        setattr(response, "usage", usage)  # noqa: B010  # dynamic response usage field
+        _apply_last_hidden_provider_specific_fields(response, self._last_hidden_psf_present, self._last_hidden_psf)
+        _stamp_streaming_usage_cost(usage, response, logging_obj)
+        _set_stream_builder_response_cost(response, logging_obj)
+        _apply_bedrock_guardrail_trace_accumulated(self._bedrock_trace, response, logging_obj)
+        _apply_accumulated_vertex_metadata(response, self._vertex_metadata, logging_obj)
+        return response
+
+    def _build_text_completion(self, *, messages: Sequence[object] | None) -> TextCompletionResponse:
+        combined_content: Final = "".join(self._text_completion_parts)
+        prompt_tokens: Final = _count_text_prompt_tokens(self._first_chunk_model, messages)
+        completion_tokens: Final = token_counter(
+            model=cast(str, self._first_chunk_model),  # cast-ok: Optional[str] stream field
+            text=combined_content,
+            count_response_tokens=True,
+        )
+        return TextCompletionResponse(
+            id=self._id,
+            object=self._object,
+            created=self._created,
+            model=self._first_chunk_model,
+            system_fingerprint=self._system_fingerprint,
+            choices=[
+                {
+                    "text": combined_content,
+                    "index": 0,
+                    "logprobs": self._text_completion_logprobs,
+                    "finish_reason": self._text_completion_finish,
+                }
+            ],
+            usage={
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        )
+
+
+def _combined_delta_text(chunks: Sequence[object], delta_key: str) -> str:
+    parts: list[str] = []  # mutable-ok: per-chunk text parts joined once
+    for chunk in chunks:
+        pieces = StreamAccumulator.text_chunk_parts(chunk, delta_key)
+        if pieces is None:
+            continue
+        parts.extend(pieces)
+    return "".join(parts)
+
+
 class ChunkProcessor:
-    def __init__(self, chunks: list, messages: Sequence | None = None):
+    def __init__(self, chunks: list, messages: Sequence[object] | None = None):
         self.chunks = self._sort_chunks(chunks)
         self.messages = messages
         self.first_chunk = chunks[0]
@@ -369,10 +1458,10 @@ class ChunkProcessor:
 
     @staticmethod
     def _get_role_from_chunks(chunks: Sequence["_BaseChunk"]) -> str:
-        return ChunkProcessor._role_of_choice(next((c["choices"][0] for c in chunks if c.get("choices")), None))
+        return ChunkProcessor.role_of_choice(next((c["choices"][0] for c in chunks if c.get("choices")), None))
 
     @staticmethod
-    def _role_of_choice(choice: object) -> str:
+    def role_of_choice(choice: object) -> str:
         match choice:
             case StreamingChoices(delta=Delta(role=str() as role)) | {"delta": {"role": str() as role}} if role:
                 return role
@@ -471,337 +1560,75 @@ class ChunkProcessor:
             )
         return response
 
-    @staticmethod
-    def _iter_tool_call_fragments(
-        tool_call_chunks: Sequence["_ToolCallChunk"],
-    ) -> Iterator[tuple[_ToolCallKey, str, str]]:
-        for chunk in tool_call_chunks:
-            for choice in chunk["choices"]:
-                delta = choice.get("delta")
-                if not delta:
-                    continue
-                choice_index = choice.get("index", 0)
-                for tool_call in delta.get("tool_calls") or ():
-                    if not tool_call:
-                        continue
-                    if isinstance(tool_call, dict):
-                        key = (choice_index, tool_call.get("index", 0))
-                        function = tool_call.get("function")
-                        if isinstance(function, dict):
-                            if fragment_arguments := function.get("arguments"):
-                                yield key, "arguments", fragment_arguments
-                        elif function_arguments := getattr(function, "arguments", None):
-                            yield key, "arguments", function_arguments
-                        custom = tool_call.get("custom")
-                        if isinstance(custom, dict) and (custom_input := custom.get("input")):
-                            yield key, "custom_input", custom_input
-                    else:
-                        key = (choice_index, getattr(tool_call, "index", 0))
-                        function = getattr(tool_call, "function", None)
-                        if object_arguments := getattr(function, "arguments", None):
-                            yield key, "arguments", object_arguments
-                        custom = getattr(tool_call, "custom", None)
-                        if object_custom_input := getattr(custom, "input", None):
-                            yield key, "custom_input", object_custom_input
-
-    @staticmethod
-    def _join_fragments_by_key_and_field(
-        fragment_records: Iterator[tuple[_ToolCallKey, str, str]],
-    ) -> Mapping[tuple[_ToolCallKey, str], str]:
-        def group_key(record: tuple[_ToolCallKey, str, str]) -> tuple[_ToolCallKey, str]:
-            return record[0], record[1]
-
-        return MappingProxyType(
-            {
-                key: "".join(fragment for _, _, fragment in group)
-                for key, group in groupby(sorted(fragment_records, key=group_key), key=group_key)
-            }
-        )
-
     def get_combined_tool_content(
         self, tool_call_chunks: Sequence["_ToolCallChunk"]
-    ) -> list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall]:
-        tool_calls_list: list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall] = []
-        tool_call_map: Final[dict[_ToolCallKey, _ToolCallAccumulator]] = {}
-
+    ) -> list[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall]:  # mutable-ok: pydantic list field
+        accumulator: Final = StreamAccumulator()
         for chunk in tool_call_chunks:
-            choices = chunk["choices"]
-            for choice in choices:
-                delta = choice.get("delta", {})
-                tool_calls = delta.get("tool_calls") or ()
-                choice_index = choice.get("index", 0)
-
-                for tool_call in tool_calls:
-                    # Handle both dict and object formats
-                    if not tool_call:
-                        continue
-
-                    # Check if tool_call has function (either as attribute or dict key)
-                    has_function = False
-                    has_custom = False
-                    if isinstance(tool_call, dict):
-                        has_function = "function" in tool_call and tool_call["function"] is not None
-                        has_custom = "custom" in tool_call and tool_call["custom"] is not None
-                    else:
-                        has_function = getattr(tool_call, "function", None) is not None
-                        has_custom = getattr(tool_call, "custom", None) is not None
-
-                    if not has_function and not has_custom:
-                        continue
-
-                    # Get index (handle both dict and object)
-                    if isinstance(tool_call, dict):
-                        index = (choice_index, tool_call.get("index", 0))
-                    else:
-                        index = (choice_index, getattr(tool_call, "index", 0))
-
-                    if index not in tool_call_map:
-                        tool_call_map[index] = _ToolCallAccumulator()
-
-                    # Extract id, type, and function data (handle both dict and object)
-                    if isinstance(tool_call, dict):
-                        if fragment_id := tool_call.get("id"):
-                            tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
-                        if fragment_type := tool_call.get("type"):
-                            tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
-
-                        function = tool_call.get("function", {})
-                        if isinstance(function, dict):
-                            if fragment_name := function.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], name=fragment_name)
-                        else:
-                            # function is an object
-                            if function_name := getattr(function, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], name=function_name)
-
-                        custom = tool_call.get("custom")
-                        if isinstance(custom, dict):
-                            if custom_name := custom.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], custom_name=custom_name)
-                    else:
-                        # tool_call is an object
-                        if hasattr(tool_call, "id") and tool_call.id:
-                            tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
-                        if hasattr(tool_call, "type") and tool_call.type:
-                            tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
-                        if object_function_name := getattr(getattr(tool_call, "function", None), "name", None):
-                            tool_call_map[index] = replace(tool_call_map[index], name=object_function_name)
-
-                        object_custom: ChatCompletionDeltaCustomToolCallPayload | None = getattr(
-                            tool_call, "custom", None
-                        )
-                        if object_custom is not None:
-                            if getattr(object_custom, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], custom_name=object_custom.name)
-
-                    # Preserve provider_specific_fields from streaming chunks
-                    provider_fields: object = None
-                    if isinstance(tool_call, dict):
-                        provider_fields = tool_call.get("provider_specific_fields")
-                        if not provider_fields and isinstance(fragment_function := tool_call.get("function"), dict):
-                            provider_fields = fragment_function.get("provider_specific_fields")
-                    else:
-                        object_provider_fields: object = getattr(tool_call, "provider_specific_fields", None)
-                        if object_provider_fields:
-                            provider_fields = object_provider_fields
-                        else:
-                            function_provider_fields: object = getattr(
-                                getattr(tool_call, "function", None),
-                                "provider_specific_fields",
-                                None,
-                            )
-                            if function_provider_fields:
-                                provider_fields = function_provider_fields
-
-                    if provider_fields:
-                        # Merge provider_specific_fields if multiple chunks have them
-                        tool_call_map[index] = replace(
-                            tool_call_map[index],
-                            provider_specific_fields=(
-                                {**(tool_call_map[index].provider_specific_fields or {}), **provider_fields}
-                                if isinstance(provider_fields, dict)
-                                else dict(tool_call_map[index].provider_specific_fields or {})
-                            ),
-                        )
-
-        joined_fragments: Final = self._join_fragments_by_key_and_field(
-            self._iter_tool_call_fragments(tool_call_chunks)
-        )
-
-        # Convert the map to a list of tool calls
-        for index in sorted(tool_call_map.keys()):
-            tool_call_data = tool_call_map[index]
-            if tool_call_data.id and tool_call_data.custom_name:
-                tool_calls_list.append(
-                    ChatCompletionMessageCustomToolCall(
-                        id=tool_call_data.id,
-                        custom=ChatCompletionCustomToolCallPayload(
-                            name=tool_call_data.custom_name,
-                            input=joined_fragments.get((index, "custom_input"), ""),
-                        ),
-                    )
-                )
-            elif tool_call_data.id and tool_call_data.name:
-                combined_arguments = joined_fragments.get((index, "arguments"), "") or "{}"
-
-                # Build function - provider_specific_fields should be on tool_call level, not function level
-                function = Function(
-                    arguments=combined_arguments,
-                    name=tool_call_data.name,
-                )
-
-                # Prepare params for ChatCompletionMessageToolCall
-                # Add provider_specific_fields if present (for thought signatures in Gemini 3)
-                tool_call = ChatCompletionMessageToolCall(
-                    id=tool_call_data.id,
-                    function=function,
-                    type=tool_call_data.type or "function",
-                    **(
-                        {"provider_specific_fields": dict(tool_call_data.provider_specific_fields)}
-                        if tool_call_data.provider_specific_fields
-                        else {}
-                    ),
-                )
-                tool_calls_list.append(tool_call)
-
-        return tool_calls_list
+            accumulator.observe(chunk)
+        return accumulator.tool_calls()
 
     def get_combined_function_call_content(self, function_call_chunks: Sequence["_FunctionCallChunk"]) -> FunctionCall:
-        argument_list: Final = []
-        delta = function_call_chunks[0]["choices"][0]["delta"]
-        function_call = delta.get("function_call", "")
-        function_call_name: Final = function_call.name
-
+        accumulator: Final = StreamAccumulator()
         for chunk in function_call_chunks:
-            choices = chunk["choices"]
-            for choice in choices:
-                delta = choice.get("delta", {})
-                function_call = delta.get("function_call", "")
-
-                # Check if a function call is present
-                if function_call:
-                    # Now, function_call is expected to be a dictionary
-                    arguments = function_call.arguments
-                    argument_list.append(arguments)
-
-        combined_arguments: Final = "".join(argument_list)
-
-        return FunctionCall(
-            name=function_call_name,
-            arguments=combined_arguments,
-        )
+            accumulator.observe(chunk)
+        return accumulator.function_call()
 
     def get_combined_content(
         self, chunks: Sequence["_ContentChunk"], delta_key: str = "content"
     ) -> ChatCompletionAssistantContentValue:
-        content_list: Final[list[str]] = []
+        accumulator: Final = StreamAccumulator()
         for chunk in chunks:
-            choices = chunk["choices"]
-            for choice in choices:
-                delta = choice.get("delta", {})
-                content = delta.get(delta_key, "")
-                if content is None:
-                    continue  # openai v1.0.0 sets content = None for chunks
-                content_list.append(content)
-
-        # Combine the "content" strings into a single string || combine the 'function' strings into a single string
-        combined_content: Final = "".join(content_list)
-
-        # Update the "content" field within the response dictionary
-        return combined_content
+            accumulator.observe(chunk)
+        if delta_key == "content":
+            return accumulator.content_text()
+        if delta_key == "reasoning_content":
+            return accumulator.reasoning_content_text()
+        return _combined_delta_text(chunks, delta_key)
 
     def get_combined_thinking_content(
         self, chunks: Sequence["_ThinkingChunk"]
-    ) -> list[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]] | None:
-        from litellm.types.llms.openai import (
-            ChatCompletionRedactedThinkingBlock,
-            ChatCompletionThinkingBlock,
-        )
-
-        thinking_blocks: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
-        current_thinking_text_parts: list[str] = []
-        current_signature: str | None = None
-
-        def _flush_thinking_block() -> None:
-            nonlocal current_thinking_text_parts, current_signature
-            if current_signature:
-                thinking_blocks.append(
-                    ChatCompletionThinkingBlock(
-                        type="thinking",
-                        thinking="".join(current_thinking_text_parts),
-                        signature=current_signature,
-                    )
-                )
-            current_thinking_text_parts = []
-            current_signature = None
-
+    ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None:  # mutable-ok: pydantic list
+        accumulator: Final = StreamAccumulator()
         for chunk in chunks:
-            choices = chunk["choices"]
-            for choice in choices:
-                delta = choice.get("delta", {})
-                thinking = delta.get("thinking_blocks", None)
-                if thinking and isinstance(thinking, list):
-                    for thinking_block in thinking:
-                        thinking_type = thinking_block.get("type", None)
-                        if thinking_type and thinking_type == "redacted_thinking":
-                            _flush_thinking_block()
-                            redacted_data = thinking_block.get("data", None)
-                            if redacted_data:
-                                thinking_blocks.append(
-                                    ChatCompletionRedactedThinkingBlock(
-                                        type="redacted_thinking",
-                                        data=redacted_data,
-                                    )
-                                )
-                        else:
-                            thinking_text = thinking_block.get("thinking", None)
-                            if thinking_text:
-                                current_thinking_text_parts.append(thinking_text)
-                            signature = thinking_block.get("signature", None)
-                            if signature:
-                                current_signature = signature
-                                _flush_thinking_block()
-
-        _flush_thinking_block()
-
-        if len(thinking_blocks) > 0:
-            return thinking_blocks
-        return None
+            accumulator.observe(chunk)
+        return accumulator.thinking_blocks()
 
     def get_combined_reasoning_content(self, chunks: Sequence["_ContentChunk"]) -> ChatCompletionAssistantContentValue:
         return self.get_combined_content(chunks, delta_key="reasoning_content")
 
     def get_combined_audio_content(self, chunks: Sequence["_AudioChunk"]) -> ChatCompletionAudioResponse:
-        base64_data_list: Final[list[str]] = []
-        transcript_list: Final[list[str]] = []
-        expires_at: int | None = None
-        id: str | None = None
-
+        accumulator: Final = StreamAccumulator()
         for chunk in chunks:
-            choices = chunk["choices"]
-            for choice in choices:
-                delta: _AudioDelta = choice.get("delta") or {}
-                audio: ChatCompletionAudioDelta | None = delta.get("audio")
-                if audio is not None:
-                    for k, v in audio.items():
-                        if k == "data" and v is not None and isinstance(v, str):
-                            base64_data_list.append(v)
-                        elif k == "transcript" and v is not None and isinstance(v, str):
-                            transcript_list.append(v)
-                        elif k == "expires_at" and v is not None and isinstance(v, int):
-                            expires_at = v
-                        elif k == "id" and v is not None and isinstance(v, str):
-                            id = v
+            accumulator.observe(chunk)
+        return accumulator.audio()
 
-        concatenated_audio: Final = concatenate_base64_list(base64_data_list)
-        return ChatCompletionAudioResponse(
-            data=concatenated_audio,
-            expires_at=expires_at or int(time.time() + 3600),
-            transcript="".join(transcript_list),
-            id=id,
+    @staticmethod
+    def finish_reason_of_choice(choice: object) -> str | None:
+        match choice:
+            case StreamingChoices(finish_reason=reason) | Choices(finish_reason=reason):
+                return reason
+            case {"finish_reason": str() as reason}:
+                return reason
+            case _:
+                return None
+
+    @staticmethod
+    def chunk_choices(chunk: object) -> Sequence[object]:
+        if isinstance(chunk, dict):
+            return chunk.get("choices", ())
+        return getattr(chunk, "choices", ())
+
+    @staticmethod
+    def saw_finish_reason(chunks: Sequence[object]) -> bool:
+        return any(
+            ChunkProcessor.finish_reason_of_choice(choice) is not None
+            for chunk in chunks
+            for choice in ChunkProcessor.chunk_choices(chunk)
         )
 
-    def _usage_chunk_calculation_helper(self, usage_chunk: Usage) -> "_UsageSummary":
+    @staticmethod
+    def usage_chunk_calculation_helper(usage_chunk: Usage) -> "_UsageSummary":
         prompt_tokens = 0
         completion_tokens = 0
         ## anthropic prompt caching information ##
@@ -842,7 +1669,8 @@ class ChunkProcessor:
             "cost": cost,
         }
 
-    def count_reasoning_tokens(self, response: ModelResponse) -> int | None:
+    @staticmethod
+    def count_reasoning_tokens(response: ModelResponse) -> int | None:
         reasoning_tokens: int | None = None
         for choice in response.choices:
             if (
@@ -859,225 +1687,33 @@ class ChunkProcessor:
         return reasoning_tokens
 
     @staticmethod
-    def _extract_usage_chunk(chunk: "_UsageBearingChunk | ModelResponse | ModelResponseStream") -> Usage | None:
-        usage_chunk: Usage | CompletionUsage | None = None
-        if hasattr(chunk, "usage") and chunk.usage is not None:
-            usage_chunk = chunk.usage
-        elif "usage" in chunk:
-            usage_chunk = chunk["usage"]
+    def extract_usage_chunk(chunk: object) -> Usage | None:
+        usage_chunk: object = None
+        chunk_mapping: Final = as_str_mapping(chunk)
+        if chunk_mapping is not None:
+            usage_chunk = chunk_mapping.get("usage")
+        elif hasattr(chunk, "usage"):
+            usage_chunk = getattr(chunk, "usage", None)
         elif (isinstance(chunk, ModelResponse) or isinstance(chunk, ModelResponseStream)) and hasattr(
             chunk, "_hidden_params"
         ):
-            usage_chunk = chunk.hidden_params.get("usage", None)
+            hidden_params: Final = as_str_mapping(getattr(chunk, "hidden_params", None))
+            usage_chunk = hidden_params.get("usage") if hidden_params is not None else None
 
-        if isinstance(usage_chunk, dict):
-            return Usage(**usage_chunk)
+        if isinstance(usage_chunk, Mapping):
+            usage_mapping: Final = as_str_mapping(usage_chunk)
+            if usage_mapping is not None:
+                return Usage(**usage_mapping)  # pyright: ignore[reportArgumentType]  # provider fields validated by Usage
         if isinstance(usage_chunk, UnreportedUsage):
             return None
         if usage_chunk is None or isinstance(usage_chunk, Usage):
             return usage_chunk
-        return Usage(**usage_chunk.model_dump())
-
-    def _calculate_usage_per_chunk(
-        self,
-        chunks: Sequence["_UsageBearingChunk | ModelResponse"],
-    ) -> "UsagePerChunk":
-        from litellm.types.litellm_core_utils.streaming_chunk_builder_utils import (
-            UsagePerChunk,
-        )
-
-        # None means no usage chunk reported the count, which is the only case
-        # calculate_usage() estimates with the tokenizer. An explicit provider 0
-        # is a reported count and stays 0; a reported count is never replaced by
-        # a later chunk's 0 (Ollama sends 0/0 on every chunk before the done one).
-        prompt_tokens: int | None = None
-        completion_tokens: int | None = None
-        # Anthropic's `message_start` SSE event carries usage.output_tokens=1 as a
-        # cursor/placeholder; the real value only arrives in `message_delta`.
-        # If a stream is cancelled before `message_delta` lands, the accumulator
-        # below leaves completion_tokens stuck at 1, a reported count that
-        # calculate_usage() would keep. Count the completion-bearing
-        # usage events so `_reset_anthropic_cursor_completion_tokens` can tell a
-        # legitimate single-token reply (Anthropic emits 1 in BOTH message_start
-        # AND message_delta, so >=2 events is positive evidence message_delta
-        # arrived) from a stale lone cursor.
-        completion_usage_updates = 0
-        ## anthropic prompt caching information ##
-        cache_creation_input_tokens: int | None = None
-        cache_read_input_tokens: int | None = None
-
-        server_tool_use: ServerToolUse | None = None
-        web_search_requests: int | None = None
-        google_maps_grounding_requests: int | None = None
-        completion_tokens_details: CompletionTokensDetails | None = None
-        prompt_tokens_details: PromptTokensDetailsWrapper | None = None
-        # Anthropic emits the cache-creation TTL breakdown (5m/1h split) only on
-        # the `message_start` event; the later `message_delta` carries the flat
-        # cache-creation count but drops the nested breakdown. prompt_tokens_details
-        # is last-wins, so without preserving this separately the 1h breakdown is
-        # lost and 1h cache writes get billed at the 5m rate.
-        cache_creation_token_details: CacheCreationTokenDetails | None = None
-        cost: float | None = None
-
-        for chunk in chunks:
-            usage_chunk = self._extract_usage_chunk(chunk)
-
-            if usage_chunk is not None:
-                usage_chunk_dict = self._usage_chunk_calculation_helper(usage_chunk)
-                if usage_chunk_dict["prompt_tokens"] is not None and (
-                    usage_chunk_dict["prompt_tokens"] > 0 or prompt_tokens is None
-                ):
-                    prompt_tokens = usage_chunk_dict["prompt_tokens"]
-                if usage_chunk_dict["completion_tokens"] is not None and (
-                    usage_chunk_dict["completion_tokens"] > 0 or completion_tokens is None
-                ):
-                    completion_tokens = usage_chunk_dict["completion_tokens"]
-                if usage_chunk_dict["completion_tokens"] is not None and usage_chunk_dict["completion_tokens"] > 0:
-                    completion_usage_updates += 1
-                if usage_chunk_dict["cache_creation_input_tokens"] is not None and (
-                    _reports_prompt_side_usage(usage_chunk_dict) or cache_creation_input_tokens is None
-                ):
-                    cache_creation_input_tokens = usage_chunk_dict["cache_creation_input_tokens"]
-                if usage_chunk_dict["cache_read_input_tokens"] is not None and (
-                    _reports_prompt_side_usage(usage_chunk_dict) or cache_read_input_tokens is None
-                ):
-                    cache_read_input_tokens = usage_chunk_dict["cache_read_input_tokens"]
-                if usage_chunk_dict["completion_tokens_details"] is not None:
-                    completion_tokens_details = usage_chunk_dict["completion_tokens_details"]
-                if hasattr(usage_chunk, "server_tool_use") and usage_chunk.server_tool_use is not None:
-                    # Coerce dict to ServerToolUse so downstream cost-calc code
-                    # (which accesses .web_search_requests as an attribute)
-                    # doesn't raise AttributeError. Some providers / streaming
-                    # paths leave server_tool_use as a plain dict on the chunk.
-                    if isinstance(usage_chunk.server_tool_use, dict):
-                        server_tool_use = ServerToolUse(**usage_chunk.server_tool_use)
-                    elif isinstance(usage_chunk.server_tool_use, ServerToolUse):
-                        server_tool_use = usage_chunk.server_tool_use
-                    else:
-                        server_tool_use = ServerToolUse.model_validate(usage_chunk.server_tool_use)
-                if usage_chunk_dict["prompt_tokens_details"] is not None:
-                    chunk_web_search_requests: int | None = getattr(
-                        usage_chunk_dict["prompt_tokens_details"],
-                        "web_search_requests",
-                        None,
-                    )
-                    if chunk_web_search_requests is not None:
-                        web_search_requests = chunk_web_search_requests
-                    chunk_google_maps_grounding_requests: int | None = getattr(
-                        usage_chunk_dict["prompt_tokens_details"],
-                        "google_maps_grounding_requests",
-                        None,
-                    )
-                    if chunk_google_maps_grounding_requests is not None:
-                        google_maps_grounding_requests = chunk_google_maps_grounding_requests
-
-                prompt_tokens_details = usage_chunk_dict["prompt_tokens_details"] or prompt_tokens_details
-
-                cache_creation_token_details = capture_cache_creation_token_details(
-                    prompt_tokens_details, cache_creation_token_details
-                )
-
-                if usage_chunk_dict["cost"] is not None:
-                    cost = usage_chunk_dict["cost"]
-
-        prompt_tokens_details = attach_cache_creation_token_details(prompt_tokens_details, cache_creation_token_details)
-
-        recovered_completion_tokens: Final = self._reset_anthropic_cursor_completion_tokens(
-            chunks=chunks,
-            completion_tokens=completion_tokens,
-            completion_usage_updates=completion_usage_updates,
-        )
-        cursor_was_reset: Final = recovered_completion_tokens != completion_tokens
-
-        return UsagePerChunk(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=recovered_completion_tokens,
-            cache_creation_input_tokens=cache_creation_input_tokens,
-            cache_read_input_tokens=cache_read_input_tokens,
-            server_tool_use=server_tool_use,
-            web_search_requests=web_search_requests,
-            google_maps_grounding_requests=google_maps_grounding_requests,
-            completion_tokens_details=None if cursor_was_reset else completion_tokens_details,
-            prompt_tokens_details=prompt_tokens_details,
-            cost=cost,
-            inference_geo=self._last_provider_pricing_field(chunks, "inference_geo"),
-            speed=self._last_provider_pricing_field(chunks, "speed"),
-        )
-
-    def _last_provider_pricing_field(
-        self,
-        chunks: Sequence["_UsageBearingChunk | ModelResponse"],
-        field: str,
-    ) -> str | None:
-        """
-        Last value of a provider-specific usage field that changes pricing but is not a
-        declared ``Usage`` field, e.g. Anthropic's ``speed`` (fast mode multiplies
-        non-cache token cost) and ``inference_geo``.
-        """
-        values: Final = [
-            value
-            for chunk in chunks
-            if (usage_chunk := self._extract_usage_chunk(chunk)) is not None
-            and isinstance(value := getattr(usage_chunk, field, None), str)
-        ]
-        return values[-1] if values else None
+        if isinstance(usage_chunk, BaseModel):
+            return Usage(**usage_chunk.model_dump())
+        return None
 
     @staticmethod
-    def _finish_reason_of_choice(choice: object) -> str | None:
-        match choice:
-            case StreamingChoices(finish_reason=reason) | Choices(finish_reason=reason):
-                return reason
-            case {"finish_reason": str() as reason}:
-                return reason
-            case _:
-                return None
-
-    @staticmethod
-    def _chunk_choices(chunk: "_UsageBearingChunk | ModelResponse | ModelResponseStream") -> Sequence[object]:
-        if isinstance(chunk, dict):
-            return chunk.get("choices", ())
-        return getattr(chunk, "choices", ())
-
-    @staticmethod
-    def _saw_finish_reason(chunks: Sequence["_UsageBearingChunk | ModelResponse"]) -> bool:
-        return any(
-            ChunkProcessor._finish_reason_of_choice(choice) is not None
-            for chunk in chunks
-            for choice in ChunkProcessor._chunk_choices(chunk)
-        )
-
-    @staticmethod
-    def _reset_anthropic_cursor_completion_tokens(
-        chunks: Sequence["_UsageBearingChunk | ModelResponse"],
-        completion_tokens: int | None,
-        completion_usage_updates: int,
-    ) -> int | None:
-        """Reset a stale Anthropic ``message_start`` cursor placeholder to unreported.
-
-        See the ``completion_usage_updates`` comment in
-        ``_calculate_usage_per_chunk``. The accumulated value is NOT a stale
-        cursor when we saw >= 2 completion-bearing usage events or any chunk
-        carried a ``finish_reason`` (positive evidence ``message_delta``
-        arrived). Otherwise the only completion update we ever saw was the
-        Anthropic ``message_start`` cursor, a small placeholder whose magnitude
-        varies per request (1 and 8 both observed live), so reset to None and let
-        ``calculate_usage()``'s ``token_counter(...)`` fallback estimate from
-        the actually-received text and reasoning instead. Gated on streams
-        parsed from Anthropic's message_start SSE shape (``anthropic``, or a
-        chunk Anthropic's parser marked as its message_start on any provider
-        that reuses it) so the heuristic does not silently affect other
-        providers that legitimately report usage from a single event.
-        """
-        saw_non_cursor_completion: Final = completion_usage_updates >= 2 or ChunkProcessor._saw_finish_reason(chunks)
-        if saw_non_cursor_completion:
-            return completion_tokens
-
-        if any(ChunkProcessor._streamed_anthropic_message_start(chunk) for chunk in chunks):
-            return None
-        return completion_tokens
-
-    @staticmethod
-    def _streamed_anthropic_message_start(chunk: "_UsageBearingChunk | ModelResponse") -> bool:
+    def streamed_anthropic_message_start(chunk: object) -> bool:
         hidden_params: Final = object_mapping(
             chunk.get("_hidden_params") if isinstance(chunk, dict) else getattr(chunk, "_hidden_params", None)
         )
@@ -1086,122 +1722,143 @@ class ChunkProcessor:
             or hidden_params.get("anthropic_message_start") is True
         )
 
+    def _calculate_usage_per_chunk(
+        self,
+        chunks: Sequence["_UsageBearingChunk | ModelResponse"],
+    ) -> "UsagePerChunk":
+        accumulator: Final = StreamAccumulator()
+        for chunk in chunks:
+            accumulator.observe(chunk)
+        return accumulator.usage_per_chunk()
+
     def calculate_usage(
         self,
         chunks: Sequence["_UsageBearingChunk | ModelResponse"],
         model: str,
         completion_output: str,
-        messages: Sequence | None = None,
+        messages: Sequence[object] | None = None,
         reasoning_tokens: int | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
     ) -> Usage:
-        """
-        Calculate usage for the given chunks.
-        """
-        returned_usage = Usage()
-        # # Update usage information if needed
-
         calculated_usage_per_chunk: Final = self._calculate_usage_per_chunk(chunks=chunks)
-        prompt_tokens: Final = calculated_usage_per_chunk["prompt_tokens"]
-        completion_tokens: Final = calculated_usage_per_chunk["completion_tokens"]
-        ## anthropic prompt caching information ##
-        cache_creation_input_tokens: Final[int | None] = calculated_usage_per_chunk["cache_creation_input_tokens"]
-        cache_read_input_tokens: Final[int | None] = calculated_usage_per_chunk["cache_read_input_tokens"]
-
-        server_tool_use: Final[ServerToolUse | None] = calculated_usage_per_chunk["server_tool_use"]
-        web_search_requests: Final[int | None] = calculated_usage_per_chunk["web_search_requests"]
-        google_maps_grounding_requests: Final[int | None] = calculated_usage_per_chunk["google_maps_grounding_requests"]
-        completion_tokens_details: Final[CompletionTokensDetails | None] = calculated_usage_per_chunk[
-            "completion_tokens_details"
-        ]
-        prompt_tokens_details: PromptTokensDetailsWrapper | None = calculated_usage_per_chunk["prompt_tokens_details"]
-        cost: Final[float | None] = calculated_usage_per_chunk["cost"]
-
-        try:
-            returned_usage.prompt_tokens = (
-                prompt_tokens
-                if prompt_tokens is not None
-                else (count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages))
-            )
-        except Exception:  # don't allow this failing to block a complete streaming response from being returned
-            print_verbose("token_counter failed, assuming prompt tokens is 0")
-            returned_usage.prompt_tokens = 0
-        returned_usage.completion_tokens = (
-            completion_tokens
-            if completion_tokens is not None
-            else (
-                token_counter(
-                    model=model,
-                    text=completion_output,
-                    count_response_tokens=True,  # count_response_tokens is a Flag to tell token counter this is a response, No need to add extra tokens we do for input messages
-                )
-                + (reasoning_tokens or 0)
-            )
-        )
-        returned_usage.total_tokens = returned_usage.prompt_tokens + returned_usage.completion_tokens
-
-        if cache_creation_input_tokens is not None:
-            returned_usage._cache_creation_input_tokens = cache_creation_input_tokens
-            setattr(
-                returned_usage,
-                "cache_creation_input_tokens",
-                cache_creation_input_tokens,
-            )  # for anthropic
-        if cache_read_input_tokens is not None:
-            returned_usage._cache_read_input_tokens = cache_read_input_tokens
-            setattr(returned_usage, "cache_read_input_tokens", cache_read_input_tokens)  # for anthropic
-        if completion_tokens_details is not None:
-            if isinstance(completion_tokens_details, CompletionTokensDetails):
-                returned_usage.completion_tokens_details = CompletionTokensDetailsWrapper.model_validate(
-                    completion_tokens_details.model_dump()
-                )
-            else:
-                returned_usage.completion_tokens_details = completion_tokens_details
-
-        if reasoning_tokens is not None:
-            capped_reasoning_tokens: Final = min(max(0, reasoning_tokens), returned_usage.completion_tokens)
-            if returned_usage.completion_tokens_details is None:
-                returned_usage.completion_tokens_details = CompletionTokensDetailsWrapper(
-                    reasoning_tokens=capped_reasoning_tokens,
-                    text_tokens=returned_usage.completion_tokens - capped_reasoning_tokens,
-                )
-            elif (
-                returned_usage.completion_tokens_details is not None
-                and returned_usage.completion_tokens_details.reasoning_tokens is None
-            ):
-                returned_usage.completion_tokens_details.reasoning_tokens = capped_reasoning_tokens
-                if returned_usage.completion_tokens_details.text_tokens is None:
-                    returned_usage.completion_tokens_details.text_tokens = (
-                        returned_usage.completion_tokens - capped_reasoning_tokens
-                    )
-        if prompt_tokens_details is not None:
-            returned_usage.prompt_tokens_details = prompt_tokens_details
-
-        if server_tool_use is not None:
-            returned_usage.server_tool_use = server_tool_use
-        returned_usage.prompt_tokens_details = apply_grounding_request_counts(
-            returned_usage.prompt_tokens_details,
-            web_search_requests,
-            google_maps_grounding_requests,
+        return _build_usage(
+            calculated_usage_per_chunk=calculated_usage_per_chunk,
+            model=model,
+            completion_output=completion_output,
+            messages=messages,
+            reasoning_tokens=reasoning_tokens,
+            count_prompt_tokens=count_prompt_tokens,
         )
 
-        if cost is not None:
-            setattr(returned_usage, "cost", cost)
 
-        # Return a new usage object with the new values
+def _count_text_prompt_tokens(model: object, messages: Sequence[object] | None) -> int:
+    try:
+        return token_counter(model=cast(str, model), messages=messages)  # cast-ok: stream model is str
+    except Exception:  # noqa: BLE001  # token_counter failure must fall back to zero
+        print_verbose("token_counter failed, assuming prompt tokens is 0")
+        return 0
 
-        provider_pricing_fields: Final = {
-            field: value
-            for field, value in (
-                ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
-                ("speed", calculated_usage_per_chunk["speed"]),
+
+def _build_usage(
+    *,
+    calculated_usage_per_chunk: "UsagePerChunk",
+    model: str,
+    completion_output: str,
+    messages: Sequence[object] | None = None,
+    reasoning_tokens: int | None = None,
+    count_prompt_tokens: Callable[[], int] | None = None,
+) -> Usage:
+    returned_usage: Final = Usage()
+    prompt_tokens: Final = calculated_usage_per_chunk["prompt_tokens"]
+    completion_tokens: Final = calculated_usage_per_chunk["completion_tokens"]
+    cache_creation_input_tokens: Final[int | None] = calculated_usage_per_chunk["cache_creation_input_tokens"]
+    cache_read_input_tokens: Final[int | None] = calculated_usage_per_chunk["cache_read_input_tokens"]
+    server_tool_use: Final[ServerToolUse | None] = calculated_usage_per_chunk["server_tool_use"]
+    web_search_requests: Final[int | None] = calculated_usage_per_chunk["web_search_requests"]
+    google_maps_grounding_requests: Final[int | None] = calculated_usage_per_chunk["google_maps_grounding_requests"]
+    completion_tokens_details: Final[CompletionTokensDetails | None] = calculated_usage_per_chunk[
+        "completion_tokens_details"
+    ]
+    prompt_tokens_details: PromptTokensDetailsWrapper | None = calculated_usage_per_chunk["prompt_tokens_details"]
+    cost: Final[float | None] = calculated_usage_per_chunk["cost"]
+
+    try:
+        returned_usage.prompt_tokens = (
+            prompt_tokens
+            if prompt_tokens is not None
+            else (count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages))
+        )
+    except Exception:
+        print_verbose("token_counter failed, assuming prompt tokens is 0")
+        returned_usage.prompt_tokens = 0
+    returned_usage.completion_tokens = (
+        completion_tokens
+        if completion_tokens is not None
+        else (
+            token_counter(
+                model=model,
+                text=completion_output,
+                count_response_tokens=True,
             )
-            if value is not None
-        }
+            + (reasoning_tokens or 0)
+        )
+    )
+    returned_usage.total_tokens = returned_usage.prompt_tokens + returned_usage.completion_tokens
 
-        returned_usage = Usage(**returned_usage.model_dump(), **provider_pricing_fields)
+    if cache_creation_input_tokens is not None:
+        setattr(returned_usage, "_cache_creation_input_tokens", cache_creation_input_tokens)  # noqa: B010  # dynamic cache field
+        setattr(returned_usage, "cache_creation_input_tokens", cache_creation_input_tokens)  # noqa: B010  # dynamic cache field
+    if cache_read_input_tokens is not None:
+        setattr(returned_usage, "_cache_read_input_tokens", cache_read_input_tokens)  # noqa: B010  # dynamic cache field
+        setattr(returned_usage, "cache_read_input_tokens", cache_read_input_tokens)  # noqa: B010  # dynamic cache field
+    if completion_tokens_details is not None:
+        if isinstance(completion_tokens_details, CompletionTokensDetails):
+            returned_usage.completion_tokens_details = CompletionTokensDetailsWrapper.model_validate(
+                completion_tokens_details.model_dump()
+            )
+        else:
+            returned_usage.completion_tokens_details = completion_tokens_details
 
-        return returned_usage
+    if reasoning_tokens is not None:
+        capped_reasoning_tokens: Final = min(max(0, reasoning_tokens), returned_usage.completion_tokens)
+        if returned_usage.completion_tokens_details is None:
+            returned_usage.completion_tokens_details = CompletionTokensDetailsWrapper(
+                reasoning_tokens=capped_reasoning_tokens,
+                text_tokens=returned_usage.completion_tokens - capped_reasoning_tokens,
+            )
+        elif (
+            returned_usage.completion_tokens_details is not None
+            and returned_usage.completion_tokens_details.reasoning_tokens is None
+        ):
+            returned_usage.completion_tokens_details.reasoning_tokens = capped_reasoning_tokens
+            if returned_usage.completion_tokens_details.text_tokens is None:
+                returned_usage.completion_tokens_details.text_tokens = (
+                    returned_usage.completion_tokens - capped_reasoning_tokens
+                )
+    if prompt_tokens_details is not None:
+        returned_usage.prompt_tokens_details = prompt_tokens_details
+
+    if server_tool_use is not None:
+        returned_usage.server_tool_use = server_tool_use
+    returned_usage.prompt_tokens_details = apply_grounding_request_counts(
+        returned_usage.prompt_tokens_details,
+        web_search_requests,
+        google_maps_grounding_requests,
+    )
+
+    if cost is not None:
+        setattr(returned_usage, "cost", cost)  # noqa: B010  # dynamic provider pricing field
+
+    provider_pricing_fields: Final = {
+        field: value
+        for field, value in (
+            ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
+            ("speed", calculated_usage_per_chunk["speed"]),
+        )
+        if value is not None
+    }
+
+    return Usage(**returned_usage.model_dump(), **provider_pricing_fields)  # pyright: ignore[reportArgumentType]  # validated pricing fields
 
 
 def concatenate_base64_list(base64_strings: list[str]) -> str:
@@ -1221,7 +1878,9 @@ def concatenate_base64_list(base64_strings: list[str]) -> str:
     return base64.b64encode(combined_bytes).decode("utf-8")
 
 
-def stream_chunk_builder_text_completion(chunks: list, messages: Sequence | None = None) -> TextCompletionResponse:
+def stream_chunk_builder_text_completion(
+    chunks: list, messages: Sequence[object] | None = None
+) -> TextCompletionResponse:
     id: Final = chunks[0]["id"]
     object: Final = chunks[0]["object"]
     created: Final = chunks[0]["created"]
@@ -1342,24 +2001,6 @@ def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_o
     _set_hidden_response_cost(response, float(computed_cost))
 
 
-def _field_of(value: object, name: str) -> object:
-    if isinstance(value, dict):
-        return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
-    return getattr(value, name, None)
-
-
-def _delta_reasoning_items(delta: object) -> Sequence[object]:
-    items: Final = _field_of(delta, "reasoning_items")
-    return cast(Sequence[object], items) if isinstance(items, list) else ()  # cast-ok: items forwarded verbatim
-
-
-def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
-    choices: Final = _field_of(chunk, "choices")
-    if not isinstance(choices, list) or not choices:
-        return ()
-    return _delta_reasoning_items(_field_of(cast(Sequence[object], choices)[0], "delta"))  # cast-ok: untyped chunk
-
-
 _NON_TEXT_DELTA_FIELDS: Final = (
     "tool_calls",
     "function_call",
@@ -1373,45 +2014,11 @@ _NON_TEXT_DELTA_FIELDS: Final = (
 )
 
 
-def _stream_choice_delta(choice: object) -> Mapping[str, object]:
-    delta: Final = choice.get("delta", {}) if isinstance(choice, dict) else getattr(choice, "delta", {})
-    if isinstance(delta, Mapping):
-        return delta
-    if isinstance(delta, BaseModel):
-        return delta.model_dump()
-    return {}
-
-
-def _delta_carries_more_than_text(delta: Mapping[str, object]) -> bool:
-    return any(delta.get(field) is not None for field in _NON_TEXT_DELTA_FIELDS)
-
-
-def _simple_text_part(choices: Sequence[object]) -> str | None:
-    deltas: Final = tuple(_stream_choice_delta(choice) for choice in choices)
-    if any(_delta_carries_more_than_text(delta) for delta in deltas):
-        return None
-    content: Final = deltas[0].get("content")
-    return content if isinstance(content, str) else ""
+def _delta_carries_more_than_text(delta: object) -> bool:
+    return any(_field_of(delta, field, None) is not None for field in _NON_TEXT_DELTA_FIELDS)
 
 
 _NO_TRACE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
-
-
-def _carry_bedrock_guardrail_trace(chunks: Sequence[object], response: ModelResponse) -> None:
-    """Bedrock reports a guardrail trace once per stream, on the final metadata chunk, so the built response carries it
-    under the same field as the non-streaming response (``trace`` on Converse, ``amazon-bedrock-trace`` on Invoke)."""
-    traced: Final = map(_bedrock_trace_fields, reversed(chunks))
-    carried: Final = next((fields for fields in traced if fields), _NO_TRACE_FIELDS)
-    for field, trace in carried.items():
-        setattr(response, field, trace)
-
-
-def _record_bedrock_guardrail_trace(
-    chunks: Sequence[object], response: ModelResponse, logging_obj: Optional["Logging"]
-) -> None:
-    _carry_bedrock_guardrail_trace(chunks, response)
-    if logging_obj is not None:
-        logging_obj.record_native_bedrock_guardrail(response)
 
 
 def _bedrock_trace_fields(chunk: object) -> Mapping[str, object]:
@@ -1425,7 +2032,7 @@ def _bedrock_trace_fields(chunk: object) -> Mapping[str, object]:
 
 def stream_chunk_builder(
     chunks: list,
-    messages: Sequence | None = None,
+    messages: Sequence[object] | None = None,
     start_time=None,
     end_time=None,
     logging_obj: Optional["Logging"] = None,
@@ -1443,261 +2050,24 @@ def stream_chunk_builder(
             return None
 
         processor: Final = ChunkProcessor(chunks, messages)
-        chunks = processor.chunks
+        sorted_chunks: Final = processor.chunks
 
-        ### BASE-CASE ###
-        if len(chunks) == 0:
+        if len(sorted_chunks) == 0:
             return None
-        ## Route to the text completion logic
-        first_chunk_with_choices: Final = next((c for c in chunks if c.get("choices")), None)
+        first_chunk_with_choices: Final = next((c for c in sorted_chunks if c.get("choices")), None)
         if first_chunk_with_choices is not None and isinstance(
             first_chunk_with_choices["choices"][0], litellm.utils.TextChoices
-        ):  # route to the text completion logic
-            return stream_chunk_builder_text_completion(chunks=chunks, messages=messages)
+        ):
+            return stream_chunk_builder_text_completion(chunks=sorted_chunks, messages=messages)
 
-        model: Final = chunks[0]["model"]
-        # Initialize the response dictionary
-        response: Final = processor.build_base_response(chunks)
-
-        # Fast path for the common text-only streaming case:
-        # avoid repeated multi-pass list scans over chunks.
-        simple_content_parts: Final[list[str]] = []
-        is_simple_text_stream = True
-        for chunk in chunks:
-            if not chunk.get("choices"):
-                continue
-
-            if (part := _simple_text_part(chunk["choices"])) is None:
-                is_simple_text_stream = False
-                break
-            if part:
-                simple_content_parts.append(part)
-
-        if is_simple_text_stream:
-            if simple_content_parts:
-                response["choices"][0]["message"]["content"] = "".join(simple_content_parts)
-            completion_output = get_content_from_model_response(response)
-            usage = processor.calculate_usage(
-                chunks=chunks,
-                model=model,
-                completion_output=completion_output,
-                messages=messages,
-                reasoning_tokens=0,
-                count_prompt_tokens=count_prompt_tokens,
-            )
-            setattr(response, "usage", usage)
-
-            # Propagate provider_specific_fields from chunk hidden params when present.
-            for chunk in reversed(chunks):
-                if isinstance(chunk, dict):
-                    hidden = chunk.get("_hidden_params")
-                else:
-                    hidden = getattr(chunk, HIDDEN_PARAMS_ATTR, None)
-                if isinstance(hidden, dict) and "provider_specific_fields" in hidden:
-                    response.hidden_params.setdefault("provider_specific_fields", {}).update(
-                        hidden["provider_specific_fields"]
-                    )
-                    break
-
-            _record_bedrock_guardrail_trace(
-                object_items(chunks),  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-                response,
-                logging_obj,
-            )
-            _stamp_streaming_usage_cost(usage, response, logging_obj)
-            _set_stream_builder_response_cost(response, logging_obj)
-
-            processor.apply_provider_assembled_streaming_metadata(response, chunks, logging_obj)
-            return response
-
-        tool_call_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if any(
-                "tool_calls" in choice["delta"] and choice["delta"]["tool_calls"] is not None
-                for choice in chunk.get("choices") or ()
-            )
-        ]
-
-        if len(tool_call_chunks) > 0:
-            tool_calls_list: Final = processor.get_combined_tool_content(tool_call_chunks)
-            _choice = response.choices[0]
-            _choice.message.content = None
-            _choice.message.tool_calls = tool_calls_list
-
-        function_call_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "function_call" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["function_call"] is not None
-        ]
-
-        if len(function_call_chunks) > 0:
-            _choice = response.choices[0]
-            _choice.message.content = None
-            _choice.message.function_call = processor.get_combined_function_call_content(function_call_chunks)
-
-        content_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "content" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["content"] is not None
-        ]
-
-        if len(content_chunks) > 0:
-            response["choices"][0]["message"]["content"] = processor.get_combined_content(content_chunks)
-
-        thinking_blocks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "thinking_blocks" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["thinking_blocks"] is not None
-        ]
-
-        if len(thinking_blocks) > 0:
-            response["choices"][0]["message"]["thinking_blocks"] = processor.get_combined_thinking_content(
-                thinking_blocks
-            )
-
-        reasoning_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "reasoning_content" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["reasoning_content"] is not None
-        ]
-
-        if len(reasoning_chunks) > 0:
-            response["choices"][0]["message"]["reasoning_content"] = processor.get_combined_reasoning_content(
-                reasoning_chunks
-            )
-
-        typed_chunks: Final = cast(Sequence[object], chunks)  # cast-ok: chunks are untyped upstream
-        reasoning_items: Final = tuple(chain.from_iterable(_chunk_reasoning_items(chunk) for chunk in typed_chunks))
-        if reasoning_items:
-            response["choices"][0]["message"]["reasoning_items"] = list(reasoning_items)
-
-        annotation_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "annotations" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["annotations"] is not None
-        ]
-
-        if len(annotation_chunks) > 0:
-            # Merge annotations from ALL chunks — providers may spread
-            # them across multiple streaming chunks or send them only in
-            # the final chunk.
-            all_annotations: Final[list] = []
-            for ac in annotation_chunks:
-                all_annotations.extend(ac["choices"][0]["delta"]["annotations"])
-            response["choices"][0]["message"]["annotations"] = all_annotations
-
-        audio_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "audio" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["audio"] is not None
-        ]
-
-        if len(audio_chunks) > 0:
-            _choice = response.choices[0]
-            _choice.message.audio = processor.get_combined_audio_content(audio_chunks)
-
-        # Handle image chunks from models like gemini-2.5-flash-image
-        # See: https://github.com/BerriAI/litellm/issues/19478
-        image_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "images" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["images"] is not None
-        ]
-
-        if len(image_chunks) > 0:
-            # Images come complete in a single chunk, collect all images from all chunks
-            all_images: Final = []
-            for chunk in image_chunks:
-                all_images.extend(chunk["choices"][0]["delta"]["images"])
-            response["choices"][0]["message"]["images"] = all_images
-
-        # Combine provider_specific_fields from streaming chunks (e.g., web_search_results, citations)
-        # See: https://github.com/BerriAI/litellm/issues/17737
-        provider_specific_chunks: Final = [
-            chunk
-            for chunk in chunks
-            if chunk.get("choices")
-            and "provider_specific_fields" in chunk["choices"][0]["delta"]
-            and chunk["choices"][0]["delta"]["provider_specific_fields"] is not None
-        ]
-
-        if len(provider_specific_chunks) > 0:
-            provider_field_dicts: Final = tuple(
-                fields
-                for chunk in provider_specific_chunks
-                for fields in (chunk["choices"][0]["delta"]["provider_specific_fields"],)
-                if isinstance(fields, dict)
-            )
-            streamed_citations: Final = tuple(
-                fields["citation"] for fields in provider_field_dicts if fields.get("citation") is not None
-            )
-            citation_fields: Final = (
-                {"citations": _joined_streamed_citations(streamed_citations)} if streamed_citations else {}
-            )
-            combined_provider_fields: Final = {
-                key: value
-                for fields in (citation_fields, *provider_field_dicts)
-                for key, value in fields.items()
-                if key != "citation"
-            }
-
-            if combined_provider_fields:
-                _choice = response.choices[0]
-                _choice.message.provider_specific_fields = combined_provider_fields
-
-        completion_output = get_content_from_model_response(response)
-
-        reasoning_tokens: Final = processor.count_reasoning_tokens(response)
-
-        usage = processor.calculate_usage(
-            chunks=chunks,
-            model=model,
-            completion_output=completion_output,
+        accumulator: Final = StreamAccumulator()
+        for chunk in sorted_chunks:
+            accumulator.observe(chunk)
+        return accumulator.build(
             messages=messages,
-            reasoning_tokens=reasoning_tokens,
+            logging_obj=logging_obj,
             count_prompt_tokens=count_prompt_tokens,
         )
-
-        setattr(response, "usage", usage)
-
-        # Propagate provider_specific_fields from the last chunk (contains provider
-        # metadata like traffic_type set during streaming)
-        for chunk in reversed(chunks):
-            if isinstance(chunk, dict):
-                hidden = chunk.get("_hidden_params")
-            else:
-                hidden = getattr(chunk, HIDDEN_PARAMS_ATTR, None)
-            if isinstance(hidden, dict) and "provider_specific_fields" in hidden:
-                response.hidden_params.setdefault("provider_specific_fields", {}).update(
-                    hidden["provider_specific_fields"]
-                )
-                break
-
-        _stamp_streaming_usage_cost(usage, response, logging_obj)
-        _set_stream_builder_response_cost(response, logging_obj)
-
-        _record_bedrock_guardrail_trace(
-            object_items(chunks),  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-            response,
-            logging_obj,
-        )
-        processor.apply_provider_assembled_streaming_metadata(response, chunks, logging_obj)
-        return response
     except Exception as e:
         verbose_logger.exception("litellm.main.py::stream_chunk_builder() - Exception occurred - %s", e)
         raise litellm.APIError(

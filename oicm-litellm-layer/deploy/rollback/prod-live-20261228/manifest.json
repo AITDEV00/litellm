@@ -1,0 +1,151 @@
+{
+  "package": "prod-live-20261228",
+  "captured_at_utc": "2026-12-27T22:36:57Z",
+  "source_commit": "25bc0905143ccb0acc4b445fb6b2a12430209a7e",
+  "release_preceding": "jya0-v1.108.33-prod",
+  "baseline_gateway_tag": "jya0-v1.108.33-prod",
+  "expected_context": "kubernetes-admin@adeoaiengine",
+  "images_by_workload": {
+    "litellm-proxy": {
+      "litellm": "registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6"
+    },
+    "oicm-discovery-controller": {
+      "controller": "registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/oicm-discovery-controller:0.1.0-20261221-2cfe99e@sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c"
+    },
+    "litellm-mcp-broker": {
+      "broker": "registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-mcp-broker:jya0-v1.108.33-prod@sha256:bde15dd8b1ee74a35823277562abd4d76da898a1d205141cf38d80bd4a6c6e2f",
+      "source-link": "registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/mcp-source-link-worker:jya0-v1.108.33-prod@sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c"
+    },
+    "rustfs": {
+      "rustfs": "registry.adeoaiengine.ecouncil.ae/rustfs/rustfs:1.0.1"
+    },
+    "litellm-redis": {
+      "redis": "docker.io/bitnamilegacy/redis:7.4.3-debian-12-r0"
+    }
+  },
+  "apply_inputs": [
+    "cluster_adeo-litellm-postgres.yaml",
+    "configmap_litellm-config.yaml",
+    "configmap_litellm-hooks.yaml",
+    "configmap_litellm-logo.yaml",
+    "configmap_litellm-redis-config.yaml",
+    "configmap_litellm-rustfs-bootstrap.yaml",
+    "configmap_oicm-exclusions.yaml",
+    "configmap_oicm-sources.yaml",
+    "configmap_spend-logs-janitor-scripts-prod.yaml",
+    "cronjob_spend-logs-janitor-prod.yaml",
+    "deployment_litellm-mcp-broker.yaml",
+    "deployment_litellm-proxy.yaml",
+    "deployment_oicm-discovery-controller.yaml",
+    "ingress_litellm-mcp-tunnel.yaml",
+    "ingress_litellm-proxy.yaml",
+    "networkpolicy_allow-all-from-adeo-litellm.yaml",
+    "networkpolicy_litellm-mcp-broker.yaml",
+    "networkpolicy_litellm-rustfs-source-broker.yaml",
+    "networkpolicy_rustfs.yaml",
+    "pdb_litellm-proxy-pdb.yaml",
+    "role_oicm-discovery-controller.yaml",
+    "rolebinding_oicm-discovery-controller.yaml",
+    "service_litellm-mcp-broker.yaml",
+    "service_litellm-proxy.yaml",
+    "service_litellm-redis.yaml",
+    "service_rustfs.yaml",
+    "serviceaccount_oicm-discovery-controller.yaml",
+    "servicemonitor_litellm-proxy-service-monitor.yaml",
+    "statefulset_litellm-redis.yaml",
+    "statefulset_rustfs.yaml"
+  ],
+  "credentials_preserve_only": [
+    {
+      "name": "litellm-master-key",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "master-key"
+      ]
+    },
+    {
+      "name": "litellm-salt-key",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "salt-key"
+      ]
+    },
+    {
+      "name": "litellm-db-credentials",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "DATABASE_URL"
+      ]
+    },
+    {
+      "name": "litellm-redis-password",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "password"
+      ]
+    },
+    {
+      "name": "litellm-redis-password",
+      "namespace": "redis",
+      "required_keys": [
+        "password"
+      ]
+    },
+    {
+      "name": "litellm-rustfs-credentials",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "access-key",
+        "secret-key"
+      ]
+    },
+    {
+      "name": "litellm-mcp-source-broker",
+      "namespace": "adeo-litellm",
+      "required_keys": [
+        "pepper",
+        "service-token"
+      ]
+    }
+  ],
+  "release_created_post_release": [
+    {
+      "kind": "ConfigMap",
+      "name": "litellm-redis-cache-config",
+      "namespace": "redis",
+      "present_at_capture": false
+    },
+    {
+      "kind": "StatefulSet",
+      "name": "litellm-redis-cache",
+      "namespace": "redis",
+      "present_at_capture": false
+    },
+    {
+      "kind": "Service",
+      "name": "litellm-redis-cache",
+      "namespace": "redis",
+      "present_at_capture": false
+    },
+    {
+      "kind": "ConfigMap",
+      "name": "litellm-redis-coordination-config",
+      "namespace": "redis",
+      "present_at_capture": false
+    },
+    {
+      "kind": "StatefulSet",
+      "name": "litellm-redis-coordination",
+      "namespace": "redis",
+      "present_at_capture": false
+    },
+    {
+      "kind": "Service",
+      "name": "litellm-redis-coordination",
+      "namespace": "redis",
+      "present_at_capture": false
+    }
+  ],
+  "audit_stubs_dir": "audit-stubs",
+  "note": "credentials are preserve-only; package metadata is never an apply input"
+}

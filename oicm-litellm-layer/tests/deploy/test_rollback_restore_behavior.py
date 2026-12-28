@@ -30,7 +30,8 @@ sys.path.insert(0, str(_SCRIPTS))
 
 import generate_rollback_package as grm  # noqa: E402
 
-_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261221"
+_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261228"
+_HISTORICAL_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261221"
 
 BASH: Final = shutil.which("bash")
 
@@ -103,29 +104,30 @@ def verb_of(tokens):
 verb = verb_of(argv)
 
 if verb and verb[0] == "get":
-    if "nodes" in verb:
+    if len(verb) > 1 and verb[1].lower() == "nodes":
         print("node/adeo-gpu-03 Ready")
         sys.exit(0)
-    kind = None
-    name = None
-    jsonpath = None
-    for i, token in enumerate(verb):
-        lowered = token.lower()
-        if lowered in ("secret", "deployment", "deploy", "statefulset", "service", "ingress"):
-            kind = "deployment" if lowered == "deploy" else lowered
-            if i + 1 < len(verb):
-                name = verb[i + 1]
-    for token in argv:
-        if token.startswith("jsonpath="):
-            jsonpath = token.split("=", 1)[1]
-    # A label selector is checked before the name lookup.
+    ns = ""
+    for i, token in enumerate(argv):
+        if token in ("-n", "--namespace") and i + 1 < len(argv):
+            ns = argv[i + 1]
+    kind = verb[1].lower() if len(verb) > 1 else ""
+    if kind == "deploy":
+        kind = "deployment"
+    name = verb[2] if len(verb) > 2 else None
+    jsonpath = next((token.split("=", 1)[1] for token in argv if token.startswith("jsonpath=")), None)
     selector = None
     for i, token in enumerate(argv):
         if token in ("-l", "--selector") and i + 1 < len(argv):
             selector = argv[i + 1]
+    if kind == "pods":
+        for pod in state.get("pods", []):
+            print(f"pod/{pod}")
+        sys.exit(0)
     if kind == "secret":
         live = state.get("secrets", {})
-        if name not in live:
+        key = f"{ns}/{name}"
+        if key not in live:
             if jsonpath:
                 print("")
                 sys.exit(0)
@@ -133,7 +135,7 @@ if verb and verb[0] == "get":
             sys.exit(1)
         if jsonpath and ".data." in jsonpath:
             field = jsonpath.rsplit(".data.", 1)[1].rstrip("}")
-            print(live[name].get(field, ""))
+            print(live[key].get(field, ""))
             sys.exit(0)
         sys.exit(0)
     if kind in ("deployment", "statefulset"):
@@ -144,6 +146,9 @@ if verb and verb[0] == "get":
                 print(f"pod/{pod}")
             sys.exit(0)
         if key not in workloads:
+            canonical = "Deployment" if kind == "deployment" else "StatefulSet"
+            if any(o == f"{canonical}/{name}" for o in state.get("objects", [])):
+                sys.exit(0)
             print(f'Error from server (NotFound): {kind} "{name}" not found', file=sys.stderr)
             sys.exit(1)
         if jsonpath:
@@ -161,13 +166,26 @@ if verb and verb[0] == "get":
             print(workloads[key].get(jsonpath, ""))
             sys.exit(0)
         sys.exit(0)
-    if kind in ("service", "ingress"):
-        present = state.get("objects", [])
-        if not any(o.endswith(f"/{name}") for o in present):
-            print(f'Error from server (NotFound): {kind} "{name}" not found', file=sys.stderr)
-            sys.exit(1)
-        sys.exit(0)
-    print("")
+    canonical = {
+        "cluster": "Cluster",
+        "configmap": "ConfigMap",
+        "networkpolicy": "NetworkPolicy",
+        "servicemonitor": "ServiceMonitor",
+        "serviceaccount": "ServiceAccount",
+        "role": "Role",
+        "rolebinding": "RoleBinding",
+        "cronjob": "CronJob",
+        "poddisruptionbudget": "PodDisruptionBudget",
+        "pdb": "PodDisruptionBudget",
+        "service": "Service",
+        "ingress": "Ingress",
+    }.get(kind, kind)
+    present = state.get("objects", [])
+    if not any(o == f"{canonical}/{name}" for o in present):
+        print(f'Error from server (NotFound): {kind} "{name}" not found', file=sys.stderr)
+        sys.exit(1)
+    if jsonpath:
+        print(state.get("object_fields", {}).get(f"{canonical}/{name}", {}).get(jsonpath, ""))
     sys.exit(0)
 
 if verb and verb[0] in ("apply", "diff"):
@@ -222,6 +240,12 @@ if verb and verb[0] in ("apply", "diff"):
     save()
     sys.exit(0)
 
+if verb and verb[0] == "wait":
+    status = state.get("cnpg_wait_status", 0)
+    if status != 0:
+        fail("error: cluster did not become Ready")
+    sys.exit(0)
+
 if verb and verb[0] == "rollout":
     status = state.get("rollout_status", 0)
     if status != 0:
@@ -265,7 +289,8 @@ def _state(tmp_path: Path, **overrides) -> Path:
     state = {
         "context": grm.EXPECTED_CONTEXT,
         "secrets": {
-            spec.name: {key: "c3ludGhldGlj" for key in spec.required_keys} for spec in grm.CREDENTIAL_SETS
+            f"{spec.namespace}/{spec.name}": {key: "c3ludGhldGlj" for key in spec.required_keys}
+            for spec in grm.CREDENTIAL_SETS
         },
         "workloads": workloads,
         "objects": objects,
@@ -414,7 +439,7 @@ class TestFailClosedBeforeMutation:
     def test_missing_credential_secret_aborts(self, tmp_path: Path) -> None:
         package: Final = _copy_package(tmp_path)
         secrets: Final = json.loads(_state(tmp_path).read_text())["secrets"]
-        del secrets["litellm-master-key"]
+        del secrets["adeo-litellm/litellm-master-key"]
         state: Final = _state(tmp_path, secrets=secrets)
         result: Final = _run(package, tmp_path, state)
         assert result.returncode != 0
@@ -424,7 +449,7 @@ class TestFailClosedBeforeMutation:
     def test_empty_required_credential_key_aborts(self, tmp_path: Path) -> None:
         package: Final = _copy_package(tmp_path)
         secrets: Final = json.loads(_state(tmp_path).read_text())["secrets"]
-        secrets["litellm-salt-key"] = {"salt-key": ""}
+        secrets["adeo-litellm/litellm-salt-key"] = {"salt-key": ""}
         state: Final = _state(tmp_path, secrets=secrets)
         result: Final = _run(package, tmp_path, state)
         assert result.returncode != 0
@@ -498,6 +523,8 @@ class TestApplySetIsNonSecret:
             ("Ingress", "litellm-mcp-tunnel", "adeo-litellm"),
             ("StatefulSet", "litellm-redis", "redis"),
             ("Service", "litellm-redis", "redis"),
+            ("ConfigMap", "litellm-redis-config", "redis"),
+            ("Cluster", "adeo-litellm-postgres", "adeo-litellm"),
             ("CronJob", "spend-logs-janitor-prod", "adeo-litellm"),
             ("ServiceMonitor", "litellm-proxy-service-monitor", "adeo-litellm"),
             ("NetworkPolicy", "allow-all-from-adeo-litellm", "adeo"),
@@ -512,6 +539,93 @@ class TestApplySetIsNonSecret:
         for stub in stubs:
             doc: Final = yaml.safe_load(stub.read_text())
             assert "data" not in doc and "stringData" not in doc
+
+
+class TestStatefulObjectRestore:
+    def test_cnpg_cluster_and_redis_configmap_are_applied(self, tmp_path: Path) -> None:
+        package: Final = _copy_package(tmp_path)
+        state: Final = _state(tmp_path)
+        result: Final = _run(package, tmp_path, state)
+        assert result.returncode == 0, result.stderr
+        applied: Final = _applied(state)
+        assert "Cluster/adeo-litellm-postgres" in applied
+        assert "ConfigMap/litellm-redis-config" in applied
+
+    def test_missing_cnpg_cluster_aborts(self, tmp_path: Path) -> None:
+        package: Final = _copy_package(tmp_path)
+        objects: Final = [
+            f"{doc['kind']}/{doc['metadata']['name']}"
+            for _, doc in grm.load_package(_PACKAGE)
+            if doc["metadata"]["name"] != "adeo-litellm-postgres"
+        ]
+        state: Final = _state(tmp_path, objects=objects)
+        result: Final = _run(package, tmp_path, state)
+        assert result.returncode != 0
+        assert "adeo-litellm-postgres" in result.stderr
+        assert _applied(state) == []
+
+    def test_missing_redis_configmap_aborts(self, tmp_path: Path) -> None:
+        package: Final = _copy_package(tmp_path)
+        objects: Final = [
+            f"{doc['kind']}/{doc['metadata']['name']}"
+            for _, doc in grm.load_package(_PACKAGE)
+            if not (doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "litellm-redis-config")
+        ]
+        state: Final = _state(tmp_path, objects=objects)
+        result: Final = _run(package, tmp_path, state)
+        assert result.returncode != 0
+        assert "litellm-redis-config" in result.stderr
+        assert _applied(state) == []
+
+    def test_cnpg_cluster_not_ready_aborts(self, tmp_path: Path) -> None:
+        package: Final = _copy_package(tmp_path)
+        state: Final = _state(tmp_path, cnpg_wait_status=1)
+        result: Final = _run(package, tmp_path, state)
+        assert result.returncode != 0
+        assert "adeo-litellm-postgres" in result.stderr
+        assert "rollback complete" not in result.stdout
+
+
+class TestRedisCredentialsAndReleaseCreatedObjects:
+    def test_redis_namespace_password_secret_is_checked(self, tmp_path: Path) -> None:
+        package: Final = _copy_package(tmp_path)
+        credentials: Final = (package / "credentials.txt").read_text().splitlines()
+        assert "litellm-redis-password|redis|password" in credentials
+
+    def test_missing_redis_namespace_password_secret_aborts(self, tmp_path: Path) -> None:
+        package: Final = _copy_package(tmp_path)
+        secrets: Final = json.loads(_state(tmp_path).read_text())["secrets"]
+        del secrets["redis/litellm-redis-password"]
+        state: Final = _state(tmp_path, secrets=secrets)
+        result: Final = _run(package, tmp_path, state)
+        assert result.returncode != 0
+        assert "redis/litellm-redis-password" in result.stderr
+        assert _applied(state) == []
+
+    def test_release_created_redis_objects_are_reported_and_not_applied(self, tmp_path: Path) -> None:
+        package: Final = _copy_package(tmp_path)
+        state: Final = _state(tmp_path)
+        live: Final = json.loads(state.read_text())
+        live["objects"] = [
+            *live["objects"],
+            "StatefulSet/litellm-redis-cache",
+            "Service/litellm-redis-cache",
+            "ConfigMap/litellm-redis-cache-config",
+        ]
+        state.write_text(json.dumps(live))
+        result: Final = _run(package, tmp_path, state)
+        assert result.returncode == 0, result.stderr
+        assert "StatefulSet/litellm-redis-cache (ns redis) remains untouched" in result.stdout
+        assert "Service/litellm-redis-cache (ns redis) remains untouched" in result.stdout
+        assert "ConfigMap/litellm-redis-cache-config (ns redis) remains untouched" in result.stdout
+        applied: Final = _applied(state)
+        for identity in (
+            "StatefulSet/litellm-redis-cache",
+            "Service/litellm-redis-cache",
+            "ConfigMap/litellm-redis-cache-config",
+        ):
+            assert identity not in applied, "release-created objects must never be apply inputs"
+        assert all(call["command"] != "delete" for call in _calls(state))
 
 
 class TestImageProvenance:
@@ -588,6 +702,8 @@ class _FakeRunner:
     def __call__(self, args: tuple[str, ...]) -> str:
         self.calls.append(args)
         if args not in self._responses:
+            if "--ignore-not-found" in args:
+                return ""
             raise RuntimeError(f"kubectl {' '.join(args)} failed: not found")
         return self._responses[args]
 
@@ -637,18 +753,7 @@ def _full_cluster_responses() -> dict[tuple[str, ...], str]:
 
     responses: dict[tuple[str, ...], str] = {}
     for plural, name, ns in grm.CAPTURED:
-        group: Final = {
-            "configmap": "configmaps",
-            "servicemonitor": "servicemonitors.monitoring.coreos.com",
-            "poddisruptionbudget": "poddisruptionbudgets.policy",
-            "cronjob": "cronjobs.batch",
-            "statefulset": "statefulsets.apps",
-            "deployment": "deployments.apps",
-            "role": "roles.rbac.authorization.k8s.io",
-            "rolebinding": "rolebindings.rbac.authorization.k8s.io",
-            "networkpolicy": "networkpolicies.networking.k8s.io",
-            "ingress": "ingresses.networking.k8s.io",
-        }.get(plural, plural)
+        group: Final = grm._group_name(plural)
         responses[("-n", ns, "get", group, name, "-o", "yaml")] = yaml.safe_dump(_object_for(plural, name, ns))
     for spec in grm.CREDENTIAL_SETS:
         responses[("-n", spec.namespace, "get", "secret", spec.name, "-o", "yaml")] = yaml.safe_dump(
@@ -679,6 +784,13 @@ def _object_for(plural: str, name: str, ns: str) -> dict:
             "metadata": {"name": name, "namespace": ns},
             "spec": {"template": {"spec": {"containers": containers[name]}}},
         }
+    if plural == "cluster":
+        return {
+            "apiVersion": "postgresql.cnpg.io/v1",
+            "kind": "Cluster",
+            "metadata": {"name": name, "namespace": ns},
+            "spec": {"instances": 1, "postgresql": {"parameters": {"max_connections": "200"}}},
+        }
     kind: Final = {
         "configmap": "ConfigMap",
         "service": "Service",
@@ -700,6 +812,11 @@ class TestNoDestructiveOrLeakyCommands:
         for forbidden in ("kubectl delete", "--prune", "delete deployment", "delete service"):
             assert forbidden not in script, f"restore script must never contain {forbidden}"
 
+    def test_script_reports_release_created_objects_without_deleting(self) -> None:
+        script: Final = (_PACKAGE / "rollback.sh").read_text()
+        assert "release-created.txt" in script
+        assert "optional explicit cleanup only" in script
+
     def test_script_never_prints_secret_payloads(self) -> None:
         script: Final = (_PACKAGE / "rollback.sh").read_text()
         assert "jsonpath={.data}" not in script
@@ -713,11 +830,19 @@ class TestNoDestructiveOrLeakyCommands:
 
 
 class TestHistoricalBaselinePreserved:
-    def test_gateway_pins_the_preceding_release(self) -> None:
+    def test_canonical_gateway_pins_the_live_release(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
+        gateway: Final = manifest["images_by_workload"]["litellm-proxy"]["litellm"]
+        assert "jya0-v1.108.33-prod" in gateway
+        assert "085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6" in gateway
+
+    def test_historical_package_remains_untouched(self) -> None:
+        manifest: Final = json.loads((_HISTORICAL_PACKAGE / "manifest.json").read_text())
+        assert manifest["captured_at_utc"] == "2026-12-21T13:16:02Z"
         gateway: Final = manifest["images_by_workload"]["litellm-proxy"]["litellm"]
         assert "jya0-v1.108.21-prod" in gateway
         assert "018e2eb223a079a674b899474f201de560515e22e4a989dc439d511c8f3a480a" in gateway
+        assert (_HISTORICAL_PACKAGE / "rollback.sh").is_file()
 
     def test_metadata_matches_captured_inputs_not_current_live(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
@@ -731,6 +856,6 @@ class TestHistoricalBaselinePreserved:
             recorded: Final = manifest["images_by_workload"][workload][container]
             assert recorded == captured
 
-    def test_capture_timestamp_is_the_original(self) -> None:
+    def test_capture_timestamp_is_current(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
-        assert manifest["captured_at_utc"] == "2026-12-21T13:16:02Z"
+        assert manifest["captured_at_utc"].startswith(("2026-12-27T", "2026-12-28T"))

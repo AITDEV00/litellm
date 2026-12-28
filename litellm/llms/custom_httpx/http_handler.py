@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import hashlib
 import inspect
 import os
 import socket
@@ -170,6 +171,48 @@ _DEFAULT_TIMEOUT: Final = httpx.Timeout(
     timeout=COMPLETION_HTTP_FALLBACK_SECONDS,
     connect=HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS,
 )
+
+
+def _httpx_limits() -> httpx.Limits:
+    """The connection pool limits for plain httpx transports and clients.
+
+    Reuses the aiohttp limits env contract so the non-aiohttp path never sits on
+    httpx's default 100-connection pool. A non-positive env value means unlimited.
+    """
+    return httpx.Limits(
+        max_connections=AIOHTTP_CONNECTOR_LIMIT if AIOHTTP_CONNECTOR_LIMIT > 0 else None,
+        max_keepalive_connections=AIOHTTP_CONNECTOR_LIMIT_PER_HOST if AIOHTTP_CONNECTOR_LIMIT_PER_HOST > 0 else None,
+        keepalive_expiry=AIOHTTP_KEEPALIVE_TIMEOUT if AIOHTTP_KEEPALIVE_TIMEOUT > 0 else None,
+    )
+
+
+def _cache_param_token(value: object) -> str:
+    """Stable identity for one client-cache param value, independent of dict order."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return repr(value)
+    if isinstance(value, Mapping):
+        entries: Final = tuple(
+            sorted(((str(key), _cache_param_token(item)) for key, item in value.items()), key=lambda pair: pair[0])
+        )
+        return "{" + ",".join(f"{key!r}:{item}" for key, item in entries) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_cache_param_token(item) for item in value) + "]"
+    if isinstance(value, (set, frozenset)):
+        return "set[" + ",".join(sorted(_cache_param_token(item) for item in value)) + "]"
+    return f"{type(value).__module__}.{type(value).__qualname__}@{id(value)}"
+
+
+def _async_httpx_client_cache_key(
+    llm_provider: object,
+    params: Mapping[str, object] | None,
+    shared_session: object | None,
+) -> str:
+    """Collision-free cache key covering normalized params, session and client identity."""
+    normalized_params: Final = tuple(
+        sorted((str(key), _cache_param_token(value)) for key, value in (params or {}).items())
+    )
+    payload: Final = (str(llm_provider), normalized_params, _cache_param_token(shared_session))
+    return "async_httpx_client:" + hashlib.sha256(repr(payload).encode()).hexdigest()
 
 
 def _default_cached_client_timeout() -> httpx.Timeout:
@@ -697,6 +740,7 @@ class AsyncHTTPHandler:
                 cookies=blocked_cookie_jar(),
                 follow_redirects=self.follow_redirects,
                 trust_env=False,
+                limits=_httpx_limits(),
             )
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration(ssl_verify)
@@ -729,6 +773,7 @@ class AsyncHTTPHandler:
             cookies=blocked_cookie_jar(),
             follow_redirects=self.follow_redirects,
             http2=http2_enabled(),
+            limits=_httpx_limits(),
         )
 
     async def close(self):
@@ -1381,10 +1426,8 @@ class AsyncHTTPHandler:
         }
         if AIOHTTP_NEEDS_CLEANUP_CLOSED:
             transport_connector_kwargs["enable_cleanup_closed"] = True
-        if AIOHTTP_CONNECTOR_LIMIT > 0:
-            transport_connector_kwargs["limit"] = AIOHTTP_CONNECTOR_LIMIT
-        if AIOHTTP_CONNECTOR_LIMIT_PER_HOST > 0:
-            transport_connector_kwargs["limit_per_host"] = AIOHTTP_CONNECTOR_LIMIT_PER_HOST
+        transport_connector_kwargs["limit"] = AIOHTTP_CONNECTOR_LIMIT
+        transport_connector_kwargs["limit_per_host"] = AIOHTTP_CONNECTOR_LIMIT_PER_HOST
         # Returns None when SO_KEEPALIVE is disabled or aiohttp is too old to
         # accept socket_factory — version detection lives inside the builder.
         socket_factory: Final = build_aiohttp_keepalive_socket_factory()
@@ -1426,7 +1469,11 @@ class AsyncHTTPHandler:
         - [Default] If force_ipv4 is False, it will return None
         """
         if litellm.force_ipv4:
-            return AsyncHTTPTransport(local_address=_IPV4_LOCAL_ADDRESS, http2=http2_enabled())
+            return AsyncHTTPTransport(
+                local_address=_IPV4_LOCAL_ADDRESS,
+                http2=http2_enabled(),
+                limits=_httpx_limits(),
+            )
         else:
             return None
 
@@ -1439,7 +1486,13 @@ class AsyncHTTPHandler:
         if not isinstance(transport, AsyncHTTPTransport):
             return None
         return _environment_proxy_mounts(
-            lambda proxy_url: AsyncHTTPTransport(proxy=proxy_url, verify=verify, cert=cert, http2=http2_enabled())
+            lambda proxy_url: AsyncHTTPTransport(
+                proxy=proxy_url,
+                verify=verify,
+                cert=cert,
+                http2=http2_enabled(),
+                limits=_httpx_limits(),
+            )
         )
 
     _create_httpx_proxy_mounts = create_httpx_proxy_mounts
@@ -1486,6 +1539,7 @@ class HTTPHandler:
             cookies=blocked_cookie_jar(),
             follow_redirects=self.follow_redirects,
             http2=http2_enabled(),
+            limits=_httpx_limits(),
         )
 
     @property
@@ -1773,7 +1827,7 @@ class HTTPHandler:
         Some users have seen httpx ConnectionError when using ipv6 - forcing ipv4 resolves the issue for them
         """
         if litellm.force_ipv4:
-            return HTTPTransport(local_address=_IPV4_LOCAL_ADDRESS, http2=http2_enabled())
+            return HTTPTransport(local_address=_IPV4_LOCAL_ADDRESS, http2=http2_enabled(), limits=_httpx_limits())
         else:
             return getattr(litellm, "sync_transport", None)
 
@@ -1785,7 +1839,13 @@ class HTTPHandler:
         if not litellm.force_ipv4:
             return None
         return _environment_proxy_mounts(
-            lambda proxy_url: HTTPTransport(proxy=proxy_url, verify=verify, cert=cert, http2=http2_enabled())
+            lambda proxy_url: HTTPTransport(
+                proxy=proxy_url,
+                verify=verify,
+                cert=cert,
+                http2=http2_enabled(),
+                limits=_httpx_limits(),
+            )
         )
 
 
@@ -1800,15 +1860,11 @@ def get_async_httpx_client(
 
     Caches the new client and returns it.
     """
-    _params_key_name = ""
-    if params is not None:
-        for key, value in params.items():
-            try:
-                _params_key_name += f"{key}_{value}"
-            except Exception:
-                pass
-
-    _cache_key_name: Final = "async_httpx_client" + _params_key_name + llm_provider
+    _cache_key_name: Final = _async_httpx_client_cache_key(
+        llm_provider,
+        params,  # pyright: ignore[reportUnknownArgumentType]  # legacy bare dict param
+        shared_session,
+    )
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.

@@ -1,6 +1,7 @@
 # What is this?
 ## Helper utilities for token counting
 import base64
+import binascii
 import io
 import math
 import struct
@@ -231,6 +232,129 @@ def get_image_type(image_data: bytes) -> str | None:
     return None
 
 
+_IMAGE_TYPE_PREFIX_BYTES: Final = 32
+_MAX_JPEG_DIMENSION_SCAN_BYTES: Final = 1024 * 1024
+_BASE64_WINDOW_CHARS: Final = 4096
+
+
+def _decode_base64_prefix(encoded: str, max_bytes: int) -> bytes:
+    """Decode at most ``max_bytes`` of a base64 payload, streaming through bounded windows."""
+    if max_bytes <= 0 or not encoded:
+        return b""
+    output: Final = bytearray()
+    pending = ""  # rebind-ok: partial base64 quantum carried between windows
+    offset = 0  # rebind-ok: rolling cursor over the encoded input
+    while offset < len(encoded) and len(output) < max_bytes:
+        window = encoded[offset : offset + _BASE64_WINDOW_CHARS]
+        offset += len(window)
+        clean = "".join(window.split())
+        data = pending + clean
+        usable = len(data) - (len(data) % 4)
+        pending = data[usable:]
+        if usable == 0:
+            continue
+        decoded = base64.b64decode(data[:usable], validate=False)
+        output.extend(decoded[: max_bytes - len(output)])
+        if "=" in data[:usable]:
+            break
+    return bytes(output)
+
+
+def _skip_jpeg_ff_bytes(img_data: bytes, position: int) -> int | None:
+    cursor = position  # rebind-ok: JPEG fill-byte scan cursor
+    while cursor < len(img_data) and img_data[cursor] == 0xFF:
+        cursor += 1
+    return cursor if cursor < len(img_data) else None
+
+
+def _jpeg_dimensions(img_data: bytes) -> tuple[int, int] | None:
+    if len(img_data) < 5:
+        return None
+    position = 0  # rebind-ok: JPEG marker scan cursor
+    size = 2  # rebind-ok: current JPEG segment payload size
+    ftype = 0  # rebind-ok: current JPEG marker type
+    while not 0xC0 <= ftype <= 0xCF or ftype in (0xC4, 0xC8, 0xCC):
+        position += size
+        if position >= len(img_data):
+            return None
+        byte = img_data[position]
+        position += 1
+        next_position = _skip_jpeg_ff_bytes(img_data, position) if byte == 0xFF else position - 1
+        if next_position is None:
+            return None
+        ftype = img_data[next_position]
+        position = next_position + 1
+        if position + 2 > len(img_data):
+            return None
+        size = _unpack_ints(">H", img_data[position : position + 2])[0] - 2
+        position += 2
+        if size < 0:
+            return None
+    if position + 5 > len(img_data):
+        return None
+    height, width = _unpack_ints(">HH", img_data[position + 1 : position + 5])
+    return width, height
+
+
+def _dimensions_from_image_bytes(img_data: bytes) -> tuple[int, int]:
+    img_type: Final = get_image_type(img_data)
+    try:
+        if img_type == "png":
+            if len(img_data) < 24:
+                return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+            png_width, png_height = _unpack_ints(">LL", img_data[16:24])
+            return png_width, png_height
+        if img_type == "gif":
+            if len(img_data) < 10:
+                return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+            gif_width, gif_height = _unpack_ints("<HH", img_data[6:10])
+            return gif_width, gif_height
+        if img_type == "jpeg":
+            dimensions: Final = _jpeg_dimensions(img_data)
+            return dimensions if dimensions is not None else (DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT)
+        if img_type == "webp":
+            if len(img_data) < 30:
+                return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+            if img_data[12:16] == b"VP8X":
+                vp8x_width: Final = _unpack_ints("<I", img_data[24:27] + b"\x00")[0] + 1
+                vp8x_height: Final = _unpack_ints("<I", img_data[27:30] + b"\x00")[0] + 1
+                return vp8x_width, vp8x_height
+            if img_data[12:16] == b"VP8 ":
+                vp8_width: Final = _unpack_ints("<H", img_data[26:28])[0] & 0x3FFF
+                vp8_height: Final = _unpack_ints("<H", img_data[28:30])[0] & 0x3FFF
+                return vp8_width, vp8_height
+            if img_data[12:16] == b"VP8L":
+                bits: Final = _unpack_ints("<I", img_data[21:25])[0]
+                vp8l_width: Final = (bits & 0x3FFF) + 1
+                vp8l_height: Final = ((bits >> 14) & 0x3FFF) + 1
+                return vp8l_width, vp8l_height
+    except (struct.error, IndexError):
+        return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+    return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+
+
+def _fetch_url_image_bytes(data: str) -> bytes | None:
+    try:
+        client: Final = get_httpx_client()
+        response: Final[httpx.Response] = safe_get(client, data)
+        max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+        content_length: Final[str | None] = response.headers.get("Content-Length")
+        if content_length is not None and int(content_length) > max_bytes:
+            return None
+        body: Final = response.read()
+        return body if len(body) <= max_bytes else None
+    except Exception:
+        return None
+
+
+def _decode_data_url_image(data: str) -> bytes:
+    _header, encoded = data.split(",", 1)
+    prefix: Final = _decode_base64_prefix(encoded, _IMAGE_TYPE_PREFIX_BYTES)
+    if get_image_type(prefix) == "jpeg":
+        return _decode_base64_prefix(encoded, _MAX_JPEG_DIMENSION_SCAN_BYTES)
+    return prefix
+
+
 def get_image_dimensions(
     data: str,
 ) -> tuple[int, int]:
@@ -243,70 +367,12 @@ def get_image_dimensions(
     Returns:
         Tuple[int, int]: The width and height of the image.
     """
-    img_data = None
-    if data.startswith(("http://", "https://")):
-        try:
-            client: Final = get_httpx_client()
-            response: Final[httpx.Response] = safe_get(client, data)
-            max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
-            content_length: Final[str | None] = response.headers.get("Content-Length")
-            if content_length is not None and int(content_length) > max_bytes:
-                pass  # skip download; img_data stays None
-            else:
-                body: Final = response.read()
-                if len(body) <= max_bytes:
-                    img_data = body
-        except Exception:
-            pass
-    if img_data is None:
-        # Not a URL or fetch failed — assume base64
-        _header, encoded = data.split(",", 1)
-        img_data = base64.b64decode(encoded)
-
-    img_type: Final = get_image_type(img_data)
-
-    if img_type == "png":
-        w, h = _unpack_ints(">LL", img_data[16:24])
-        return w, h
-    elif img_type == "gif":
-        w, h = _unpack_ints("<HH", img_data[6:10])
-        return w, h
-    elif img_type == "jpeg":
-        with io.BytesIO(img_data) as fhandle:
-            fhandle.seek(0)
-            size = 2
-            ftype = 0
-            while not 0xC0 <= ftype <= 0xCF or ftype in (0xC4, 0xC8, 0xCC):
-                fhandle.seek(size, 1)
-                byte = fhandle.read(1)
-                while ord(byte) == 0xFF:
-                    byte = fhandle.read(1)
-                ftype = ord(byte)
-                size = _unpack_ints(">H", fhandle.read(2))[0] - 2
-            fhandle.seek(1, 1)
-            h, w = _unpack_ints(">HH", fhandle.read(4))
-        return w, h
-    elif img_type == "webp":
-        # For WebP, the dimensions are stored at different offsets depending on the format
-        # Check for VP8X (extended format)
-        if img_data[12:16] == b"VP8X":
-            w = _unpack_ints("<I", img_data[24:27] + b"\x00")[0] + 1
-            h = _unpack_ints("<I", img_data[27:30] + b"\x00")[0] + 1
-            return w, h
-        # Check for VP8 (lossy format)
-        elif img_data[12:16] == b"VP8 ":
-            w = _unpack_ints("<H", img_data[26:28])[0] & 0x3FFF
-            h = _unpack_ints("<H", img_data[28:30])[0] & 0x3FFF
-            return w, h
-        # Check for VP8L (lossless format)
-        elif img_data[12:16] == b"VP8L":
-            bits: Final = _unpack_ints("<I", img_data[21:25])[0]
-            w = (bits & 0x3FFF) + 1
-            h = ((bits >> 14) & 0x3FFF) + 1
-            return w, h
-
-    # return sensible default image dimensions if unable to get dimensions
-    return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+    fetched: Final = _fetch_url_image_bytes(data) if data.startswith(("http://", "https://")) else None
+    try:
+        img_data: Final = _decode_data_url_image(data) if fetched is None else fetched
+    except (ValueError, binascii.Error):
+        return _dimensions_from_image_bytes(b"")
+    return _dimensions_from_image_bytes(img_data)
 
 
 def calculate_img_tokens(

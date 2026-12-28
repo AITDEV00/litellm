@@ -11,7 +11,7 @@ import respx
 import litellm
 from litellm import ChatCompletionUsageBlock, stream_chunk_builder
 from litellm.types.utils import GenericStreamingChunk
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor, StreamAccumulator
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
@@ -2175,3 +2175,102 @@ def test_stream_chunk_builder_carries_the_bedrock_guardrail_trace_and_records_it
     (entry,) = logging_obj.model_call_details["litellm_params"]["metadata"]["standard_logging_guardrail_information"]
     assert entry["guardrail_usage"] == {"topicPolicyUnits": 2}
     assert entry["guardrail_cost"] == pytest.approx(2 * 0.00015)
+
+
+def _anthropic_sse_frames(*events: tuple[str, dict[str, object]]) -> tuple[bytes, ...]:
+    import json
+
+    return tuple(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode() for name, data in events)
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        _anthropic_sse_frames(
+            (
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "m",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude",
+                        "content": [],
+                        "stop_reason": None,
+                        "usage": {"input_tokens": 1, "output_tokens": 0},
+                    },
+                },
+            ),
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+            ),
+            (
+                "content_block_delta",
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "secret"}},
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            ),
+            (
+                "content_block_delta",
+                {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "he\u0301llo "}},
+            ),
+            (
+                "content_block_delta",
+                {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "world"}},
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+            ("message_stop", {"type": "message_stop"}),
+        ),
+        _anthropic_sse_frames(
+            ("error", {"type": "error", "error": {"type": "overloaded_error", "message": "overloaded"}})
+        ),
+        (b"not an sse frame",),
+    ],
+    ids=["thinking_and_text", "error_only", "non_sse"],
+)
+def test_accumulator_served_texts_matches_legacy_raw_sse_helper(chunks: tuple[object, ...]) -> None:
+    from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
+
+    accumulator: Final = StreamAccumulator()
+    for chunk in chunks:
+        accumulator.observe(chunk)
+
+    assert accumulator.served_texts() == served_stream_output_texts(chunks)
+
+
+def test_accumulator_served_texts_is_incremental_across_byte_boundaries() -> None:
+    from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
+
+    frames = _anthropic_sse_frames(
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "m",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                },
+            },
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "caf\u00e9"}},
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    )
+    raw: Final = b"".join(frames)
+    accumulator: Final = StreamAccumulator()
+    for offset in range(0, len(raw), 3):
+        accumulator.observe(raw[offset : offset + 3])
+
+    assert accumulator.served_texts() == served_stream_output_texts(frames) == ("caf\u00e9",)

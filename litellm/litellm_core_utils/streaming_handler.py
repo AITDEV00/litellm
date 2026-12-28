@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import StreamAccumulator
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
@@ -54,7 +55,7 @@ from .core_helpers import as_str_mapping, map_finish_reason, process_response_he
 from .exception_mapping_utils import exception_type
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
-from .stream_tracer import StreamEndKind, begin_trace, is_enabled as _stream_trace_enabled
+from .stream_tracer import begin_trace
 
 # Constants for special delta attribute names
 AUDIO_ATTRIBUTE: Final = "audio"
@@ -87,13 +88,6 @@ def _next_sync_or_exhausted(it: Iterator[object]) -> object:
         return next(it)
     except StopIteration:
         return _SYNC_ITER_EXHAUSTED
-
-
-def _last_streamed_service_tier(chunks: Sequence[object]) -> str | None:
-    return next(
-        (tier for chunk in reversed(chunks) if isinstance(tier := getattr(chunk, "service_tier", None), str) and tier),
-        None,
-    )
 
 
 def _stamp_served_service_tier(response: ModelResponseStream, complete_streaming_response: ModelResponse) -> None:
@@ -351,7 +345,11 @@ class CustomStreamWrapper:
         ]
         self.holding_chunk = ""
         self.complete_response = ""
-        self._response_uptil_parts: list[str] = []  # mutable-ok: per-chunk append avoids quadratic string/tuple rebuilding on the streaming hot path
+        self._stream_accumulator: StreamAccumulator = StreamAccumulator()
+        self._compat_chunks: list[ModelResponseStream] | None = None  # mutable-ok: compatibility chunks
+        self._repetition_chunks_seen: int = 0
+        self._last_chunk_content: object = None
+        self._second_last_chunk_content: object = None
         _model_info: Final[dict] = litellm_params.model_info or {}
 
         _api_base: Final = get_api_base(
@@ -384,7 +382,7 @@ class CustomStreamWrapper:
             as_str_mapping(getattr(logging_obj, "stream_options", None)) or {}
         ).get("include_usage") is True and getattr(logging_obj, "stream_usage_stripped", False) is not True
         self.tool_call = False
-        self.chunks: list = []  # keep track of the returned chunks - used for calculating the input/output tokens for stream options
+
         self._repeated_messages_count = 1
         self.is_function_call = self.check_is_function_call(logging_obj=logging_obj)
         self.created: int | None = None
@@ -583,6 +581,21 @@ class CustomStreamWrapper:
         except Exception as e:
             raise e
 
+    def _repetition_contents(self) -> tuple[object, object] | None:
+        if self._compat_chunks is not None:
+            if len(self._compat_chunks) < 2:
+                return None
+            last_chunk = self._compat_chunks[-1]
+            second_last_chunk = self._compat_chunks[-2]
+            if not last_chunk.choices or not second_last_chunk.choices:
+                return None
+            return last_chunk.choices[0].delta.content, second_last_chunk.choices[0].delta.content
+        if self._repetition_chunks_seen < 2:
+            return None
+        if self._last_chunk_content is _ABSENT_FIELD or self._second_last_chunk_content is _ABSENT_FIELD:
+            return None
+        return self._last_chunk_content, self._second_last_chunk_content
+
     def raise_on_model_repetition(self) -> None:
         """
         Fixes - https://github.com/BerriAI/litellm/issues/5158
@@ -591,24 +604,16 @@ class CustomStreamWrapper:
 
         Raises - InternalServerError, if LLM enters infinite loop while streaming
         """
-        if len(self.chunks) < 2:
+        contents: Final = self._repetition_contents()
+        if contents is None:
             return
-
-        # Providers like Vertex Gemini (Flash / Flash Lite with web search) emit
-        # metadata-only / usage-only chunks with no choices. These get stored in
-        # self.chunks but carry no comparable content, so skip repetition detection.
-        if not self.chunks[-1].choices or not self.chunks[-2].choices:
-            return
-
-        last_content: Final = self.chunks[-1].choices[0].delta.content
+        last_content, second_to_last_content = contents
 
         if (
             last_content is None or not isinstance(last_content, str) or len(last_content) <= 2
         ):  # ignore empty content - https://github.com/BerriAI/litellm/issues/5158#issuecomment-2287156946
             self._repeated_messages_count = 1
             return
-
-        second_to_last_content: Final = self.chunks[-2].choices[0].delta.content
 
         if last_content == second_to_last_content:
             self._repeated_messages_count += 1
@@ -1235,7 +1240,7 @@ class CustomStreamWrapper:
             return self._handle_special_delta_content(model_response)
         else:
             if hasattr(model_response, "usage"):
-                self.chunks.append(model_response)
+                self._observe_stream_chunk(model_response)
             return
 
     def _optional_combine_thinking_block_in_choices(self, model_response: ModelResponseStream) -> None:
@@ -1882,16 +1887,103 @@ class CustomStreamWrapper:
         return chunk
 
     @property
+    def stream_accumulator(self) -> StreamAccumulator:
+        return self._stream_accumulator
+
+    @property
+    def chunks(self) -> list[ModelResponseStream]:  # mutable-ok: compatibility chunk list
+        if self._compat_chunks is None:
+            self._compat_chunks = self._stream_accumulator.materialize_chunks()
+        return self._compat_chunks
+
+    @chunks.setter
+    def chunks(self, value: list[ModelResponseStream]) -> None:  # mutable-ok: compatibility chunk list
+        self._compat_chunks = None
+        self._stream_accumulator = StreamAccumulator()
+        self._repetition_chunks_seen = 0
+        self._last_chunk_content = None
+        self._second_last_chunk_content = None
+        for chunk in value:
+            self._stream_accumulator.observe(chunk)
+            self._record_repetition_state(chunk)
+        self._compat_chunks = value
+
+    def _observe_stream_chunk(self, chunk: object) -> None:
+        self._stream_accumulator.observe(chunk)
+        self._record_repetition_state(chunk)
+        if self._compat_chunks is not None and isinstance(chunk, ModelResponseStream):
+            self._compat_chunks.append(chunk)
+
+    def _record_repetition_state(self, chunk: object) -> None:
+        content: object = _ABSENT_FIELD
+        choices: Final = getattr(chunk, "choices", None)
+        if isinstance(choices, list) and choices:
+            delta: Final = getattr(choices[0], "delta", None)
+            if delta is not None:
+                content = getattr(delta, "content", None)
+        self._second_last_chunk_content = self._last_chunk_content
+        self._last_chunk_content = content
+        self._repetition_chunks_seen += 1
+
+    @property
     def response_uptil_now(self) -> str:
-        return "".join(self._response_uptil_parts)
+        return self._stream_accumulator.served_text_for_choice(0)
 
     @response_uptil_now.setter
     def response_uptil_now(self, value: str) -> None:
-        self._response_uptil_parts = [value] if value else []
+        self._stream_accumulator = StreamAccumulator()
+        if value:
+            self._stream_accumulator.observe(
+                ModelResponseStream(
+                    id="",
+                    created=0,
+                    model="",
+                    object="chat.completion.chunk",
+                    choices=[StreamingChoices(index=0, delta=Delta(content=value))],
+                )
+            )
 
-    def _record_stream_text(self, content: object) -> None:
-        if isinstance(content, str) and content:
-            self._response_uptil_parts.append(content)
+    def build_streamed_response(
+        self,
+        *,
+        messages: Sequence[object] | None = None,
+        logging_obj: LiteLLMLoggingObject | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
+    ) -> ModelResponse | TextCompletionResponse | None:
+        return self._build_streamed_response(
+            messages=messages,
+            logging_obj=logging_obj,
+            count_prompt_tokens=count_prompt_tokens,
+        )
+
+    def _build_streamed_response(
+        self,
+        *,
+        messages: Sequence[object] | None = None,
+        logging_obj: LiteLLMLoggingObject | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
+    ) -> ModelResponse | TextCompletionResponse | None:
+        if self._compat_chunks is not None:
+            return litellm.stream_chunk_builder(
+                chunks=self._compat_chunks,
+                messages=messages,
+                logging_obj=logging_obj,
+                count_prompt_tokens=count_prompt_tokens,
+            )
+        return self._stream_accumulator.build(
+            messages=messages,
+            logging_obj=logging_obj,
+            count_prompt_tokens=count_prompt_tokens,
+        )
+
+    def _fallback_total_usage(self) -> Usage:
+        if self._compat_chunks is not None:
+            return calculate_total_usage(
+                chunks=cast(Sequence[ModelResponse], self._compat_chunks)  # cast-ok: chunk helpers read usage only
+            )
+        return self._stream_accumulator.reported_total_usage() or Usage(
+            prompt_tokens=0, completion_tokens=0, total_tokens=0
+        )
 
     def _should_cache_complete_response(self, cache_hit: bool) -> bool:
         if cache_hit:
@@ -1911,10 +2003,7 @@ class CustomStreamWrapper:
     ) -> ModelResponse | TextCompletionResponse | ModelResponseStream | None:
         if not self._should_cache_complete_response(cache_hit):
             return None
-        try:
-            return complete_streaming_response.model_copy(deep=True)
-        except RuntimeError:
-            return complete_streaming_response.model_copy()
+        return complete_streaming_response
 
     def cache_streaming_response(self, processed_chunk, cache_hit: bool):
         """
@@ -1929,33 +2018,6 @@ class CustomStreamWrapper:
         """
         if not cache_hit and self.logging_obj.llm_caching_handler is not None:
             await self.logging_obj.llm_caching_handler.add_streaming_response_to_cache(processed_chunk)
-
-    def run_success_logging_and_cache_storage(self, processed_chunk, cache_hit: bool):
-        """
-        Runs success logging in a thread and adds the response to the cache
-        """
-        if litellm.disable_streaming_logging is True:
-            """
-            [NOT RECOMMENDED]
-            Set this via `litellm.disable_streaming_logging = True`.
-
-            Disables streaming logging.
-            """
-            return
-        ## ASYNC LOGGING
-        # Create an event loop for the new thread
-        if self.logging_loop is not None:
-            future: Final = asyncio.run_coroutine_threadsafe(
-                self.logging_obj.async_success_handler(processed_chunk, None, None, cache_hit),
-                loop=self.logging_loop,
-            )
-            future.result()
-        else:
-            asyncio.run(self.logging_obj.async_success_handler(processed_chunk, None, None, cache_hit))
-        ## SYNC LOGGING — only for sync SDK entrypoints; async proxy paths export via async_success_handler
-        litellm_params: Final = self.logging_obj.model_call_details.get("litellm_params", {})
-        if self.logging_obj.is_sync_litellm_request(litellm_params):
-            self.logging_obj.success_handler(processed_chunk, None, None, cache_hit)
 
     def finish_reason_handler(self):
         model_response: Final = self.model_response_creator(
@@ -1972,7 +2034,7 @@ class CustomStreamWrapper:
             model_response.choices[0].finish_reason == "stop" and self.tool_call
         ):  # don't overwrite for other - potential error finish reasons
             model_response.choices[0].finish_reason = "tool_calls"
-        served_tier: Final = _last_streamed_service_tier(self.chunks) or self.replayed_service_tier
+        served_tier: Final = self._stream_accumulator.streamed_service_tier() or self.replayed_service_tier
         if served_tier is None:
             return model_response
         return model_response.model_copy(update={"service_tier": served_tier})
@@ -2003,7 +2065,7 @@ class CustomStreamWrapper:
         """
         if getattr(model_response, "usage", None) is None:
             return
-        self.chunks.append(model_response.model_copy(update={"choices": []}))
+        self._observe_stream_chunk(model_response.model_copy(update={"choices": []}))
 
     @staticmethod
     def _resolve_provider_reported_cost(usage_cost: object) -> float | None:
@@ -2034,7 +2096,13 @@ class CustomStreamWrapper:
             response.hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] = _cost
 
     def _set_final_chunk_usage(self, chunk: ModelResponseStream, *, estimate_unreported_usage: bool = False) -> None:
-        reported_usage: Final = _reported_total_usage(chunks=self.chunks)
+        reported_usage: Final = (
+            _reported_total_usage(
+                chunks=cast(Sequence[ModelResponse], self._compat_chunks)  # cast-ok: chunk helpers read usage only
+            )
+            if self._compat_chunks is not None
+            else self._stream_accumulator.reported_total_usage()
+        )
         set_hidden_param(
             chunk,
             "usage",
@@ -2042,6 +2110,7 @@ class CustomStreamWrapper:
             if reported_usage is None
             else reported_usage,
         )
+        self._stream_accumulator.observe_unreported_usage(chunk)
         self._last_returned_hidden_params = cast(  # cast-ok: preserve dynamic mapping behavior
             dict[str, object], getattr(chunk, HIDDEN_PARAMS_ATTR)
         )
@@ -2051,8 +2120,7 @@ class CustomStreamWrapper:
             return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
         return UnreportedUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
 
-    def _record_and_strip_usage_chunk(self, chunk: ModelResponseStream) -> ModelResponseStream | None:
-        self.chunks.append(chunk.model_copy())
+    def _strip_usage_chunk(self, chunk: ModelResponseStream) -> ModelResponseStream | None:
         dumped_chunk: Final = MappingProxyType[str, object](chunk.model_dump())
         usage_free_chunk: Final = self.model_response_creator(
             chunk={key: value for key, value in dumped_chunk.items() if key != "usage"},
@@ -2062,11 +2130,14 @@ class CustomStreamWrapper:
         )
         return None if is_model_response_stream_empty(model_response=usage_free_chunk) else usage_free_chunk
 
-    def _returned_sync_stream_chunk(self, chunk: ModelResponseStream) -> ModelResponseStream | None:
+    def _returned_sync_stream_chunk(
+        self, chunk: ModelResponseStream, *, already_observed: bool = False
+    ) -> ModelResponseStream | None:
+        if not already_observed:
+            self._observe_stream_chunk(chunk)
         if getattr(chunk, "usage", None) is None or (not self.send_stream_usage and chunk.choices):
-            self.chunks.append(chunk)
             return chunk
-        return self._record_and_strip_usage_chunk(chunk)
+        return self._strip_usage_chunk(chunk)
 
     def _maybe_set_final_chunk_usage(
         self, chunk: ModelResponseStream, *, estimate_unreported_usage: bool = False
@@ -2138,26 +2209,13 @@ class CustomStreamWrapper:
                         continue
                     if self.logging_obj.completion_start_time is None:
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
-                    ## LOGGING
-                    if not litellm.disable_streaming_logging:
-                        executor.submit(
-                            self.run_success_logging_and_cache_storage,
-                            response,
-                            cache_hit,
-                        )  # log response
-                    if response.choices:
-                        choice = response.choices[0]
-                        if isinstance(choice, StreamingChoices):
-                            self._record_stream_text(choice.delta.get("content", ""))
-                    if litellm.post_call_rules:
-                        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
-                    # HANDLE STREAM OPTIONS
-                    self.chunks.append(response)
-
                     # Add mcp_list_tools to first chunk if present
                     if not self.sent_first_chunk and response.choices:
                         response = self._add_mcp_list_tools_to_first_chunk(response)
                         self.sent_first_chunk = True
+                    self._observe_stream_chunk(response)
+                    if litellm.post_call_rules:
+                        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
 
                     # ModelResponseStream declares `usage` as a field, so
                     # hasattr(response, "usage") is always True — must check
@@ -2197,8 +2255,7 @@ class CustomStreamWrapper:
         except StopIteration:
             if self.sent_last_chunk is True:
                 try:
-                    complete_streaming_response = litellm.stream_chunk_builder(
-                        chunks=self.chunks,
+                    complete_streaming_response = self._build_streamed_response(
                         messages=self.messages,
                         logging_obj=self.logging_obj,
                         count_prompt_tokens=self.count_prompt_tokens,
@@ -2215,7 +2272,7 @@ class CustomStreamWrapper:
                     )
                     try:
                         complete_streaming_response = self.model_response_creator(
-                            chunk={"usage": calculate_total_usage(chunks=self.chunks)}
+                            chunk={"usage": self._fallback_total_usage()}
                         )
                     except Exception:
                         complete_streaming_response = None
@@ -2231,10 +2288,6 @@ class CustomStreamWrapper:
                     )
                     _stamp_served_service_tier(response, complete_streaming_response)
                     self._record_final_response_cost(complete_streaming_response)
-                    try:
-                        _log_copy = complete_streaming_response.model_copy(deep=True)
-                    except RuntimeError:
-                        _log_copy = complete_streaming_response.model_copy()
                     _cache_copy: Final = self._copy_complete_response_for_cache(complete_streaming_response, cache_hit)
                     if _cache_copy is not None:
                         self.cache_streaming_response(
@@ -2243,7 +2296,7 @@ class CustomStreamWrapper:
                         )
                     executor.submit(
                         self.logging_obj.success_handler,
-                        _log_copy,
+                        complete_streaming_response,
                         None,
                         None,
                         cache_hit,
@@ -2283,15 +2336,9 @@ class CustomStreamWrapper:
                 # The logged response is built from self.chunks; keep a finish_reason the provider sent on its
                 # last content chunk (stripped there), but never add the synthetic "stop" used when it sent none.
                 if self.received_finish_reason is not None or self.intermittent_finish_reason is not None:
-                    self.chunks.append(processed_chunk)
+                    self._observe_stream_chunk(processed_chunk)
                 if not self.send_stream_usage:
                     self._set_final_chunk_usage(processed_chunk)
-                ## LOGGING
-                executor.submit(
-                    self.run_success_logging_and_cache_storage,
-                    processed_chunk,
-                    cache_hit,
-                )  # log response
                 # Deliberately do NOT restore context here even though
                 # completion_stream is already exhausted: this chunk is still
                 # real data belonging to this call, and the caller's own
@@ -2362,27 +2409,19 @@ class CustomStreamWrapper:
                     if self.logging_obj.completion_start_time is None:
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
 
-                    if processed_chunk.choices:
-                        choice = processed_chunk.choices[0]
-                        if isinstance(choice, StreamingChoices):
-                            self._record_stream_text(choice.delta.get("content", ""))
-                    if litellm.post_call_rules:
-                        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                     # Add mcp_list_tools to first chunk if present
                     if not self.sent_first_chunk and processed_chunk.choices:
                         processed_chunk = self._add_mcp_list_tools_to_first_chunk(processed_chunk)
                         self.sent_first_chunk = True
+                    self._observe_stream_chunk(processed_chunk)
+                    if litellm.post_call_rules:
+                        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
 
                     _has_usage = (
                         hasattr(processed_chunk, "usage") and getattr(processed_chunk, "usage", None) is not None
                     )
 
                     if _has_usage:
-                        # Store a copy ONLY when usage stripping below will mutate
-                        # the chunk. For non-usage chunks (vast majority), store
-                        # directly to avoid expensive model_copy() per chunk.
-                        self.chunks.append(processed_chunk.model_copy())
-
                         # Strip usage from the outgoing chunk so it's not sent twice
                         # (once in the chunk, once in _hidden_params).
                         obj_dict = processed_chunk.model_dump()
@@ -2399,9 +2438,6 @@ class CustomStreamWrapper:
                         )
                         if is_empty:
                             continue
-                    else:
-                        # No usage data — safe to store directly without copying
-                        self.chunks.append(processed_chunk)
 
                     # add usage as hidden param
                     self._maybe_set_final_chunk_usage(processed_chunk)
@@ -2413,14 +2449,14 @@ class CustomStreamWrapper:
                         processed_chunk = self._add_mcp_metadata_to_final_chunk(processed_chunk)
 
                     if self._stream_tracer is not None:
-                        _chunk_chars: Final = (
+                        _chunk_chars = (
                             len(processed_chunk.choices[0].delta.content or "")
                             if processed_chunk.choices
                             and isinstance(processed_chunk.choices[0], StreamingChoices)
                             and processed_chunk.choices[0].delta
                             else 0
                         )
-                        _finish: Final = (
+                        _finish = (
                             processed_chunk.choices[0].finish_reason
                             if processed_chunk.choices and isinstance(processed_chunk.choices[0], StreamingChoices)
                             else None
@@ -2443,13 +2479,11 @@ class CustomStreamWrapper:
                         if processed_chunk is None:
                             continue
 
-                        if processed_chunk.choices:
-                            choice = processed_chunk.choices[0]
-                            if isinstance(choice, StreamingChoices):
-                                self._record_stream_text(choice.delta.get("content", ""))
+                        self._observe_stream_chunk(processed_chunk)
                         if litellm.post_call_rules:
                             self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
-                        if (returned_chunk := self._returned_sync_stream_chunk(processed_chunk)) is None:
+                        returned_chunk = self._returned_sync_stream_chunk(processed_chunk, already_observed=True)
+                        if returned_chunk is None:
                             continue
                         self._maybe_set_final_chunk_usage(returned_chunk, estimate_unreported_usage=True)
                         return returned_chunk
@@ -2488,8 +2522,7 @@ class CustomStreamWrapper:
         if self.sent_last_chunk is True:
             # log the final chunk with accurate streaming values
             try:
-                complete_streaming_response = await asyncify(litellm.stream_chunk_builder)(
-                    chunks=self.chunks,
+                complete_streaming_response = await asyncify(self._build_streamed_response)(
                     messages=self.messages,
                     logging_obj=self.logging_obj,
                     count_prompt_tokens=self.count_prompt_tokens,
@@ -2504,7 +2537,7 @@ class CustomStreamWrapper:
                 )
                 try:
                     complete_streaming_response = self.model_response_creator(
-                        chunk={"usage": calculate_total_usage(chunks=self.chunks)}
+                        chunk={"usage": self._fallback_total_usage()}
                     )
                 except Exception:
                     complete_streaming_response = None
@@ -2584,7 +2617,7 @@ class CustomStreamWrapper:
             # The logged response is built from self.chunks; keep a finish_reason the provider sent on its
             # last content chunk (stripped there), but never add the synthetic "stop" used when it sent none.
             if self.received_finish_reason is not None or self.intermittent_finish_reason is not None:
-                self.chunks.append(processed_chunk)
+                self._observe_stream_chunk(processed_chunk)
             if not self.send_stream_usage:
                 self._set_final_chunk_usage(processed_chunk)
             # see sync __next__'s sibling branch: deliberately do NOT restore
@@ -2623,11 +2656,13 @@ class CustomStreamWrapper:
         later recovers via a router fallback overwrites this with the combined
         success log on the same request id, so this never double counts.
         """
-        if self.logging_obj is None or not self.chunks or self._wrapped_stream_recorded_its_failure_usage():
+        has_chunks: Final = (
+            bool(self._compat_chunks) if self._compat_chunks is not None else not self._stream_accumulator.is_empty
+        )
+        if self.logging_obj is None or not has_chunks or self._wrapped_stream_recorded_its_failure_usage():
             return
         try:
-            partial_response: Final = litellm.stream_chunk_builder(
-                chunks=self.chunks,
+            partial_response: Final = self._build_streamed_response(
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
@@ -2805,12 +2840,12 @@ def backfill_missing_cache_usage_fields(usage: Usage) -> None:
     """
     details: Final = usage.prompt_tokens_details
     if getattr(usage, "cache_read_input_tokens", None) is None:
-        usage.cache_read_input_tokens = _cache_token_count(  # rebind-ok: in-place backfill is the contract
-            details, ("cached_tokens",)
-        )
+        setattr(usage, "cache_read_input_tokens", _cache_token_count(details, ("cached_tokens",)))  # noqa: B010  # dynamic cache field
     if getattr(usage, "cache_creation_input_tokens", None) is None:
-        usage.cache_creation_input_tokens = _cache_token_count(  # rebind-ok: in-place backfill is the contract
-            details, ("cache_write_tokens", "cache_creation_tokens")
+        setattr(  # noqa: B010  # dynamic cache field
+            usage,
+            "cache_creation_input_tokens",
+            _cache_token_count(details, ("cache_write_tokens", "cache_creation_tokens")),
         )
     if usage.prompt_tokens_details is None:
         usage.prompt_tokens_details = PromptTokensDetailsWrapper(cached_tokens=0)  # rebind-ok: backfill in place

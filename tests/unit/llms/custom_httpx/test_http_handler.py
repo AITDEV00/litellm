@@ -5,7 +5,7 @@ import pathlib
 import ssl
 import threading
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -189,6 +189,36 @@ async def test_aiohttp_disabled_transport(monkeypatch: pytest.MonkeyPatch):
 
     # Should get None when both aiohttp is disabled and force_ipv4 is False
     assert transport is None
+
+
+@pytest.mark.asyncio
+async def test_create_aiohttp_transport_passes_explicit_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx import http_handler
+
+    monkeypatch.setattr(http_handler, "AIOHTTP_CONNECTOR_LIMIT", 640)
+    monkeypatch.setattr(http_handler, "AIOHTTP_CONNECTOR_LIMIT_PER_HOST", 320)
+    transport: Final = AsyncHTTPHandler.create_aiohttp_transport()
+    try:
+        connector: Final = transport.get_valid_client_session().connector
+        assert connector is not None
+        assert (connector._limit, connector._limit_per_host) == (640, 320)  # pyright: ignore[reportPrivateUsage]  # asserting the connector limits set
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_create_aiohttp_transport_zero_limits_mean_unlimited(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx import http_handler
+
+    monkeypatch.setattr(http_handler, "AIOHTTP_CONNECTOR_LIMIT", 0)
+    monkeypatch.setattr(http_handler, "AIOHTTP_CONNECTOR_LIMIT_PER_HOST", 0)
+    transport: Final = AsyncHTTPHandler.create_aiohttp_transport()
+    try:
+        connector: Final = transport.get_valid_client_session().connector
+        assert connector is not None
+        assert (connector._limit, connector._limit_per_host) == (0, 0)  # pyright: ignore[reportPrivateUsage]  # asserting the connector limits set
+    finally:
+        await transport.aclose()
 
 
 @pytest.mark.asyncio
@@ -710,6 +740,126 @@ async def test_async_get_forwards_per_request_timeout():
         await handler.close()
 
 
+@pytest.mark.parametrize(
+    ("limit", "per_host", "expected_limit", "expected_keepalive"),
+    [
+        (640, 320, 640, 320),
+        (0, 0, None, None),
+        (-1, -1, None, None),
+    ],
+)
+def test_httpx_limits_reuse_aiohttp_connector_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+    per_host: int,
+    expected_limit: int | None,
+    expected_keepalive: int | None,
+) -> None:
+    from litellm.llms.custom_httpx import http_handler
+
+    monkeypatch.setattr(http_handler, "AIOHTTP_CONNECTOR_LIMIT", limit)
+    monkeypatch.setattr(http_handler, "AIOHTTP_CONNECTOR_LIMIT_PER_HOST", per_host)
+    limits: Final = http_handler._httpx_limits()
+    assert (limits.max_connections, limits.max_keepalive_connections) == (expected_limit, expected_keepalive)
+
+
+@pytest.mark.asyncio
+async def test_plain_httpx_async_client_gets_explicit_pool_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.custom_httpx import http_handler
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "force_ipv4", False)
+    monkeypatch.setattr(http_handler, "AIOHTTP_CONNECTOR_LIMIT", 640)
+    monkeypatch.setattr(http_handler, "AIOHTTP_CONNECTOR_LIMIT_PER_HOST", 320)
+    handler: Final = AsyncHTTPHandler()
+    transport: Final = handler.client._transport  # pyright: ignore[reportPrivateUsage]  # asserting the pool limits httpcore received
+    assert isinstance(transport, httpx.AsyncHTTPTransport)
+    pool: Final = transport._pool  # pyright: ignore[reportPrivateUsage]  # asserting the pool limits httpcore received
+    assert (pool._max_connections, pool._max_keepalive_connections) == (640, 320)  # pyright: ignore[reportPrivateUsage]  # asserting the pool limits httpcore received
+    await handler.close()
+
+
+def test_async_httpx_client_cache_key_normalizes_params_and_distinguishes_objects() -> None:
+    from litellm.llms.custom_httpx.http_handler import _async_httpx_client_cache_key
+
+    reordered: Final = _async_httpx_client_cache_key("openai", {"b": 2, "a": 1}, None)
+    assert reordered == _async_httpx_client_cache_key("openai", {"a": 1, "b": 2}, None)
+    assert _async_httpx_client_cache_key("openai", {"a": "b_c"}, None) != _async_httpx_client_cache_key(
+        "openai", {"a_b": "c"}, None
+    )
+    assert _async_httpx_client_cache_key("openai", {"a": 1}, None) != _async_httpx_client_cache_key(
+        "anthropic", {"a": 1}, None
+    )
+
+    first_session: Final = MockClientSession()
+    second_session: Final = MockClientSession()
+    with_first: Final = _async_httpx_client_cache_key("openai", None, first_session)
+    assert with_first == _async_httpx_client_cache_key("openai", None, first_session)
+    assert with_first != _async_httpx_client_cache_key("openai", None, second_session)
+    assert with_first != _async_httpx_client_cache_key("openai", None, None)
+
+    first_transport: Final = httpx.MockTransport(lambda request: httpx.Response(200))
+    second_transport: Final = httpx.MockTransport(lambda request: httpx.Response(200))
+    with_first_transport: Final = _async_httpx_client_cache_key("openai", {"transport": first_transport}, None)
+    assert with_first_transport == _async_httpx_client_cache_key("openai", {"transport": first_transport}, None)
+    assert with_first_transport != _async_httpx_client_cache_key("openai", {"transport": second_transport}, None)
+
+
+@pytest.mark.asyncio
+async def test_get_async_httpx_client_isolates_cache_by_session_and_transport(
+    fresh_llm_client_cache: Iterator[None],
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    first_session: Final = MockClientSession()
+    second_session: Final = MockClientSession()
+    with_first: Final = get_async_httpx_client(
+        llm_provider=LlmProviders.OPENAI,
+        params={"ssl_verify": False},
+        shared_session=first_session,  # pyright: ignore[reportArgumentType]  # MockClientSession test double
+    )
+    assert (
+        get_async_httpx_client(
+            llm_provider=LlmProviders.OPENAI,
+            params={"ssl_verify": False},
+            shared_session=first_session,  # pyright: ignore[reportArgumentType]  # MockClientSession test double
+        )
+        is with_first
+    )
+    assert (
+        get_async_httpx_client(
+            llm_provider=LlmProviders.OPENAI,
+            params={"ssl_verify": False},
+            shared_session=second_session,  # pyright: ignore[reportArgumentType]  # MockClientSession test double
+        )
+        is not with_first
+    )
+
+    first_transport: Final = httpx.MockTransport(lambda request: httpx.Response(200))
+    second_transport: Final = httpx.MockTransport(lambda request: httpx.Response(200))
+    with_first_transport: Final = get_async_httpx_client(
+        llm_provider=LlmProviders.OPENAI,
+        params={"transport": first_transport},
+    )
+    assert (
+        get_async_httpx_client(
+            llm_provider=LlmProviders.OPENAI,
+            params={"transport": first_transport},
+        )
+        is with_first_transport
+    )
+    assert (
+        get_async_httpx_client(
+            llm_provider=LlmProviders.OPENAI,
+            params={"transport": second_transport},
+        )
+        is not with_first_transport
+    )
+
+
 class TestDefaultCachedClientTimeoutHonorsRequestTimeout:
     """Cached default httpx clients must fall back to an explicit litellm.request_timeout.
 
@@ -917,7 +1067,7 @@ def test_concurrent_sync_heal_creates_exactly_one_replacement():
 
 
 @pytest.fixture
-def fresh_llm_client_cache():
+def fresh_llm_client_cache() -> Iterator[None]:
     from litellm.caching.llm_caching_handler import LLMClientCache
 
     previous = getattr(litellm, "in_memory_llm_clients_cache", None)
@@ -2144,7 +2294,9 @@ def test_realtime_ssl_for_url_keeps_the_shared_context_for_wss_endpoints() -> No
     assert realtime_ssl_for_url("wss://aiplatform.us.rep.googleapis.com/ws") is shared
 
 
-def test_realtime_ssl_for_url_turns_ssl_verify_false_into_an_unverified_tls_context(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_realtime_ssl_for_url_turns_ssl_verify_false_into_an_unverified_tls_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr("litellm.llms.custom_httpx.http_handler._shared_realtime_ssl_context", False)
     selected: Final = realtime_ssl_for_url("wss://aiplatform.us.rep.googleapis.com/ws")
     assert isinstance(selected, ssl.SSLContext)
@@ -2160,7 +2312,10 @@ def _ollama_generate_route(respx_mock: respx.MockRouter, stream: bool) -> respx.
     final: Final = {"model": "llama3.1", "response": "", "done": True, "prompt_eval_count": 2, "eval_count": 1}
     if stream:
         return respx_mock.post("http://ollama.test:11434/api/generate").respond(
-            text=json.dumps({"model": "llama3.1", "response": "Sunny", "done": False}) + "\n" + json.dumps(final) + "\n",
+            text=json.dumps({"model": "llama3.1", "response": "Sunny", "done": False})
+            + "\n"
+            + json.dumps(final)
+            + "\n",
             headers={"content-type": "application/x-ndjson"},
         )
     return respx_mock.post("http://ollama.test:11434/api/generate").respond(json={**final, "response": "Sunny"})

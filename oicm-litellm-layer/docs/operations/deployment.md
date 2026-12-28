@@ -54,46 +54,74 @@ they diverge in any way those patches do not declare.
 | `deploy/dev/litellm-postgres-dev-cluster.yaml` | Dev Postgres cluster | `adeo-litellm` |
 | `deploy/dev/litellm-servicemonitor-dev.yaml` | Dev ServiceMonitor | `adeo-litellm` |
 | `deploy/dev/spend-logs-janitor/` | Dev janitor (adds README) | `adeo-litellm` |
-| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261221/` (healthy v1.108.21 configuration); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
+| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261228/` (live jya0-v1.108.33-prod baseline plus sanitized CNPG `Cluster` and Redis ConfigMap); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
 
 ## Configuration rollback
 
-**Canonical: `deploy/rollback/prod-live-20261221/`**, captured read-only from
-live production on 2026-12-21 (before the jya0-v1.108.33 rollout) by
-`scripts/generate_rollback_package.py`. It pins the healthy v1.108.21 baseline
-gateway, controller, broker and sidecar at their exact running digests, plus
-every supporting object a gateway release can change. This is a configuration
-restore, not a data or fresh-cluster restoration.
+**Canonical: `deploy/rollback/prod-live-20261228/`**, captured read-only from
+live production at 2026-12-27T22:36:57Z UTC (2026-12-28 +04) by
+`scripts/generate_rollback_package.py`. It pins the live jya0-v1.108.33-prod
+baseline gateway, controller, broker and sidecar at their exact running digests,
+plus every supporting object a gateway release can change, including the Redis
+`litellm-redis-config` ConfigMap and the sanitized CNPG
+`Cluster adeo-litellm-postgres` spec. This is a configuration restore, not a data
+or fresh-cluster restoration.
 
-The apply set is `apply-inputs.txt`: 28 non-Secret objects. `manifest.json`,
-`README.md`, `SHA256SUMS`, `rollback.sh` and the other package files are never
-kubectl inputs, because a directory apply feeds `manifest.json` to kubectl and
-fails on it. Credential Secrets are preserve-only: they are not applied, never
-created and never rotated, and the script aborts if a required key is missing
-rather than fabricating one.
+The apply set is `apply-inputs.txt`: 30 non-Secret objects. `manifest.json`,
+`README.md`, `SHA256SUMS`, `rollback.sh`, `release-created.txt` and the other
+package files are never kubectl inputs, because a directory apply feeds
+`manifest.json` to kubectl and fails on it. Credential Secrets are preserve-only
+in both `adeo-litellm` and `redis`: they are not applied, never created and
+never rotated, and the script aborts if a required key is missing rather than
+fabricating one.
 
 ```bash
 export KUBECONFIG="$HOME/.kube/oicm-alain.conf"
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"
-bash deploy/rollback/prod-live-20261221/rollback.sh
+bash deploy/rollback/prod-live-20261228/rollback.sh
 ```
 
 The restore script requires the captured production context, checks every
 credential key is present, verifies every file hash, runs a server-side dry-run
-and a diff over the exact input list, then applies without pruning and waits on
-the rollouts. It fails closed on any drift, any unexpected diff status, any
-incorrect container image and any wrong readiness or health result, and prints
-`rollback complete` only when every assertion holds. Review the complete diff
-first. Later-created resources surface in the diff and need explicit review;
-nothing is deleted automatically, and a manifest-only diff cannot discover
-resources outside its input list. Database records, persistent volumes,
-object-store contents, schema changes and completed Jobs are not restored. The
+and a diff over the exact input list, then applies without pruning, waits on the
+workload rollouts and CNPG cluster readiness, checks container images, PgBouncer
+and health, and reports any remaining release-created Redis objects. It fails
+closed on any drift, any unexpected diff status, any incorrect container image
+and any wrong readiness or health result, and prints `rollback complete` only
+when every assertion holds.
+
+Stateful rollback caveats:
+
+- PVC expansion and StatefulSet `volumeClaimTemplates` mutation are not
+  rollback-safe, so the release adds dedicated cache and coordination Redis
+  StatefulSets/Services with their own PVCs. The existing `litellm-redis`
+  config and endpoint are restored; the release-created
+  `litellm-redis-cache-*` and `litellm-redis-coordination-*` ConfigMaps,
+  StatefulSets and Services in namespace `redis` are listed in
+  `release-created.txt` and left for optional explicit cleanup. Nothing is
+  deleted or pruned automatically.
+- The CNPG `Cluster` capture restores config/spec only, never data. Applying it
+  makes CNPG reconcile the cluster, and a postmaster-context or static parameter
+  change such as `max_connections` can restart the Postgres primary. The live
+  cluster reports `max_connections: "200"` while the committed manifest says
+  `"500"`; the package captures live 200, and that drift must be reconciled in a
+  planned restart window before a release that expects 500. PVC expansion cannot
+  be shrunk by a later apply; use the Postgres recovery runbook for data rebuilds.
+- Restoring configuration does not undo Prisma migrations. Compare the newest
+  `_prisma_migrations` row with the package capture timestamp and verify the
+  restored gateway starts cleanly on the migrated schema before restoring.
+
+Database records, persistent volumes, object-store contents, schema changes and
+completed Jobs are not restored. Later-created resources surface in the diff or
+`release-created.txt` and need explicit review; nothing is deleted automatically,
+and a manifest-only diff cannot discover resources outside its input list. The
 full [rollback runbook](runbooks/rollback.md) has the inventory, limitations,
-deliberate exclusions and the migration-compatibility rule.
+deliberate exclusions and the migration-compatibility rule. No prod rollout
+happens without explicit user approval.
 
 The older flat 2026-11-12 snapshot (v1.106.6), the 2026-11-19 dated package
-(whose script deletes the broker), and the superseded 2026-12-01 v1.108.5
-package are immutable history, never the rollback.
+(whose script deletes the broker), the 2026-12-01 v1.108.5 package and the
+2026-12-21 v1.108.21 package are immutable history, never the rollback.
 
 ## Apply
 

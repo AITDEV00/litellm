@@ -8755,3 +8755,210 @@ async def test_a_chat_stream_bridged_to_a_failed_response_bills_the_same_streame
     )
     assert (row_usage.prompt_tokens, row_usage.completion_tokens) == (usage["input_tokens"], billed_output)
     assert row["response_cost"] == pytest.approx(prompt_cost + completion_cost)
+
+
+_LONG_STREAM_CHUNKS: Final = [
+    ModelResponseStream(
+        id="chatcmpl-long",
+        created=1,
+        model="gpt-4o",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(index=0, delta=Delta(content=f"token-{i}"))],
+    )
+    for i in range(10_000)
+]
+
+
+def test_long_stream_retains_output_sized_memory_not_per_chunk_state() -> None:
+    import gc
+    import tracemalloc
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(_LONG_STREAM_CHUNKS),
+        model="gpt-4o",
+        custom_llm_provider="openai",
+        logging_obj=Logging(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "long"}],
+            stream=True,
+            call_type="completion",
+            start_time=time.time(),
+            litellm_call_id="long-memory",
+            function_id="long-memory",
+        ),
+    )
+    tracemalloc.start()
+    try:
+        list(wrapper)
+    finally:
+        wrapper.completion_stream = None
+    gc.collect()
+    current, _ = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert wrapper._compat_chunks is None
+    assert "chunks" not in wrapper.__dict__
+    assert current < 8_000_000
+
+
+_DIFFERENTIAL_FIXTURES: Final = [
+    [
+        ModelResponseStream(
+            id="chatcmpl-diff-text",
+            created=10,
+            model="gpt-4o",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Hello", role="assistant"))],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-diff-text",
+            created=10,
+            model="gpt-4o",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(index=0, delta=Delta(content=" world", finish_reason="stop"))],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-diff-text",
+            created=10,
+            model="gpt-4o",
+            object="chat.completion.chunk",
+            choices=[],
+            usage=Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+        ),
+    ],
+    [
+        ModelResponseStream(
+            id="chatcmpl-diff-tool",
+            created=11,
+            model="gpt-4o",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        role="assistant",
+                        tool_calls=[
+                            litellm.types.utils.ChatCompletionDeltaToolCall(
+                                id="call_1",
+                                type="function",
+                                index=0,
+                                function=litellm.types.utils.Function(arguments='{"city": "', name="weather"),
+                            )
+                        ],
+                    ),
+                )
+            ],
+            service_tier="priority",
+        ),
+        ModelResponseStream(
+            id="chatcmpl-diff-tool",
+            created=11,
+            model="gpt-4o",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        tool_calls=[
+                            litellm.types.utils.ChatCompletionDeltaToolCall(
+                                id="call_1",
+                                type="function",
+                                index=0,
+                                function=litellm.types.utils.Function(arguments='NY"}', name=None),
+                            )
+                        ],
+                        provider_specific_fields={"a": "b"},
+                    ),
+                    finish_reason="tool_calls",
+                )
+            ],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-diff-tool",
+            created=11,
+            model="gpt-4o",
+            object="chat.completion.chunk",
+            choices=[],
+            usage=Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8),
+        ),
+    ],
+]
+
+
+@pytest.mark.parametrize("fixture", _DIFFERENTIAL_FIXTURES)
+def test_custom_stream_wrapper_assembly_matches_stream_chunk_builder(fixture: list[object]) -> None:
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=list(fixture)),
+        model="gpt-4o",
+        custom_llm_provider=None,
+        logging_obj=Logging(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "diff"}],
+            stream=True,
+            call_type="completion",
+            start_time=time.time(),
+            litellm_call_id="diff",
+            function_id="diff",
+        ),
+    )
+    list(wrapper)
+
+    expected: Final = litellm.stream_chunk_builder(chunks=list(fixture))
+    actual: Final = wrapper.build_streamed_response()
+
+    assert expected is not None and actual is not None
+    expected_dump: Final = json.loads(expected.model_dump_json(exclude_unset=True))
+    actual_dump: Final = json.loads(actual.model_dump_json(exclude_unset=True))
+    expected_dump.pop("created", None)
+    actual_dump.pop("created", None)
+    assert actual_dump == expected_dump
+
+
+def test_sync_stream_logs_and_caches_once_at_finalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.litellm_core_utils import streaming_handler as streaming_handler_module
+
+    class _SyncExecutor:
+        def __init__(self) -> None:
+            self.functions: list[object] = []
+
+        def submit(self, fn, *args, **kwargs):
+            self.functions.append(fn)
+            return fn(*args, **kwargs)
+
+    executor: Final = _SyncExecutor()
+    logging_obj: Final = MagicMock()
+    logging_obj.model_call_details = {"custom_llm_provider": "openai", "litellm_params": {}}
+    logging_obj.call_type = "completion"
+    logging_obj.stream_options = None
+    logging_obj.messages = [{"role": "user", "content": "hi"}]
+    logging_obj.completion_start_time = None
+    logging_obj.llm_caching_handler = None
+    logging_obj.logging_loop = None
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj.success_handler = MagicMock()
+
+    chunks: Final = [
+        ModelResponseStream(
+            id="chatcmpl-once",
+            created=1,
+            model="gpt-4o",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(index=0, delta=Delta(content=f"part-{i}"))],
+        )
+        for i in range(50)
+    ]
+    monkeypatch.setattr(streaming_handler_module, "executor", executor)
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(chunks),
+        model="gpt-4o",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    list(wrapper)
+
+    assert executor.functions == [logging_obj.success_handler]
+    assert logging_obj.success_handler.call_count == 1
+    assert logging_obj.async_success_handler.call_count == 0

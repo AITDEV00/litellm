@@ -141,6 +141,11 @@ from litellm.llms.custom_httpx.http_handler import (
     header_value,
 )
 from litellm.llms.custom_httpx.stream_close import aiter_bytes_then_close
+from litellm.proxy.common_utils.request_body_stream import (
+    aiter_json_bytes,
+    iter_json_bytes,
+    json_payload_requires_streaming,
+)
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
@@ -641,10 +646,16 @@ class BaseLLMHTTPHandler:
         response: httpx.Response | None = None
         for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
             try:
+                stream_json = signed_json_body is None and json_payload_requires_streaming(data)
                 response = await async_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else json.dumps(data)),
+                    data=signed_json_body
+                    if signed_json_body is not None
+                    else None
+                    if stream_json
+                    else json.dumps(data),
+                    content=aiter_json_bytes(data) if stream_json else None,
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
@@ -691,10 +702,16 @@ class BaseLLMHTTPHandler:
 
         for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
             try:
+                stream_json = signed_json_body is None and json_payload_requires_streaming(data)
                 response = sync_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else json.dumps(data)),
+                    data=signed_json_body
+                    if signed_json_body is not None
+                    else None
+                    if stream_json
+                    else json.dumps(data),
+                    content=iter_json_bytes(data) if stream_json else None,
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,

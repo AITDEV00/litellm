@@ -31,6 +31,7 @@ from typing import (
     runtime_checkable,
 )
 from urllib.parse import urlparse
+from weakref import ref as weakref_ref
 
 import anyio
 import httpx
@@ -134,6 +135,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     redacted_provider_specific_fields,
     relayed_provider_specific_fields,
 )
+from litellm.proxy.common_utils.request_body_stream import bounded_json_dumps
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING_BYTES,
     SSE_STREAM_START_TAIL,
@@ -2639,7 +2641,10 @@ class ProxyBaseLLMRequestProcessing:
         # have mutated `self.data` in place, and the audit-trail snapshot taken in
         # add_litellm_data_to_request predates that mutation.
         refresh_proxy_server_request_body_snapshot(self.data, guardrails_applied=True)
-        verbose_proxy_logger.debug("receiving data: %s", self.data)
+        verbose_proxy_logger.debug(
+            "receiving data keys: %s",
+            (list(self.data.keys()) if isinstance(self.data, dict) else type(self.data).__name__),
+        )
 
         if "messages" in self.data and self.data["messages"]:
             logging_obj.update_messages(self.data["messages"])
@@ -2892,11 +2897,12 @@ class ProxyBaseLLMRequestProcessing:
         """Log request payload at DEBUG level, truncating if too large."""
         if not verbose_proxy_logger.isEnabledFor(logging.DEBUG):
             return
-        _payload_str: Final = json.dumps(self.data, default=str)
-        if len(_payload_str) > MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG:
+        _payload_str: Final = bounded_json_dumps(
+            self.data, max_chars=MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG, default=str
+        )
+        if _payload_str is None:
             verbose_proxy_logger.debug(
-                "Request received by LiteLLM: payload too large to log (%d bytes, limit %d). Keys: %s",
-                len(_payload_str),
+                "Request received by LiteLLM: payload too large to log (limit %d). Keys: %s",
                 MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
                 (list(self.data.keys()) if isinstance(self.data, dict) else type(self.data).__name__),
             )
@@ -4546,6 +4552,8 @@ class ProxyBaseLLMRequestProcessing:
         client inside an open frame, where an error frame would be swallowed or
         misparsed instead of raised.
         """
+        request_ref: Final = weakref_ref(request) if request is not None else None
+        request = None  # rebind-ok: the stream closure must not pin the request body for the whole stream
         verbose_proxy_logger.debug("inside generator")
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
         # is needed. When no callback overrides ``async_post_call_streaming_hook``,
@@ -4672,7 +4680,7 @@ class ProxyBaseLLMRequestProcessing:
             yield seal + error_frame if seal else error_frame
         finally:
             await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
-                request=request,
+                request=request_ref() if request_ref is not None else None,
                 request_data=request_data,
                 response=response,
                 stream_completed=stream_completed,

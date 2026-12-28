@@ -9,9 +9,9 @@ That is a real hazard: if someone edits the base and does not regenerate the pro
 patch, prod silently loses the change. These tests fail when that happens, so the
 drift is caught here instead of in production.
 
-Production is the base plus exactly two keys, `general_settings.enable_jwt_auth`
-and `general_settings.litellm_jwtauth`. Anything else differing is either a
-forgotten regeneration or an unintended prod override.
+Production is the base plus the declared JWT keys and the prod-only dedicated
+Redis cache/coordination host wiring in `_PROD_ONLY_CONFIG_KEYS`. Anything else
+differing is either a forgotten regeneration or an unintended prod override.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from typing import Final
 
 import pytest
 import yaml
+from tests.deploy.helpers import PROD_STATE_CONFIG_KEYS
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _BASE_CONFIG: Final = _LAYER_ROOT / "deploy" / "base" / "gateway" / "config" / "litellm-config.yaml"
@@ -36,7 +37,7 @@ _PROD_ONLY_CONFIG_KEYS: Final = frozenset(
         "general_settings.litellm_jwtauth.team_id_jwt_field",
         "general_settings.litellm_jwtauth.user_id_upsert",
     }
-)
+) | PROD_STATE_CONFIG_KEYS
 
 
 def _config_yaml(path: Path) -> str:

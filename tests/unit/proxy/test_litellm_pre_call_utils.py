@@ -10881,3 +10881,20 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_requester_metadata_snapshot_shares_large_values() -> None:
+    """requester_metadata is a shallow snapshot so large nested metadata is not deep-copied per request."""
+    large_value: Final = {"messages": [{"role": "user", "content": "x" * 10_000}]}
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o", "metadata": {"large": large_value}},
+        request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["metadata"]["requester_metadata"]["large"] is large_value

@@ -28,6 +28,8 @@ from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.callback_utils import (
     get_metadata_variable_name_from_kwargs,
 )
+from litellm.proxy.common_utils.request_body_stream import rewrite_top_level_string_member
+from litellm.proxy.middleware.request_size_limit_middleware import RequestEntityTooLarge
 from litellm.types.router import Deployment
 
 _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
@@ -335,7 +337,7 @@ async def _read_form_data(request: Request) -> FormData:
     try:
         form_data: Final = await request.form()
         _mark_body_received(_declared_content_length(request.headers))
-    except ClientDisconnect:
+    except (RequestEntityTooLarge, ClientDisconnect):
         raise
     except Exception as e:
         # ``request.form()`` raises on malformed multipart (missing
@@ -450,6 +452,8 @@ async def read_request_body(request: Request | None) -> dict:
         # Re-raise ProxyException as-is
         verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
         raise
+    except (RequestEntityTooLarge, HTTPException):
+        raise
     except ClientDisconnect as e:
         from litellm.proxy.proxy_server import (
             _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; the Starlette HTTPException handler does not stamp the OTel server span opened at auth time, so the body reader must before it aborts
@@ -548,10 +552,25 @@ def rewrite_request_model(
     if request is None:
         return
     cached_body: Final = _safe_get_request_parsed_body(request=request)
-    body: Final = {**cached_body, "model": model} if cached_body is not None else request_data
+    body: Final = cached_body if cached_body is not None else request_data
+    body["model"] = model
     safe_set_request_parsed_body(request=request, parsed_body=body)
-    request._json = body  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
-    request._body = meteorjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    request._json = body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: sync Starlette JSON cache
+    raw_body: Final = getattr(request, "_body", None)
+    if isinstance(raw_body, (bytes, bytearray)):
+        rewritten: Final = rewrite_top_level_string_member(bytes(raw_body), "model", model)
+        request._body = (  # pyright: ignore[reportPrivateUsage]  # rebind-ok: sync Starlette body cache
+            rewritten if rewritten is not None else meteorjson.dumps(body)
+        )
+    elif isinstance(raw_body, str):
+        rewritten_str: Final = rewrite_top_level_string_member(raw_body.encode("utf-8"), "model", model)
+        request._body = (  # pyright: ignore[reportPrivateUsage]  # rebind-ok: sync Starlette body cache
+            rewritten_str if rewritten_str is not None else meteorjson.dumps(body)
+        )
+    else:
+        request._body = (  # pyright: ignore[reportPrivateUsage]  # rebind-ok: sync Starlette body cache
+            meteorjson.dumps(body)
+        )
 
 
 def safe_get_request_headers(request: Request | None) -> dict:

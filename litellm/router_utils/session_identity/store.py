@@ -36,7 +36,8 @@ import meteorjson
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
+from litellm.caching.redis_batch import active_request_redis_batch
+from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError
 from litellm.constants import SESSION_IDENTITY_CACHE_KEY_PREFIX
 from litellm.router_utils.session_identity.config import DEFAULT_CHUNK_SIZE_BYTES
 from litellm.router_utils.session_identity.lineage import (
@@ -189,12 +190,20 @@ class SessionIdentityStore:
         if active_reader is None or not chain:
             return LineageLookupMiss()
         raw_reader: Final = self._raw_redis_reader
+        request_batch: Final = (
+            active_request_redis_batch(self._redis)
+            if active_reader is self._redis and isinstance(self._redis, RedisCache)
+            else None
+        )
         total: Final = len(chain)
         for hi in range(total, 0, -_LOOKUP_BATCH):
             lo = max(0, hi - _LOOKUP_BATCH)
             keys = [self._key_for_prefix(prefix, node.hex()) for node in reversed(chain[lo:hi])]
             try:
-                if raw_reader is not None:
+                if request_batch is not None:
+                    values_by_key = await request_batch.mget(keys)
+                    values = [values_by_key.get(key) for key in keys]
+                elif raw_reader is not None:
                     raw_values = await raw_reader.async_raw_mget(keys=keys)
                     values = list(raw_values) if raw_values is not None else []
                 else:

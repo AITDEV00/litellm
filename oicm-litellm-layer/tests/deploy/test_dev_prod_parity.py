@@ -159,7 +159,16 @@ _DEV_DB_ENV_VARS: Final = (
 # and an OpenAPI source is silently dropped from the registry without it. Dev
 # always had it; base having it too means neither environment differs. When a
 # dev-only knob is re-introduced, declare it here with its reason.
-_EXPECTED_CONFIG_DIFFS: Final = frozenset()
+_EXPECTED_CONFIG_DIFFS: Final = frozenset(
+    {
+        "general_settings.coordination_redis.host",
+        "general_settings.coordination_redis.port",
+        "general_settings.coordination_redis.password",
+        "general_settings.coordination_redis.max_connections",
+        "litellm_settings.cache_params.host",
+        "litellm_settings.cache_params.port",
+    }
+)
 
 # Top-level config paths expected to differ. The KEDA gauge callback ships in
 # the shared hooks ConfigMap for both environments, but only dev activates it:
@@ -424,7 +433,7 @@ def test_deployment_image_and_probe_shape_match(prod: dict[str, dict], dev: dict
     """
     prod_container = first_container(prod["Deployment/litellm-proxy"])
     dev_container = first_container(dev[f"Deployment/litellm-proxy{_DEV_SUFFIX}"])
-    for field in ("ports", "readinessProbe", "livenessProbe", "resources", "lifecycle"):
+    for field in ("ports", "startupProbe", "readinessProbe", "livenessProbe", "resources", "lifecycle"):
         assert prod_container.get(field) == dev_container.get(field), (
             f"container field {field!r} differs between prod and dev"
         )
@@ -494,7 +503,7 @@ def test_config_diff_is_only_the_expected_keys(prod: dict[str, dict], dev: dict[
 
     # Dev may add keys (the cleanup knobs prod delegates to its janitor) and may
     # change values, but only for the keys the overlay declares.
-    declared = {f"general_settings.{name}" for name in _EXPECTED_CONFIG_DIFFS}
+    declared = set(_EXPECTED_CONFIG_DIFFS)
     declared |= _EXPECTED_TOP_LEVEL_CONFIG_DIFFS
     differing = {k for k in prod_flat if dev_flat.get(k) != prod_flat[k]}
     differing |= {k for k in dev_flat if k not in prod_flat}

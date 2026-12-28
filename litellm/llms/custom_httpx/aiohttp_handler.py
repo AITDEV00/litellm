@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import aiohttp
 import httpx
 from aiohttp import ClientSession, FormData
+from aiohttp.payload import AsyncIterablePayload
 
 import litellm
 import litellm.litellm_core_utils
@@ -21,6 +22,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
     get_ssl_configuration,
 )
+from litellm.proxy.common_utils.request_body_stream import aiter_json_bytes, json_payload_requires_streaming
 from litellm.types.llms.openai import FileTypes
 from litellm.types.utils import HttpHandlerRequestFields, ImageResponse, LlmProviders
 from litellm.utils import CustomStreamWrapper, ModelResponse, ProviderConfigManager
@@ -176,11 +178,17 @@ class BaseLLMAIOHTTPHandler:
 
         for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
             try:
+                stream_json = data is not None and form_data is None and json_payload_requires_streaming(data)
+                streamed_data = (
+                    AsyncIterablePayload(aiter_json_bytes(data), content_type="application/json")
+                    if stream_json and data is not None
+                    else form_data
+                )
                 response = await async_client_session.post(
                     url=api_base,
                     headers=headers,
-                    json=data,
-                    data=form_data,
+                    json=None if stream_json else data,
+                    data=streamed_data,
                 )
                 if not response.ok:
                     response.raise_for_status()

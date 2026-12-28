@@ -42,6 +42,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import (
+    MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS,
     REDACTED_BY_LITELLM,
@@ -113,6 +114,11 @@ from litellm.proxy.common_utils.openai_error_payload import (
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
+)
+from litellm.proxy.common_utils.request_body_stream import (
+    INLINE_REPLAY_THRESHOLD_BYTES,
+    ReplayableJSONBody,
+    bounded_json_dumps,
 )
 from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
@@ -532,16 +538,89 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 requested_query_params=requested_query_params,
                 validate_redirects=validate_redirects,
             )
-        generic_request: Final = async_client.build_request(
-            request.method,
-            url,
+        return await HttpPassThroughEndpointHelpers.send_json_request(
+            async_client=async_client,
+            method=request.method,
+            url=url,
             headers=headers,
-            params=requested_query_params,
-            json=_parsed_body,
+            requested_query_params=requested_query_params,
+            body=_parsed_body,
+            stream=True,
+            validate_redirects=validate_redirects,
         )
-        return await _send_with_redirect_check(
-            async_client, generic_request, stream=True, validate_redirects=validate_redirects
+
+    @staticmethod
+    def _use_replayable_json_stream(body: Mapping[str, object] | None) -> bool:
+        if body is None:
+            return False
+        return bounded_json_dumps(body, max_chars=INLINE_REPLAY_THRESHOLD_BYTES, default=str) is None
+
+    @staticmethod
+    def build_json_request(
+        async_client: httpx.AsyncClient,
+        *,
+        method: str,
+        url: httpx.URL,
+        headers: Mapping[str, str],
+        requested_query_params: Mapping[str, str] | None,
+        body: Mapping[str, object] | None,
+    ) -> tuple[httpx.Request, ReplayableJSONBody | None]:
+        if not HttpPassThroughEndpointHelpers._use_replayable_json_stream(body):
+            return (
+                async_client.build_request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=requested_query_params,
+                    json=body,
+                ),
+                None,
+            )
+        replay: Final = ReplayableJSONBody(body)
+        streaming_headers: Final = {
+            key: value for key, value in headers.items() if key.lower() not in ("content-length", "transfer-encoding")
+        }
+        streaming_headers.setdefault("content-type", "application/json")
+        try:
+            request: Final = async_client.build_request(
+                method,
+                url,
+                headers=streaming_headers,
+                params=requested_query_params,
+                content=replay,
+            )
+        except BaseException:
+            replay.close()
+            raise
+        return request, replay
+
+    @staticmethod
+    async def send_json_request(
+        *,
+        async_client: httpx.AsyncClient,
+        method: str,
+        url: httpx.URL,
+        headers: Mapping[str, str],
+        requested_query_params: Mapping[str, str] | None,
+        body: Mapping[str, object] | None,
+        stream: bool = False,
+        validate_redirects: bool = False,
+    ) -> httpx.Response:
+        request, replay = HttpPassThroughEndpointHelpers.build_json_request(
+            async_client,
+            method=method,
+            url=url,
+            headers=headers,
+            requested_query_params=requested_query_params,
+            body=body,
         )
+        try:
+            return await _send_with_redirect_check(
+                async_client, request, stream=stream, validate_redirects=validate_redirects
+            )
+        finally:
+            if replay is not None:
+                replay.close()
 
     @staticmethod
     def is_multipart(request: Request) -> bool:
@@ -1254,11 +1333,15 @@ async def pass_through_request(
             _parsed_body = {}
         else:
             _parsed_body = await read_request_body(request)  # rebind-ok: pre-existing rebinding on a rename-only line
+        debug_body: Final = bounded_json_dumps(_parsed_body, max_chars=MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG, default=str)
+        large_debug_note: Final = (
+            f"<payload too large to log (limit {MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG} chars); keys: {list(_parsed_body)}>"
+        )
         verbose_proxy_logger.debug(
             "Pass through endpoint sending request to \nURL %s\nheaders: %s\nbody: %s\n",
             url,
             get_masked_values(upstream_headers),
-            _parsed_body,
+            debug_body if debug_body is not None else large_debug_note,
         )
 
         client_body: Final = TypeAdapter(dict[str, object]).validate_python(_parsed_body)
@@ -1567,27 +1650,28 @@ async def pass_through_request(
             else:
                 # SigV4-signed callers (Bedrock) supply the exact pre-signed bytes;
                 # otherwise httpx encodes the parsed JSON dict as before.
-                req: Final = (
-                    async_client.build_request(
+                if state_raw_body is not None:
+                    req: Final = async_client.build_request(
                         request.method,
                         url,
                         params=requested_query_params,
                         headers=outbound_headers,
                         content=state_raw_body,
                     )
-                    if state_raw_body is not None
-                    else async_client.build_request(
-                        request.method,
-                        url,
-                        params=requested_query_params,
-                        headers=outbound_headers,
-                        json=upstream_body,
+                    response = await _send_with_redirect_check(  # rebind-ok: pre-existing rebinding on a changed line
+                        async_client, req, stream=stream, validate_redirects=validate_redirects
                     )
-                )
-
-                response = await _send_with_redirect_check(  # rebind-ok: pre-existing rebinding on a changed line
-                    async_client, req, stream=stream, validate_redirects=validate_redirects
-                )
+                else:
+                    response = await HttpPassThroughEndpointHelpers.send_json_request(
+                        async_client=async_client,
+                        method=request.method,
+                        url=url,
+                        headers=outbound_headers,
+                        requested_query_params=requested_query_params,
+                        body=upstream_body,
+                        stream=True,
+                        validate_redirects=validate_redirects,
+                    )
 
             upstream_usage = apply_upstream_reported_usage(
                 logging_obj=logging_obj,

@@ -16,17 +16,24 @@ import pytest
 import litellm.caching.dual_cache as dual_cache_module
 from litellm import Router
 from litellm._internal_context import current_service_target
+from litellm.caching.affinity_cache import _CLAIM_PIN_SCRIPT, claim_affinity_pin
 from litellm.caching.dual_cache import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import active_request_redis_batches, request_redis_batch_scope
 from litellm.proxy._types import LiteLLM_TeamTableCachedObj, LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import cache_team_object
 from litellm.proxy.auth.auth_object_prefetch import _CacheEntry, _write_back, prefetch_identity_keys
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.hooks.dynamic_rate_limiter_v3_htb import (
+    HTB_CHECK_AND_INCREMENT_SCRIPT,
+    _PROXY_HtbMaxParallelRequestsHandlerV3,
+)
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     CHECK_AND_INCREMENT_BY_N_SCRIPT,
+    PARALLEL_ACQUIRE_SCRIPT,
+    PROXY_MaxParallelRequestsHandler_v3,
     RateLimitDescriptor,
     RateLimitUnverifiableError,
-    PROXY_MaxParallelRequestsHandler_v3,
 )
 from litellm.proxy.utils import InternalUsageCache
 from litellm.router_utils.cooldown_cache import ROUTER_COOLDOWNS_TARGET, CooldownCache
@@ -1089,3 +1096,143 @@ def test_the_routing_read_family_follows_the_keys_that_are_actually_due(
     """A routing MGET is ``router_cooldowns`` when only cooldown keys go out, ``router_usage`` when the
     cooldowns were already in memory and only usage counters go out, and the combined family otherwise."""
     assert _routing_read_target(cooldown_keys, usage_keys) == expected
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_memory_miss_read_joins_the_request_pipeline() -> None:
+    client = FakeClient(replies)
+    redis_cache = FakeRedisCache(client)
+    cache = DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis_cache)
+
+    with request_redis_batch_scope():
+        assert await cache.async_get_cache("redis-hit") == {"k": "redis-hit"}
+
+    assert cache.in_memory_cache.get_cache("redis-hit") == {"k": "redis-hit"}
+    assert [pipe.commands for pipe in client.pipelines] == [[("MGET", "redis-hit")]]
+    assert redis_cache.alone == []
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_batch_memory_miss_read_joins_the_request_pipeline() -> None:
+    client = FakeClient(replies)
+    redis_cache = FakeRedisCache(client)
+    cache = DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis_cache)
+
+    with request_redis_batch_scope():
+        assert await cache.async_batch_get_cache(["redis-hit", "redis-miss"]) == [{"k": "redis-hit"}, None]
+
+    assert [pipe.commands for pipe in client.pipelines] == [[("MGET", "redis-hit", "redis-miss")]]
+    assert redis_cache.alone == []
+
+
+@pytest.mark.asyncio
+async def test_parallel_gauge_acquire_rides_the_request_pipeline() -> None:
+    def reply_for(command: tuple[object, ...]) -> object:
+        if command[0] == "EVALSHA" and command[1] == sha_of(PARALLEL_ACQUIRE_SCRIPT):
+            return [0, 1]
+        raise AssertionError(command)
+
+    client = FakeClient(reply_for)
+    redis_cache = FakeRedisCache(client)
+    limiter = _limiter(redis_cache)
+    limiter.parallel_acquire_script = AsyncMock(return_value=[0, 1])
+
+    with request_redis_batch_scope():
+        response = await limiter._check_parallel_request_gauges(
+            gauges=[{"counter_key": "{api_key:k1}:max_parallel_requests", "limit": 5, "descriptor_key": "api_key"}],
+            slot_id="slot-1",
+            parent_otel_span=None,
+        )
+
+    assert response["overall_code"] == "OK"
+    assert limiter.parallel_acquire_script.await_count == 0
+    assert [pipe.commands for pipe in client.pipelines] == [
+        [("EVALSHA", sha_of(PARALLEL_ACQUIRE_SCRIPT), 1, "{api_key:k1}:max_parallel_requests", 5, 3600, "slot-1")]
+    ]
+    assert redis_cache.alone == []
+
+
+@pytest.mark.asyncio
+async def test_htb_lua_call_rides_the_request_pipeline_without_a_direct_demand_write() -> None:
+    def reply_for(command: tuple[object, ...]) -> object:
+        if command[0] == "EVALSHA" and command[1] == sha_of(HTB_CHECK_AND_INCREMENT_SCRIPT):
+            return [0, 1, 1, 0]
+        raise AssertionError(command)
+
+    client = FakeClient(reply_for)
+    redis_cache = FakeRedisCache(client)
+    dual_cache = DualCache()
+    handler = _PROXY_HtbMaxParallelRequestsHandlerV3(internal_usage_cache=InternalUsageCache(dual_cache=dual_cache))
+    dual_cache.attach_redis_cache(redis_cache)
+    handler.htb_check_and_increment_script = AsyncMock(return_value=[0, 1, 1, 0])
+    handler._increment_demand_counter = AsyncMock(side_effect=AssertionError("demand increments inside Lua"))
+    priority_descriptor: RateLimitDescriptor = {
+        "key": "priority_model",
+        "value": "model:high",
+        "rate_limit": {"requests_per_unit": 10, "window_size": 60},
+    }
+    model_descriptor: RateLimitDescriptor = {
+        "key": "model_saturation_check",
+        "value": "model",
+        "rate_limit": {"requests_per_unit": 20, "window_size": 60},
+    }
+
+    with request_redis_batch_scope():
+        response = await handler.htb_check_and_increment(
+            priority_descriptor=priority_descriptor,
+            model_descriptor=model_descriptor,
+            sibling_priorities=[("model:low", 10)],
+            saturation_threshold=1.0,
+        )
+
+    assert response["overall_code"] == "OK"
+    assert handler._increment_demand_counter.await_count == 0
+    assert [pipe.commands for pipe in client.pipelines] == [
+        [
+            (
+                "EVALSHA",
+                sha_of(HTB_CHECK_AND_INCREMENT_SCRIPT),
+                8,
+                "{htb:model}:model:high:window",
+                "{htb:model}:model:high:requests",
+                "{htb:model}:window",
+                "{htb:model}:requests",
+                "{htb:model}:model:high:demand:window",
+                "{htb:model}:model:high:demand:requests",
+                "{htb:model}:model:low:demand:window",
+                "{htb:model}:model:low:demand:requests",
+                10,
+                20,
+                60,
+                60,
+                1,
+                20,
+                0,
+                10,
+            )
+        ]
+    ]
+    assert redis_cache.alone == []
+
+
+@pytest.mark.asyncio
+async def test_affinity_claim_rides_the_request_pipeline() -> None:
+    def reply_for(command: tuple[object, ...]) -> object:
+        if command[0] == "EVALSHA" and command[1] == sha_of(_CLAIM_PIN_SCRIPT):
+            return json.dumps({"model_id": "winner"})
+        raise AssertionError(command)
+
+    client = FakeClient(reply_for)
+    redis_cache = FakeRedisCache(client)
+    redis_cache.redis_kwargs = {}  # FakeRedisCache skips RedisCache.__init__; script registration reads it
+    cache = DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis_cache)
+
+    with request_redis_batch_scope():
+        winner = await claim_affinity_pin(cache, "affinity-key", {"model_id": "candidate"}, 30)
+
+    assert winner == {"model_id": "winner"}
+    assert [pipe.commands for pipe in client.pipelines] == [
+        [("EVALSHA", sha_of(_CLAIM_PIN_SCRIPT), 1, "affinity-key", '{"model_id": "candidate"}', 30)]
+    ]
+    assert redis_cache.alone == []
+    assert cache.in_memory_cache.get_cache("affinity-key") == {"model_id": "winner"}

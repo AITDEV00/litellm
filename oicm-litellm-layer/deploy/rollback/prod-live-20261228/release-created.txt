@@ -1,0 +1,6 @@
+ConfigMap|litellm-redis-cache-config|redis
+StatefulSet|litellm-redis-cache|redis
+Service|litellm-redis-cache|redis
+ConfigMap|litellm-redis-coordination-config|redis
+StatefulSet|litellm-redis-coordination|redis
+Service|litellm-redis-coordination|redis

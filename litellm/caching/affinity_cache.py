@@ -11,6 +11,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
+from litellm.caching.redis_batch import active_request_redis_batch
 
 ROUTER_SESSION_PINS_TARGET: Final = "router_session_pins"
 
@@ -113,8 +114,14 @@ async def claim_affinity_pin(
                     else ()
                 ),
             )
+            request_batch: Final = active_request_redis_batch(redis_cache)
+            claim: Final = (
+                await request_batch.script(_CLAIM_PIN_SCRIPT, claim_script, (cache_key,), args)
+                if request_batch is not None
+                else await claim_script(keys=(cache_key,), args=args)
+            )
             raw: Final = cast(  # cast-ok: Redis scripts return heterogeneous values; only object is asserted here
-                object, await claim_script(keys=(cache_key,), args=args)
+                object, claim
             )
             decoded: Final = raw.decode("utf-8") if isinstance(raw, bytes) else raw
             if not isinstance(decoded, str):

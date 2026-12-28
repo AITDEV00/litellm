@@ -270,8 +270,14 @@ class DualCache(BaseCache):
                 request_batch: Final = active_request_redis_batch(self.redis_cache)
                 if request_batch is not None and request_batch.read_as_missing(key):
                     return None
-                # If not found in in-memory cache, try fetching from Redis
-                redis_result: Final = await self.redis_cache.async_get_cache(key, parent_otel_span=parent_otel_span)
+                # If not found in in-memory cache, try fetching from Redis.
+                # In a request scope the read joins that request's pipeline as an MGET.
+                cache_keys: Final[list[str]] = [key]  # pyright: ignore[reportAssignmentType]  # untyped key
+                redis_result: Final[Any] = (
+                    (await request_batch.mget(cache_keys)).get(cache_keys[0])
+                    if request_batch is not None
+                    else await self.redis_cache.async_get_cache(key, parent_otel_span=parent_otel_span)
+                )
 
                 if redis_result is not None:
                     # Update in-memory cache with the value from Redis
@@ -388,8 +394,13 @@ class DualCache(BaseCache):
             if not pending.redis_keys or self.redis_cache is None:
                 return pending.result
             try:
-                redis_result: Final = await self.redis_cache.async_batch_get_cache(
-                    pending.redis_keys, parent_otel_span=parent_otel_span
+                request_batch: Final = active_request_redis_batch(self.redis_cache)
+                redis_result: Final = (
+                    await request_batch.mget(pending.redis_keys)
+                    if request_batch is not None
+                    else await self.redis_cache.async_batch_get_cache(
+                        pending.redis_keys, parent_otel_span=parent_otel_span
+                    )
                 )
             except Exception as e:
                 # Do not throttle subsequent callers if the Redis read fails.

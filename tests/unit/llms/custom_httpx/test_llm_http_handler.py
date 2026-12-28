@@ -5966,3 +5966,157 @@ def test_handle_error_keeps_the_status_a_provider_config_remapped():
     assert caught.value.status_code == 400
     assert caught.value.response.status_code == 400
     assert caught.value.response.content == wire_body
+
+
+async def _collect_json_executor(content: object) -> bytes:
+    assert hasattr(content, "__aiter__")
+    chunks: Final = [chunk async for chunk in content]
+    return b"".join(chunks)
+
+
+@pytest.mark.asyncio
+async def test_common_async_call_streams_the_json_body_in_equivalence_with_json_dumps() -> None:
+    body: Final = {
+        "model": "gpt-4.1-mini",
+        "messages": [
+            {"role": "system", "content": "unicode \u00e9\u6f22 and quote \" and escape \\" + "x" * 70000},
+            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        ],
+        "nested": {"values": [1, 2.5, True, None]},
+    }
+    expected: Final = json.dumps(body).encode("utf-8")
+    handler: Final = BaseLLMHTTPHandler()
+    client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    ok_response: Final = Mock(headers=httpx.Headers({}))
+    ok_response.raise_for_status = Mock(return_value=None)
+    client.post = AsyncMock(return_value=ok_response)
+    provider_config: Final = Mock()
+    provider_config.max_retry_on_unprocessable_entity_error = 1
+
+    result: Final = await handler._make_common_async_call(
+        async_httpx_client=client,
+        provider_config=provider_config,
+        api_base="https://provider.example/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        data=body,
+        timeout=5.0,
+        litellm_params={},
+        logging_obj=Mock(),
+    )
+
+    assert result is ok_response
+    call_kwargs: Final = client.post.await_args.kwargs
+    assert call_kwargs["data"] is None
+    assert await _collect_json_executor(call_kwargs["content"]) == expected
+
+
+@pytest.mark.asyncio
+async def test_common_async_call_keeps_a_signed_body_on_the_wire() -> None:
+    signed_body: Final = b'{"model":"gpt-4.1-mini","signed":true}'
+    handler: Final = BaseLLMHTTPHandler()
+    client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    ok_response: Final = Mock(headers=httpx.Headers({}))
+    ok_response.raise_for_status = Mock(return_value=None)
+    client.post = AsyncMock(return_value=ok_response)
+    provider_config: Final = Mock()
+    provider_config.max_retry_on_unprocessable_entity_error = 1
+
+    await handler._make_common_async_call(
+        async_httpx_client=client,
+        provider_config=provider_config,
+        api_base="https://provider.example/v1/chat/completions",
+        headers={},
+        data={"model": "gpt-4.1-mini"},
+        timeout=5.0,
+        litellm_params={},
+        logging_obj=Mock(),
+        signed_json_body=signed_body,
+    )
+
+    call_kwargs: Final = client.post.await_args.kwargs
+    assert call_kwargs["data"] is signed_body
+    assert call_kwargs["content"] is None
+
+
+@pytest.mark.asyncio
+async def test_common_async_call_reserializes_the_mutated_body_on_a_422_retry() -> None:
+    body: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "first" + "x" * 70000}]}
+    request: Final = httpx.Request("POST", "https://provider.example/v1/chat/completions")
+    rejection: Final = httpx.HTTPStatusError(
+        "rejected", request=request, response=httpx.Response(422, json={"error": {"message": "bad field"}})
+    )
+    ok_response: Final = Mock(headers=httpx.Headers({}))
+    ok_response.raise_for_status = Mock(return_value=None)
+    handler: Final = BaseLLMHTTPHandler()
+    client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    sent_bodies: list[bytes] = []  # mutable-ok: recorder for the streamed bodies each attempt sent
+    outcomes: Final = [rejection, ok_response]
+
+    async def _post(*args: object, **kwargs: object) -> object:
+        content: Final = kwargs["content"]
+        assert hasattr(content, "__aiter__")
+        sent_bodies.append(await _collect_json_executor(content))
+        outcome: Final = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    client.post = AsyncMock(side_effect=_post)
+    provider_config: Final = Mock()
+    provider_config.max_retry_on_unprocessable_entity_error = 2
+    provider_config.should_retry_llm_api_inside_llm_translation_on_http_error = Mock(return_value=True)
+
+    def _fix(e: httpx.HTTPStatusError, request_data: dict[str, object]) -> dict[str, object]:
+        request_data["messages"] = [{"role": "user", "content": "second" + "x" * 70000}]
+        return request_data
+
+    provider_config.transform_request_on_unprocessable_entity_error = _fix
+
+    await handler._make_common_async_call(
+        async_httpx_client=client,
+        provider_config=provider_config,
+        api_base="https://provider.example/v1/chat/completions",
+        headers={},
+        data=body,
+        timeout=5.0,
+        litellm_params={},
+        logging_obj=Mock(),
+    )
+
+    assert client.post.await_count == 2
+    assert sent_bodies[0] == json.dumps(
+        {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "first" + "x" * 70000}]}
+    ).encode("utf-8")
+    assert sent_bodies[1] == json.dumps(
+        {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "second" + "x" * 70000}]}
+    ).encode("utf-8")
+
+
+def test_common_sync_call_streams_the_json_body_in_equivalence_with_json_dumps() -> None:
+    body: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "sync" + "x" * 70000}]}
+    expected: Final = json.dumps(body).encode("utf-8")
+    handler: Final = BaseLLMHTTPHandler()
+    ok_response: Final = Mock(headers=httpx.Headers({}))
+    ok_response.raise_for_status = Mock(return_value=None)
+    client: Final = Mock(spec=HTTPHandler)
+    client.post = Mock(return_value=ok_response)
+    provider_config: Final = Mock()
+    provider_config.max_retry_on_unprocessable_entity_error = 1
+
+    result: Final = handler._make_common_sync_call(
+        sync_httpx_client=client,
+        provider_config=provider_config,
+        api_base="https://provider.example/v1/chat/completions",
+        headers={"content-type": "application/json"},
+        data=body,
+        timeout=5.0,
+        litellm_params={},
+        logging_obj=Mock(),
+    )
+
+    assert result is ok_response
+    call_kwargs: Final = client.post.call_args.kwargs
+    assert call_kwargs["data"] is None
+    content = call_kwargs["content"]
+    assert hasattr(content, "__iter__")
+    assert b"".join(content) == expected

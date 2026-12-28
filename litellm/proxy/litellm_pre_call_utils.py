@@ -1,5 +1,4 @@
 import asyncio
-import copy
 import hashlib
 import itertools
 import json
@@ -2559,12 +2558,13 @@ async def add_litellm_data_to_request(
     refresh_proxy_server_request_body_snapshot(data)
 
     # Snapshot the requester-supplied metadata for downstream consumers.
-    # Taking the deepcopy after the user_api_key_* / _pipeline_managed_guardrails
+    # Snapshotting after the user_api_key_* / _pipeline_managed_guardrails
     # strip above prevents those proxy-internal slots — if a caller forged
     # them — from leaking into requester_metadata where guardrails and audit
-    # paths may read from it.
+    # paths may read from it. The snapshot is a shallow copy: large nested
+    # values are shared by reference rather than deep-copied per request.
     if "metadata" in data and isinstance(data["metadata"], dict):
-        data[_metadata_variable_name]["requester_metadata"] = copy.deepcopy(data["metadata"])
+        data[_metadata_variable_name]["requester_metadata"] = dict(data["metadata"])
         if _metadata_variable_name == "litellm_metadata":
             data[_metadata_variable_name].update(
                 _promoted_trace_control_fields(

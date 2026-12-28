@@ -37,6 +37,7 @@ import hashlib
 import json
 import subprocess
 import sys
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +61,7 @@ PACKAGE_METADATA_FILES: Final[frozenset[str]] = frozenset(
         "credentials.txt",
         "required-objects.txt",
         "expected-images.txt",
+        "release-created.txt",
     }
 )
 
@@ -91,6 +93,8 @@ CAPTURED: Final[tuple[tuple[str, str, str], ...]] = (
     ("service", "rustfs", "adeo-litellm"),
     ("statefulset", "litellm-redis", "redis"),
     ("service", "litellm-redis", "redis"),
+    ("configmap", "litellm-redis-config", "redis"),
+    ("cluster", "adeo-litellm-postgres", "adeo-litellm"),
     ("ingress", "litellm-proxy", "adeo-litellm"),
     ("ingress", "litellm-mcp-tunnel", "adeo-litellm"),
     ("servicemonitor", "litellm-proxy-service-monitor", "adeo-litellm"),
@@ -120,6 +124,7 @@ CREDENTIAL_SETS: Final[tuple[CredentialSpec, ...]] = (
     CredentialSpec("litellm-salt-key", "adeo-litellm", ("salt-key",)),
     CredentialSpec("litellm-db-credentials", "adeo-litellm", ("DATABASE_URL",)),
     CredentialSpec("litellm-redis-password", "adeo-litellm", ("password",)),
+    CredentialSpec("litellm-redis-password", "redis", ("password",)),
     CredentialSpec("litellm-rustfs-credentials", "adeo-litellm", ("access-key", "secret-key")),
     CredentialSpec("litellm-mcp-source-broker", "adeo-litellm", ("pepper", "service-token")),
 )
@@ -135,6 +140,8 @@ WORKLOAD_IMAGES: Final[tuple[tuple[str, str, tuple[str, ...]], ...]] = (
     ("statefulset", "litellm-redis", ("redis",)),
 )
 
+# Annotations that carry server noise, last-applied payloads or operator runtime
+# state. Everything under these prefixes is dropped before a object is written.
 _DROP_ANNOTATIONS: Final = frozenset(
     {
         "kubectl.kubernetes.io/last-applied-configuration",
@@ -142,6 +149,47 @@ _DROP_ANNOTATIONS: Final = frozenset(
         "kubectl.kubernetes.io/restartedAt",
     }
 )
+_DROP_ANNOTATION_PREFIXES: Final = frozenset(
+    {
+        "kubectl.kubernetes.io/",
+        "deployment.kubernetes.io/",
+        "cnpg.io/",
+        "postgresql.cnpg.io/",
+    }
+)
+
+# Redis objects this release creates after the pre-release capture. They are not
+# apply inputs and the restore never creates or deletes them: rollback restores
+# the captured old config and old litellm-redis endpoint, leaving these objects
+# for optional explicit cleanup. Kept in one place so generator, package metadata
+# and docs agree on the exact names.
+RELEASE_CREATED_REDIS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("configmap", "litellm-redis-cache-config", "redis"),
+    ("statefulset", "litellm-redis-cache", "redis"),
+    ("service", "litellm-redis-cache", "redis"),
+    ("configmap", "litellm-redis-coordination-config", "redis"),
+    ("statefulset", "litellm-redis-coordination", "redis"),
+    ("service", "litellm-redis-coordination", "redis"),
+)
+
+_PLURAL_TO_KIND: Final = {
+    "deployment": "Deployment",
+    "service": "Service",
+    "poddisruptionbudget": "PodDisruptionBudget",
+    "configmap": "ConfigMap",
+    "secret": "Secret",
+    "statefulset": "StatefulSet",
+    "ingress": "Ingress",
+    "networkpolicy": "NetworkPolicy",
+    "servicemonitor": "ServiceMonitor",
+    "serviceaccount": "ServiceAccount",
+    "role": "Role",
+    "rolebinding": "RoleBinding",
+    "cronjob": "CronJob",
+    "persistentvolumeclaim": "PersistentVolumeClaim",
+    "job": "Job",
+    "cluster": "Cluster",
+}
 
 _KIND_TO_FILE: Final = {
     "Deployment": "deployment",
@@ -159,7 +207,63 @@ _KIND_TO_FILE: Final = {
     "CronJob": "cronjob",
     "PersistentVolumeClaim": "pvc",
     "Job": "job",
+    "Cluster": "cluster",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseCreatedObject:
+    """A Redis object created by the release after the pre-release capture."""
+
+    kind: str
+    name: str
+    namespace: str
+    present_at_capture: bool = False
+
+    def line(self) -> str:
+        return f"{self.kind}|{self.name}|{self.namespace}"
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "namespace": self.namespace,
+            "present_at_capture": self.present_at_capture,
+        }
+
+
+def release_created_objects(
+    present_at_capture: frozenset[tuple[str, str, str]] = frozenset(),
+) -> tuple[ReleaseCreatedObject, ...]:
+    return tuple(
+        ReleaseCreatedObject(
+            _PLURAL_TO_KIND[plural],
+            name,
+            namespace,
+            (plural, name, namespace) in present_at_capture,
+        )
+        for plural, name, namespace in RELEASE_CREATED_REDIS
+    )
+
+
+def _release_created_lines(objects: tuple[ReleaseCreatedObject, ...]) -> str:
+    return "".join(obj.line() + "\n" for obj in objects)
+
+
+def _release_created_from_manifest(previous: dict[str, object]) -> tuple[ReleaseCreatedObject, ...]:
+    raw = previous.get("release_created_post_release")
+    if not isinstance(raw, list):
+        return release_created_objects()
+    return tuple(
+        ReleaseCreatedObject(
+            str(entry.get("kind", "")),
+            str(entry.get("name", "")),
+            str(entry.get("namespace", "")),
+            bool(entry.get("present_at_capture", False)),
+        )
+        for entry in raw
+        if isinstance(entry, dict)
+    )
 
 
 class Runner(Protocol):
@@ -182,24 +286,43 @@ def kubectl_runner(kubeconfig: Path) -> Runner:
     return run
 
 
+def _is_dropped_annotation(key: str) -> bool:
+    return key in _DROP_ANNOTATIONS or any(key.startswith(prefix) for prefix in _DROP_ANNOTATION_PREFIXES)
+
+
 def _sanitize(doc: dict, *, credential_stub: bool) -> dict:
     """Strip server noise, runtime state and secret material from one object."""
 
-    meta: Final = doc.get("metadata", {})
-    for field in ("managedFields", "status", "generation", "resourceVersion", "uid", "creationTimestamp", "selfLink"):
-        meta.pop(field, None)
-    annotations: Final = meta.get("annotations") or {}
-    for key in _DROP_ANNOTATIONS:
-        annotations.pop(key, None)
-    if not annotations:
-        meta.pop("annotations", None)
-    doc.pop("status", None)
+    sanitized: Final = deepcopy(doc)
+    meta = sanitized.get("metadata")
+    if isinstance(meta, dict):
+        for field in (
+            "managedFields",
+            "status",
+            "generation",
+            "resourceVersion",
+            "uid",
+            "creationTimestamp",
+            "selfLink",
+            "deletionTimestamp",
+        ):
+            meta.pop(field, None)
+        annotations = meta.get("annotations")
+        if isinstance(annotations, dict):
+            kept_annotations: Final = {
+                key: value for key, value in annotations.items() if not _is_dropped_annotation(str(key))
+            }
+            if kept_annotations:
+                meta["annotations"] = kept_annotations
+            else:
+                meta.pop("annotations", None)
+    sanitized.pop("status", None)
 
-    if credential_stub and doc.get("kind") == "Secret":
-        doc.pop("data", None)
-        doc.pop("stringData", None)
+    if credential_stub and sanitized.get("kind") == "Secret":
+        sanitized.pop("data", None)
+        sanitized.pop("stringData", None)
 
-    return doc
+    return sanitized
 
 
 def _emit_yaml(docs: list[dict]) -> str:
@@ -264,10 +387,6 @@ def credential_requirements() -> tuple[dict, ...]:
         {"name": spec.name, "namespace": spec.namespace, "required_keys": list(spec.required_keys)}
         for spec in CREDENTIAL_SETS
     )
-
-
-def _credential_names() -> frozenset[str]:
-    return frozenset(spec.name for spec in CREDENTIAL_SETS)
 
 
 def load_package(directory: Path) -> tuple[tuple[str, dict], ...]:
@@ -434,6 +553,26 @@ wait_rollouts() {{
   kubectl -n "$namespace" rollout status deployment/oicm-discovery-controller --timeout=600s || fail "controller rollout did not complete"
   kubectl -n "$namespace" rollout status deployment/litellm-mcp-broker --timeout=600s || fail "broker rollout did not complete"
   kubectl -n "$namespace" rollout status statefulset/rustfs --timeout=600s || fail "rustfs rollout did not complete"
+  kubectl -n redis rollout status statefulset/litellm-redis --timeout=600s || fail "redis rollout did not complete"
+}}
+
+wait_postgres() {{
+  kubectl -n "$namespace" wait --for=condition=Ready cluster/adeo-litellm-postgres --timeout=600s \
+    || fail "CNPG cluster adeo-litellm-postgres did not become Ready"
+}}
+
+report_release_created() {{
+  # Read-only: list release-created Redis objects that survive this restore.
+  # Nothing is deleted or pruned; cleanup is a separate operator decision.
+  local file="$here/release-created.txt"
+  [ -f "$file" ] || return 0
+  local kind name ns rest
+  while IFS='|' read -r kind name ns rest || [ -n "$kind" ]; do
+    [ -n "$kind" ] || continue
+    if kubectl -n "$ns" get "$kind" "$name" >/dev/null 2>&1; then
+      echo "   release-created $kind/$name (ns $ns) remains untouched; optional explicit cleanup only"
+    fi
+  done < "$file"
 }}
 
 check_ready_pods() {{
@@ -517,10 +656,14 @@ apply_package
 
 echo "== 8. verification =="
 wait_rollouts
+wait_postgres
 check_ready_pods
 verify_images
 check_pgbouncer
 check_health
+
+echo "== 9. release-created Redis objects =="
+report_release_created
 
 echo "rollback complete: {package_name}"
 '''
@@ -528,9 +671,9 @@ echo "rollback complete: {package_name}"
 
 README_TEMPLATE: Final = """# Production rollback package: {date}
 
-Captured read-only from the running production cluster at {timestamp}, before
-the {release} gateway rollout. Generated by
-`scripts/generate_rollback_package.py` from the sanitized captured resources.
+Captured read-only from the running production cluster at {timestamp} for the
+{release} baseline. Generated by `scripts/generate_rollback_package.py` from the
+sanitized captured resources.
 
 This package restores the healthy **{baseline}** configuration. It is a
 configuration restore, not a data restore and not a schema change.
@@ -556,7 +699,7 @@ images; they are selected by container name, never by container order.
 `apply-inputs.txt` is the exact reviewed apply set. Every dry-run, diff and
 apply in `rollback.sh` reads that file, so `README.md`, `manifest.json`,
 `SHA256SUMS`, `rollback.sh`, `credentials.txt`, `required-objects.txt`,
-`expected-images.txt` and `{audit_dir}/` can never be submitted to kubectl as
+`expected-images.txt`, `release-created.txt` and `{audit_dir}/` can never be submitted to kubectl as
 an object. A previous version passed the package directory and its YAML files
 together, which fed `manifest.json` to kubectl as an object and failed with
 "apiVersion not set, kind not set".
@@ -564,6 +707,25 @@ together, which fed `manifest.json` to kubectl as an object and failed with
 | File | Object |
 |---|---|
 {per_file}
+
+The captured set includes the Redis `litellm-redis-config` ConfigMap in
+`redis` and the sanitized CNPG `Cluster adeo-litellm-postgres` spec. The CNPG
+document carries no status, managedFields, runtime annotations or credential
+Secret data; it restores configuration/spec only, never database data.
+
+## Release-created Redis objects
+
+The release creates these dedicated cache and coordination Redis objects after
+the pre-release capture. They are absent from this package and are **not** apply
+inputs:
+
+| Kind | Name | Namespace |
+|---|---|---|
+{release_created_rows}
+
+Rollback restores the captured old Redis config and the old `litellm-redis`
+endpoint. These release-created objects are left untouched for optional explicit
+cleanup; `rollback.sh` never deletes or prunes them.
 
 ## Credentials are preserve-only
 
@@ -581,7 +743,7 @@ presence does not mean any credential is restored.
 
 ## Deliberate exclusions
 
-- CNPG-generated Secrets and the Postgres cluster (operator-owned)
+- CNPG-generated Secrets (operator-owned; preserve-only) and database contents
 - Redis/RustFS/PVC contents, database contents and completed Jobs (data, not configuration)
 - The RustFS bootstrap Job (digest-pinned, in its own overlay; creating it is a
   separate operator decision, never a restore side effect)
@@ -602,10 +764,12 @@ bash deploy/rollback/{package_name}/rollback.sh
 The script aborts, nonzero, on a wrong context, a missing credential key, a
 modified package file, an absent required object, a failed server-side dry-run,
 or a diff status other than 0 or 1. After applying the reviewed list it waits on
-each rollout, requires the full ready replica count, compares every workload
-container image by name, checks one PgBouncer per gateway pod and checks public
-liveness plus authorized `/v1/models`. It prints `rollback complete` only after
-all of that succeeds.
+each rollout, waits for the CNPG cluster to report Ready, requires the full ready
+replica count, compares every workload container image by name, checks one
+PgBouncer per gateway pod and checks public liveness plus authorized
+`/v1/models`. It then reports any remaining release-created Redis objects for
+optional explicit cleanup. It prints `rollback complete` only after all of that
+succeeds.
 
 ## Migration and data limitations
 
@@ -618,6 +782,13 @@ checks above.
 """
 
 
+def image_tag(image: str) -> str:
+    """The tag portion of a pinned image reference, without registry or digest."""
+
+    without_digest: Final = image.split("@", 1)[0]
+    return without_digest.rsplit(":", 1)[-1] if ":" in without_digest else without_digest
+
+
 def _render_readme(
     *,
     package_name: str,
@@ -626,18 +797,23 @@ def _render_readme(
     release: str,
     images: dict[tuple[str, str], str],
     per_file: list[str],
+    release_created: tuple[ReleaseCreatedObject, ...],
 ) -> str:
+    gateway_image: Final = images.get(("litellm-proxy", "litellm"), "not captured")
     return README_TEMPLATE.format(
         date=captured_at[:10],
         timestamp=captured_at,
         release=release,
-        baseline="v1.108.5",
+        baseline=image_tag(gateway_image) if gateway_image != "not captured" else "unknown",
         expected_context=EXPECTED_CONTEXT,
-        gateway_image=images.get(("litellm-proxy", "litellm"), "not captured"),
+        gateway_image=gateway_image,
         controller_image=images.get(("oicm-discovery-controller", "controller"), "not captured"),
         broker_image=images.get(("litellm-mcp-broker", "broker"), "not captured"),
         sidecar_image=images.get(("litellm-mcp-broker", "source-link"), "not captured"),
         per_file="\n".join(per_file),
+        release_created_rows="\n".join(
+            f"| {obj.kind} | `{obj.name}` | `{obj.namespace}` |" for obj in release_created
+        ),
         audit_dir=AUDIT_STUBS_DIRNAME,
         package_name=package_name,
         source_commit=source_commit,
@@ -698,13 +874,16 @@ def _manifest(
     release: str,
     docs: tuple[tuple[str, dict], ...],
     directory: Path,
+    release_created: tuple[ReleaseCreatedObject, ...],
 ) -> dict:
     images: Final = _images_by_workload(docs)
+    gateway_image: Final = images.get(("litellm-proxy", "litellm"), "")
     return {
         "package": package_name,
         "captured_at_utc": captured_at,
         "source_commit": source_commit,
         "release_preceding": release,
+        "baseline_gateway_tag": image_tag(gateway_image) if gateway_image else "unknown",
         "expected_context": EXPECTED_CONTEXT,
         "images_by_workload": {
             workload: {container: images.get((workload, container)) for container in containers}
@@ -712,6 +891,7 @@ def _manifest(
         },
         "apply_inputs": [p.name for p in apply_inputs(directory)],
         "credentials_preserve_only": list(credential_requirements()),
+        "release_created_post_release": [obj.as_dict() for obj in release_created],
         "audit_stubs_dir": AUDIT_STUBS_DIRNAME,
         "note": "credentials are preserve-only; package metadata is never an apply input",
     }
@@ -724,6 +904,7 @@ def _write_generated_files(
     captured_at: str,
     source_commit: str,
     release: str,
+    release_created: tuple[ReleaseCreatedObject, ...],
 ) -> None:
     """Write every generated (non-captured) file of a package."""
 
@@ -731,6 +912,7 @@ def _write_generated_files(
     (directory / "credentials.txt").write_text(_credentials_lines())
     (directory / "required-objects.txt").write_text(_required_objects_lines(docs))
     (directory / "expected-images.txt").write_text(_expected_images_lines(docs))
+    (directory / "release-created.txt").write_text(_release_created_lines(release_created))
 
     script: Final = directory / "rollback.sh"
     script.write_text(_restore_script(directory.name, release=release))
@@ -748,6 +930,7 @@ def _write_generated_files(
             release=release,
             images=_images_by_workload(docs),
             per_file=per_file,
+            release_created=release_created,
         )
     )
     (directory / "manifest.json").write_text(
@@ -759,6 +942,7 @@ def _write_generated_files(
                 release=release,
                 docs=docs,
                 directory=directory,
+                release_created=release_created,
             ),
             indent=2,
         )
@@ -798,6 +982,7 @@ def rebuild(directory: Path) -> int:
         captured_at=previous.get("captured_at_utc", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
         source_commit=previous.get("source_commit", "unknown"),
         release=previous.get("release_preceding", "unknown"),
+        release_created=_release_created_from_manifest(previous),
     )
 
     images: Final = _images_by_workload(docs)
@@ -823,8 +1008,18 @@ def _group_name(plural: str) -> str:
         "rolebinding": "rolebindings.rbac.authorization.k8s.io",
         "networkpolicy": "networkpolicies.networking.k8s.io",
         "ingress": "ingresses.networking.k8s.io",
+        "cluster": "clusters.postgresql.cnpg.io",
     }
     return mapping.get(plural, plural)
+
+
+def _stub_filename(spec: CredentialSpec) -> str:
+    return f"secret_{spec.namespace}_{spec.name}.yaml"
+
+
+def _resource_exists(runner: Runner, plural: str, name: str, namespace: str) -> bool:
+    raw: Final = runner(("-n", namespace, "get", _group_name(plural), name, "--ignore-not-found", "-o", "name"))
+    return bool(raw.strip())
 
 
 def capture(*, output: Path, runner: Runner, release: str, source_commit: str) -> int:
@@ -841,6 +1036,13 @@ def capture(*, output: Path, runner: Runner, release: str, source_commit: str) -
             continue
         captured.append(_sanitize(doc, credential_stub=False))
 
+    release_created_present: Final = frozenset(
+        (plural, name, obj_ns)
+        for plural, name, obj_ns in RELEASE_CREATED_REDIS
+        if _resource_exists(runner, plural, name, obj_ns)
+    )
+    release_created: Final = release_created_objects(release_created_present)
+
     output.mkdir(parents=True)
     for doc in captured:
         (output / object_file_stem(doc)).write_text(_emit_yaml([doc]))
@@ -853,7 +1055,7 @@ def capture(*, output: Path, runner: Runner, release: str, source_commit: str) -
         doc: Final = yaml.safe_load(raw)
         if doc is None:
             continue
-        (stubs_dir / f"secret_{spec.name}.yaml").write_text(_emit_yaml([_sanitize(doc, credential_stub=True)]))
+        (stubs_dir / _stub_filename(spec)).write_text(_emit_yaml([_sanitize(doc, credential_stub=True)]))
         stub_count += 1
 
     _write_generated_files(
@@ -862,11 +1064,21 @@ def capture(*, output: Path, runner: Runner, release: str, source_commit: str) -
         captured_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         source_commit=source_commit,
         release=release,
+        release_created=release_created,
     )
+
+    present_count: Final = sum(1 for obj in release_created if obj.present_at_capture)
+    if present_count:
+        print(
+            f"WARN: {present_count} release-created Redis object(s) already exist live at capture time; "
+            "they are excluded from the pre-release package",
+            file=sys.stderr,
+        )
 
     print(f"package written to {output}")
     print(f"  objects captured: {len(captured)}")
     print(f"  credential stubs: {stub_count} (under {AUDIT_STUBS_DIRNAME}/, never applied)")
+    print(f"  release-created:  {len(release_created)} listed in release-created.txt (never applied or deleted)")
     print(f"  source commit:    {source_commit}")
     return 0
 
@@ -875,7 +1087,7 @@ def main() -> int:
     parser: Final = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path, help="new package directory to create (capture mode)")
     parser.add_argument("--kubeconfig", type=Path, help="kubeconfig for capture mode")
-    parser.add_argument("--release", help="the release this package precedes, e.g. jya0-v1.108.21")
+    parser.add_argument("--release", help="the release label this package is captured for, e.g. jya0-v1.108.33-prod")
     parser.add_argument("--rebuild", type=Path, help="repair an existing package in place from its sanitized files")
     args: Final = parser.parse_args()
 

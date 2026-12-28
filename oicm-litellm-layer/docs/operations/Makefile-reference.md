@@ -313,7 +313,7 @@ Two scripts own the audited release path; both are tested under
 - `scripts/generate_rollback_package.py` cuts a dated production rollback
   package from live state (sanitized: no secret material, no server noise)
   with a guarded restore script that never deletes objects. The canonical
-  package and its runbook are `deploy/rollback/prod-live-20261221/` and
+  package and its runbook are `deploy/rollback/prod-live-20261228/` and
   `docs/operations/runbooks/rollback.md`.
 
 ## Notes

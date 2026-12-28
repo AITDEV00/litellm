@@ -1653,14 +1653,18 @@ def test_log_budget_lookup_failure_rate_limits_repeated_warnings(monkeypatch):
         err = Exception("column 'policies' does not exist in prisma schema")
         _log_budget_lookup_failure(entity, err)
         _log_budget_lookup_failure(entity, err)
+        first_logged_at = auth_checks._budget_lookup_failure_logged_at[entity]
+        assert first_logged_at > 0.0
         assert mock_logger.error.call_count == 1
 
+        stale_at = time.time() - auth_checks._BUDGET_LOOKUP_FAILURE_LOG_INTERVAL - 1
         monkeypatch.setitem(
             auth_checks._budget_lookup_failure_logged_at,
             entity,
-            time.time() - auth_checks._BUDGET_LOOKUP_FAILURE_LOG_INTERVAL - 1,
+            stale_at,
         )
         _log_budget_lookup_failure(entity, err)
+        assert auth_checks._budget_lookup_failure_logged_at[entity] > stale_at
         assert mock_logger.error.call_count == 2
 
 

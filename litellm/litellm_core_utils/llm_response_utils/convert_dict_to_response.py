@@ -127,34 +127,70 @@ def convert_tool_call_to_json_mode(
 # trailing whitespace, so concatenating the matches losslessly reconstructs
 # the original string (including content that starts with whitespace).
 _REPLAY_CONTENT_SLICE_RE: Final = re.compile(r"\s*\S+\s*", re.UNICODE)
+_REPLAY_MAX_FRAMES: Final = 128
+_REPLAY_ABSENT: Final = object()
 
 
 def _split_assembled_content_for_replay(content: str | None) -> list[str]:
     """
     Slice an assembled cached completion's ``content`` into word-shaped pieces
-    for cadence-preserving streaming replay. The split is lossless:
-    ``"".join(_split_assembled_content_for_replay(s)) == s`` for every
-    non-empty ``s``. Returns ``[]`` for ``None`` / empty / all-whitespace
-    content.
+    for cadence-preserving streaming replay, bounded to at most 128 frames. The
+    split is lossless: ``"".join(_split_assembled_content_for_replay(s)) == s``
+    for every non-empty ``s``. Returns ``[]`` for ``None`` / empty /
+    all-whitespace content.
     """
     if not content or content.isspace():
         # isspace() guard: on all-whitespace content the regex backtracks
         # quadratically before returning no matches.
         return []
-    return _REPLAY_CONTENT_SLICE_RE.findall(content)
+    words: Final = _REPLAY_CONTENT_SLICE_RE.findall(content)
+    if len(words) <= _REPLAY_MAX_FRAMES:
+        return words
+    base_size, remainder = divmod(len(words), _REPLAY_MAX_FRAMES)
+    coalesced: list[str] = []  # mutable-ok: building the bounded frame list once
+    offset = 0
+    for frame_index in range(_REPLAY_MAX_FRAMES):
+        size = base_size + (1 if frame_index < remainder else 0)
+        coalesced.append("".join(words[offset : offset + size]))
+        offset += size
+    return coalesced
 
 
-def _clear_later_replay_slice_metadata(choice: StreamingChoices) -> None:
-    # Rebuild the delta as content-only so every accumulate-able field (role,
-    # tool_calls, reasoning_content, thinking_blocks, audio, images,
-    # annotations, ...) is dropped on later slices instead of an enumerated
-    # subset; repeating any of them makes downstream handlers that accumulate
-    # streamed deltas collect it once per slice, and a field added to Delta
-    # later can't silently re-introduce the duplication.
-    choice.delta = Delta(content=choice.delta.content)
-    choice.logprobs = None
-    if hasattr(choice, "enhancements"):
-        del choice.enhancements
+def _replay_slice_chunk(
+    template: ModelResponseStream,
+    piece: str,
+    *,
+    first_slice: bool,
+    finish_reason: str | None,
+    usage: Usage | None,
+) -> ModelResponseStream:
+    template_choice: Final = template.choices[0]
+    delta: Final = template_choice.delta.model_copy(update={"content": piece}) if first_slice else Delta(content=piece)
+    logprobs: Final = template_choice.logprobs if first_slice else None
+    enhancements: Final = (
+        cast(object, getattr(template_choice, "enhancements"))  # noqa: B009  # cast-ok: optional extra field
+        if first_slice and hasattr(template_choice, "enhancements")
+        else None
+    )
+    slice_chunk: Final = ModelResponseStream(
+        id=template.id,
+        created=template.created,
+        model=template.model,
+        object=template.object,
+        system_fingerprint=template.system_fingerprint,
+        choices=[
+            StreamingChoices(
+                finish_reason=finish_reason,
+                index=template_choice.index,
+                delta=delta,
+                logprobs=logprobs,
+                enhancements=enhancements,
+            )
+        ],
+    )
+    if usage is not None:
+        setattr(slice_chunk, "usage", usage)  # noqa: B010  # optional final-chunk usage field
+    return slice_chunk
 
 
 def _first_replay_delta(
@@ -286,14 +322,13 @@ async def convert_to_streaming_response_async(
     original_finish_reason: Final = model_response_object.choices[0].finish_reason
     last_idx: Final = len(slices) - 1
     for i, piece in enumerate(slices):
-        slice_chunk = model_response_object.model_copy(deep=True)
-        slice_chunk.choices[0].delta.content = piece
-        if i > 0:
-            _clear_later_replay_slice_metadata(slice_chunk.choices[0])
-        slice_chunk.choices[0].finish_reason = original_finish_reason if i == last_idx else None
-        if i == last_idx and original_usage is not None:
-            setattr(slice_chunk, "usage", original_usage)
-        yield slice_chunk
+        yield _replay_slice_chunk(
+            model_response_object,
+            piece,
+            first_slice=i == 0,
+            finish_reason=original_finish_reason if i == last_idx else None,
+            usage=original_usage if i == last_idx else None,
+        )
         await asyncio.sleep(0)
 
 
@@ -367,14 +402,13 @@ def convert_to_streaming_response(
     original_finish_reason: Final = model_response_object.choices[0].finish_reason
     last_idx: Final = len(slices) - 1
     for i, piece in enumerate(slices):
-        slice_chunk = model_response_object.model_copy(deep=True)
-        slice_chunk.choices[0].delta.content = piece
-        if i > 0:
-            _clear_later_replay_slice_metadata(slice_chunk.choices[0])
-        slice_chunk.choices[0].finish_reason = original_finish_reason if i == last_idx else None
-        if i == last_idx and original_usage is not None:
-            setattr(slice_chunk, "usage", original_usage)
-        yield slice_chunk
+        yield _replay_slice_chunk(
+            model_response_object,
+            piece,
+            first_slice=i == 0,
+            finish_reason=original_finish_reason if i == last_idx else None,
+            usage=original_usage if i == last_idx else None,
+        )
 
 
 from collections import defaultdict

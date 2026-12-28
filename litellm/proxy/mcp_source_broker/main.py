@@ -8,18 +8,31 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
 import uvicorn
 from prisma import Prisma
 
+from litellm.proxy.db.db_url_settings import DatabaseURLSettings, apply_connection_limit
 from litellm.proxy.mcp_source_broker.keys import Keys
 from litellm.proxy.mcp_source_broker.store import Database, SourceStore
 
+MCP_SOURCE_BROKER_DATABASE_CONNECTION_LIMIT: Final = 4
+
+
+def configure_broker_database_url() -> str:
+    """Assemble the broker's DATABASE_URL with an explicit Prisma connection limit.
+
+    Uses the same `DatabaseURLSettings` path as the gateway and collector, so
+    token auth or discrete `DATABASE_*` fields are preserved, then appends
+    `connection_limit=4` without clobbering a pinned value.
+    """
+    DatabaseURLSettings.from_env().apply_to_env()
+    url: Final = os.environ.get("DATABASE_URL")
+    if url is None:
+        raise RuntimeError("database environment is not configured")
+    limited: Final = apply_connection_limit(url, MCP_SOURCE_BROKER_DATABASE_CONNECTION_LIMIT)
+    os.environ["DATABASE_URL"] = limited
+    return limited
+
 
 async def serve() -> None:
-    if not os.environ.get("DATABASE_URL"):
-        from litellm.proxy.utils import construct_database_url_from_env_vars
-
-        url: Final = construct_database_url_from_env_vars()
-        if url is None:
-            raise RuntimeError("database environment is not configured")
-        os.environ["DATABASE_URL"] = url
+    configure_broker_database_url()
     db: Final = Prisma()
     await db.connect()
     store: Final = SourceStore(
