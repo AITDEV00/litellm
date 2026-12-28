@@ -151,12 +151,14 @@ digest>`. The bare branch tag names the local build and is never pushed, so a
 dev rebuild cannot overwrite bytes prod names. (`litellm-src-deploy-prod` does
 not re-pin; run the pin first, or use the release composite that chains them.)
 
-Current state: the prod overlay pins the prepared
+Current state: the prod overlay pins the
 `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
-image and has not been rolled out. Live prod still runs
-`litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`.
-Dev runs the mutable `litellm-src:jya0-v1.108.34-dev` tag with 1 replica and 8
-workers.
+image, and live prod runs that digest after the 2026-12-28 rollout. The
+canonical rollback package restores
+`litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`
+if needed.
+Dev runs the mutable `litellm-src:jya0-v1.108.34-dev` tag with 8 workers and is
+scaled to 0 replicas after the prod rollout prerequisite.
 
 Historical note (2026-11-03): both gateways then ran
 `litellm-src:jya0-v1.106.6` at digest `sha256:c12a86ab…`, which predated the

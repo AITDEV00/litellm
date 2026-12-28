@@ -70,9 +70,10 @@ baseline gateway, controller, broker and sidecar at their exact running digests,
 plus every supporting object a gateway release can change, including the Redis
 `litellm-redis-config` ConfigMap and the sanitized CNPG
 `Cluster adeo-litellm-postgres` spec. This is a configuration restore, not a data
-or fresh-cluster restoration. The prepared prod overlay pins the
-`litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
-gateway image, but no prod rollout has happened yet.
+or fresh-cluster restoration. The prod overlay pins
+`litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`,
+which live prod runs after the approved 2026-12-28 rollout. The rollback package
+restores the captured `jya0-v1.108.33-prod` baseline if needed.
 
 The apply set is `apply-inputs.txt`: 30 non-Secret objects. `manifest.json`,
 `README.md`, `SHA256SUMS`, `rollback.sh`, `release-created.txt` and the other
@@ -109,12 +110,12 @@ Stateful rollback caveats:
   deleted or pruned automatically.
 - The CNPG `Cluster` capture restores config/spec only, never data. Applying it
   makes CNPG reconcile the cluster, and a postmaster-context or static parameter
-  change such as `max_connections` can restart the Postgres primary. The live
-  cluster reports `max_connections: "200"` while the committed manifest says
-  `"500"`; 200 is insufficient for the six-pod connection budget (199 base
-  demand against 197 usable), so the release is blocked until the planned 500
-  restart window or measured preflight proves adequate headroom. The package
-  captures the live 200 baseline. PVC expansion cannot
+  change such as `max_connections` can restart the Postgres primary. The package
+  captures the pre-rollout `max_connections: "200"` baseline; the 2026-12-28
+  rollout applied the committed `"500"` value and the live cluster now reports
+  `max_connections=500`. Rollback restores the captured 200 baseline (which is
+  insufficient for the six-pod connection budget) and restarts the primary, so
+  schedule rollback accordingly. PVC expansion cannot
   be shrunk by a later apply; use the Postgres recovery runbook for data rebuilds.
 - Restoring configuration does not undo Prisma migrations. Compare the newest
   `_prisma_migrations` row with the package capture timestamp and verify the
@@ -163,8 +164,8 @@ For a read-only prod preflight, run
 approval), then `kubectl kustomize deploy/overlays/prod | kubectl apply
 --dry-run=server -f -` and `kubectl diff -k deploy/overlays/prod` (exit 1 means
 a diff was found). Also check live Postgres `max_connections`: it must be at
-least 500 before the six-pod rollout, because live 200 is insufficient for the
-199-connection base budget until the planned restart window:
+least 500 for the six-pod rollout, because 200 is insufficient for the
+199-connection base budget. The 2026-12-28 rollout brought live prod to 500:
 
 ```bash
 kubectl -n adeo-litellm get cluster adeo-litellm-postgres \

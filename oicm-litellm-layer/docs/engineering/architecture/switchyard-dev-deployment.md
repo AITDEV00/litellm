@@ -307,7 +307,7 @@ gateway pods, and the same dev-validated image pinned by digest.
 | Registration | one zero-priced `adeo/auto` row at `switchyard-prod.adeo-litellm.svc.cluster.local:8800/v1`, `openai_like` deployment |
 | Hook | `litellm_hooks.switchyard_forward_auth.switchyard_forward_auth` registered in `deploy/overlays/prod/gateway/config.yaml` (dev carried it first; prod followed after dev validation) |
 
-The gateway image row records the 2026-12-02 prod rollout and is kept as a dated observation. The current prod gateway image is pinned in `deploy/overlays/prod/gateway/deployment.yaml` (`jya0-v1.108.34-prod`; live is still on `jya0-v1.108.33-prod` pending rollout approval)
+The gateway image row records the 2026-12-02 prod rollout and is kept as a dated observation. The current prod gateway image is pinned in `deploy/overlays/prod/gateway/deployment.yaml` (`jya0-v1.108.34-prod`; live prod runs that digest after the 2026-12-28 rollout)
 
 Prod lifecycle targets mirror dev:
 

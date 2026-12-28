@@ -428,7 +428,7 @@ This is the operational inventory. It records what is serving, which code the se
 
 ### 12.1 Branch and deployment state
 
-This table is the 2026-12-23 snapshot and its dated rows are kept as read. Since then the prod overlay pins `litellm-src:jya0-v1.108.34-prod` while live prod remains on `jya0-v1.108.33-prod` until rollout approval, and dev runs on the `jya0-v1.108.34-dev` tag. Current manifests and the live Deployment are authoritative
+This table is the 2026-12-23 snapshot and its dated rows are kept as read. Since then the prod overlay pins `litellm-src:jya0-v1.108.34-prod` and live prod runs that digest after the 2026-12-28 rollout; dev runs on the `jya0-v1.108.34-dev` tag and is scaled to 0 replicas. Current manifests and the live Deployment are authoritative
 
 | Item | State | Evidence |
 | --- | --- | --- |

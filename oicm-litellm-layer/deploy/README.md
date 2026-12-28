@@ -1,9 +1,9 @@
 # Deploy folder: what is here, and the state it describes
 
 State described by these manifests: the 2026-12-21 baseline (broker, sidecar,
-controller) plus the jya0-v1.108.34 gateway prepared for prod. The dev cluster
-runs its dev-channel image; live prod still runs the jya0-v1.108.33-prod digest
-until the prepared rollout is approved. This file records what the manifests say,
+controller) plus the jya0-v1.108.34 gateway rolled out to prod on 2026-12-28.
+Live prod runs the pinned jya0-v1.108.34-prod digest with six ready pods, and
+dev is scaled to 0 after serving as the pre-rollout proof environment. This file records what the manifests say,
 how they are applied, and the parts that are not obvious from reading them.
 When live and these files disagree, live wins and one of them is wrong; find out
 which before changing anything.
@@ -76,16 +76,16 @@ kubectl diff -k deploy/overlays/prod   # exit 1 means a diff was found
 LIVE_MAX=$(kubectl -n adeo-litellm get cluster adeo-litellm-postgres \
   -o jsonpath='{.spec.postgresql.parameters.max_connections}')
 test "$LIVE_MAX" -ge 500 || {
-  echo "blocked: live Postgres max_connections=$LIVE_MAX; 200 is insufficient for the six-pod budget until the 500 restart window"
+  echo "blocked: live Postgres max_connections=$LIVE_MAX; the six-pod budget requires at least 500"
   exit 1
 }
 ```
 
-Live `max_connections: 200` is insufficient for the production connection
+A `max_connections: 200` cluster is insufficient for the production connection
 budget: the six-pod base demand is 199 upstream connections against 197 usable
-(200 minus 3 superuser reserve), so a rollout must wait for the planned
-`max_connections: 500` restart and backup window or measured headroom rather
-than treating 200 as acceptable.
+(200 minus 3 superuser reserve). Live prod reports 500 after the 2026-12-28
+restart; keep this preflight guard so the overlay cannot be applied on an
+underprovisioned cluster, including after a rollback restores the 200 baseline.
 
 The dev guard allows dev applies without the prod approval variables
 (`--check-apply-guard dev` exits 0).
@@ -208,8 +208,8 @@ Prisma pool to loopback PgBouncer at 6, or 48 client connections per eight-worke
 pod. PgBouncer's `max_db_connections=20` caps upstream connections to Postgres at
 20 per pod, so 6 pods use at most 120. The base demand is 199 upstream
 connections (120 PgBouncer plus broker 4, non-gateway reserve 25, and failover
-reserve 50) against 497 usable under `max_connections 500`; live `200` leaves
-only 197 usable and is therefore insufficient until the 500 window.
+reserve 50) against 497 usable under `max_connections 500`; the pre-rollout live
+`200` left only 197 usable, and the 2026-12-28 restart brought live to 500.
 
 | Capacity item | Value |
 |---|---|
@@ -224,20 +224,19 @@ only 197 usable and is therefore insufficient until the 500 window.
 | Prisma pool per worker | 6 |
 | PgBouncer upstream connections per pod | 20 |
 | Postgres `max_connections` (manifest) | 500 |
-| Postgres `max_connections` (live prod) | 200, insufficient until the 500 restart window |
+| Postgres `max_connections` (live prod) | 500 after the 2026-12-28 restart |
 
 Each pod also runs the collector sidecar at request 500m / 1Gi, limit 1 / 2Gi.
 The production image, replica count, Redis config, and Postgres static parameter
-change require the guarded prod rollout and the user's explicit approval before
-they reach the cluster.
+changes were applied through the guarded prod rollout on 2026-12-28; future
+changes still require explicit approval before they reach the cluster.
 
-Scheduling check (2026-12-28): `adeo-gpu-03` has 184000m CPU allocatable and
-141285m requested, including the dev pod at 8500m. Replacing the six old prod
-gateway pods (6000m combined) with six new pods (51000m across `litellm` and the
-collector) puts requests at 186285m if the dev pod stays, so the last prod pod
-would remain Pending. Scale the dev deployment to zero, or free at least 2285m
-of CPU requests on the node, before the prod rollout. Without dev the six new
-pods total 177785m request.
+Scheduling result (2026-12-28): `adeo-gpu-03` has 184000m CPU allocatable. Before
+rollout it requested 141285m including the dev pod at 8500m; replacing the six
+old prod gateway pods (6000m combined) with six new pods (51000m across `litellm`
+and the collector) would have reached 186285m if dev stayed, so dev was scaled
+to zero. After rollout, node CPU requests are 177785m of 184000m allocatable
+(96%) with six Ready prod pods.
 
 For 4000 concurrent image requests, the six-pod gateway has 15360 in-flight
 admission slots, which covers 4000 client connections; the single-replica dev
@@ -290,15 +289,14 @@ whatever image it already had. That has happened: the controller ran stale for
 weeks because nobody applied its file.
 
 The dedicated cache and coordination Redis objects must exist before the prod
-gateway overlay is applied, because the prepared gateway config points
-`cache_params` and `coordination_redis` at those Services. Run the read-only
-server-side dry-run on each standalone file during preflight, then apply
+gateway overlay is applied, because the gateway config points `cache_params`
+and `coordination_redis` at those Services. Run the read-only server-side
+dry-run on each standalone file during preflight, then apply
 `deploy/prod/litellm-redis-cache.yaml`, `deploy/prod/litellm-redis-coordination.yaml`,
 and finally the gateway overlay. The legacy `litellm-redis` stays untouched as
-the rollback target. The Postgres `max_connections: 500` change is a separate
-planned restart-and-backup window; live `200` is insufficient for the six-pod
-connection budget and blocks rollout until that window runs or measured
-preflight proves adequate headroom.
+the rollback target. The 2026-12-28 rollout applied those Redis manifests, the
+Postgres cluster with `max_connections: 500`, and the gateway overlay plus
+ServiceMonitor; live Postgres now reports 500.
 
 ## Image pins
 
@@ -314,10 +312,11 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
 | mc | `minio/mc` | `sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd` |
 
-The prod overlay pins the prepared `jya0-v1.108.34-prod` gateway image above; it
-has not been rolled out. Live prod still runs
+The prod overlay pins the `jya0-v1.108.34-prod` gateway image above, and live
+prod runs that digest after the 2026-12-28 rollout. The canonical rollback
+package restores the prior
 `litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`
-until the rollout is explicitly approved.
+baseline if needed.
 
 The base gateway deployment names the mutable dev channel tag `litellm-src:jya0-v1.108.34-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild

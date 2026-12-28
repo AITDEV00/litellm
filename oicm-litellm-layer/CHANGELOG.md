@@ -7,20 +7,20 @@ reverse chronological order (newest first).
 
 ## 2026-12-28
 
-### Gateway 10k concurrency hardening and prod rollout preparation (not applied)
+### Gateway 10k concurrency hardening and prod rollout (applied 2026-12-28)
 
 - Added request-body streaming and bounded replay, streaming response-cache optimizations, connection-pool and admission control tuning, and overload hardening for 10k concurrent gateway requests.
 - Kept router fallback streaming chunks lazy, bounded Anthropic stream-cache buffering at `max_response_bytes`, added reiterable JSON request bodies for retry-safe streaming calls, aligned Lua demand mirroring and disconnect billing, and restored cache-key parity for nested custom values.
 - Prepared 6 gateway replicas on `adeo-gpu-03`, 8 Granian workers per pod, admission `320/64/2.0s`, Granian backlog 4096 / backpressure 512, cache streaming enabled with `max_response_bytes: 65536`, cache pool 256, and coordination pool 128.
-- Added dedicated prod `litellm-redis-cache` and `litellm-redis-coordination` StatefulSets/Services (`maxclients 65536` / `32768`), with the legacy `litellm-redis` kept as the rollback target; Postgres manifest tuning sets `max_connections 500`, `shared_buffers 4GB`, and `effective_cache_size 12GB` (live prod still reports 200 pending a restart window).
+- Added dedicated prod `litellm-redis-cache` and `litellm-redis-coordination` StatefulSets/Services (`maxclients 65536` / `32768`), with the legacy `litellm-redis` kept as the rollback target; Postgres tuning sets `max_connections 500`, `shared_buffers 4GB`, and `effective_cache_size 12GB`, and the applied cluster now reports `max_connections=500`.
 - Removed the `model_max_parallel_requests` 64-entry cap from base, dev, and prod config; limiter support remains available for deliberate future caps.
 - Fixed the rollback `diff_review` helper to write outside a read-only package, refreshed rollback checksums, and updated deployment, incident, performance, MCP, structure, datasource, config, and README references for the current fleet and Redis split.
 - Landed the Wave 4 hot-path, streaming-memory, session/Redis/telemetry, and deployment-observability changes in commit `0e1003fb36f`: incremental request/SSE processing, finite TPM/RPM gating, bounded logging and cache serialization, stable Redis client lifetimes, PDB `maxUnavailable: 1`, removal of the Granian worker recycle, collector queue/fallback/drop metrics, per-worker `/health/backlog`, and hardened virtual-key/SSE benchmark validation.
-- Rebuilt and pushed the Wave 4 gateway image from commit `0e1003fb36f`, updated the dev channel tag, and pinned the prepared prod overlay to `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`.
+- Rebuilt and pushed the Wave 4 gateway image from commit `0e1003fb36f`, updated the dev channel tag, and pinned the prod overlay to `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`.
 - Deployed the new image to dev and verified it through port-forward: smoke-fast 35 passed; cache-hit streaming 32/32 HTTP 200 with 32 cache hits; cache-miss 16/16 HTTP 200; 256KiB large-body streaming 4/4 HTTP 200; liveness, `/health/backlog`, and collector metrics passed.
 - Re-ran production readiness checks read-only: inventory validation passed, prod guard failed closed without approval, server-side dry-run passed for the rendered overlay and standalone prod Redis/Postgres/Ingress/ServiceMonitor manifests, and the canonical `prod-live-20261228` rollback package passed `bash -n`, checksum verification, and server-side dry-run over all 30 apply inputs.
 - Fixed the canonical rollback package after end-to-end preflight: image verification now honors each workload namespace (including `redis/litellm-redis`) and PgBouncer counting uses BusyBox-compatible `pgrep -x | wc -l`; refreshed rollback checksums, generator output, and restore behavior tests.
-- Prod remains unapplied and unchanged at `jya0-v1.108.33-prod` until explicit rollout approval. Live Postgres `max_connections=200` and `adeo-gpu-03` scheduler headroom remain pre-rollout blockers.
+- Rolled out production as one approved command: scaled dev to 0, created `litellm-redis-cache` and `litellm-redis-coordination`, applied Postgres with `max_connections=500`, and applied the gateway overlay plus ServiceMonitor through `guarded_apply.py`. The gateway now runs six ready pods on `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341` with PgBouncer active, public `/health/liveness` returns 200, authorized `/v1/models` returns 200, and `adeo-gpu-03` CPU requests are 177,785m of 184,000m allocatable.
 
 ## 2026-11-02 (later)
 
@@ -290,7 +290,7 @@ successful runs, vs 76.7 rps for the optimized setup.
 
 #### Executive summary: current setup performance
 
-> **Historical note (2026-12-28).** This entry records the 2026-07-07 benchmark configuration. The current deployment is 6 replicas x 8 Granian workers per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, and dedicated cache/coordination Redis in prod; the prod overlay pins `litellm-src:jya0-v1.108.34-prod` while live prod remains on `jya0-v1.108.33-prod` until explicit approval. See `deploy/README.md` and `docs/operations/deployment.md`.
+> **Historical note (2026-12-28).** This entry records the 2026-07-07 benchmark configuration. The current deployment is 6 replicas x 8 Granian workers per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, and dedicated cache/coordination Redis in prod; the prod overlay pins `litellm-src:jya0-v1.108.34-prod`, which live prod now runs after the 2026-12-28 rollout. See `deploy/README.md` and `docs/operations/deployment.md`.
 
 The current production configuration (2 replicas, 4 Granian workers each =
 8 total worker processes, dedicated Redis 7.4.3, AOF persistence) delivers
