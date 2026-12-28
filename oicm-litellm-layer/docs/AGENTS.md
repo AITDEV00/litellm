@@ -13,7 +13,7 @@ The physical folders group component families. The `mkdocs.yml` navigation stays
 - `providers/`: custom-provider implementation, provider diagnostics, custom routes, and maintainer design work
 - `mcp/`: MCP runtime, topology, guardrails, OpenCode, and the `source-broker/` implementation, decisions, measurements, transport, and history
 - `distribution/`: same-origin CLI and source-connector artifacts, storage, publication, security, and client releases
-- `guides/`: consumer invocation guides for models and voice APIs, plus MCP client installation and operation
+- `guides/`: consumer invocation guides for models, voice, and OpenRouter-compatible model discovery APIs, plus MCP client installation and operation
 - `operations/`: deployment, credentials, TLS scripts, runbooks, incident timelines, rate limiting, performance analysis, and supporting evidence
 - `engineering/`: integration architecture, dashboard workflows, session identity, persona drift, and reusable investigation techniques
 

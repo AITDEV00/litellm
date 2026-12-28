@@ -62,6 +62,7 @@ The OICM status folder mixes a documented implementation path with a live compon
 | [`/endpoints` consumer logic map](platform/openrouter/LOGIC-MAP-2026-10-07-endpoints-consumer.md) | Gateway-to-controller contract sequencing | Dated implementation map |
 | [LiteLLM inputs to `/endpoints`](platform/openrouter/MAPPING-litellm-to-endpoints.md) | Input/registration transformation contract | Mechanism mapping |
 | [Usage and telemetry mapping](platform/openrouter/MAPPING-usage-metrics.md) | Latency, throughput, and accuracy limitations | Mechanism mapping with measurement caveats |
+| [Model endpoints usage guide](guides/openrouter/OPENROUTER_ENDPOINTS_GUIDE.md) | Calling the OpenRouter-compatible per-model endpoints route | Current usage guide |
 
 ## Architecture and session identity
 

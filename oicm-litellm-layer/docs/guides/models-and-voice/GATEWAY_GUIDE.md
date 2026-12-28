@@ -681,6 +681,10 @@ curl -sk "https://litellm.ecouncil.ae/v1/models" \
 
 Returns the list of models accessible with this API key.
 
+For OpenRouter-compatible per-model endpoint details, including the deployments,
+status, and telemetry behind one model, see
+[OPENROUTER_ENDPOINTS_GUIDE.md](../openrouter/OPENROUTER_ENDPOINTS_GUIDE.md).
+
 ---
 
 ## Quick Reference

@@ -111,7 +111,7 @@ oicm-litellm-layer/
 │   │   └── source-broker/  ← running-system/, decisions/, measurements/,
 │   │                         transport/, history/ (adjacent live behavior stays explicit)
 │   ├── distribution/       ← client-distribution/ artifacts, releases and storage
-│   ├── guides/             ← models-and-voice/, mcp/ consumer invocation guides
+│   ├── guides/             ← models-and-voice/, openrouter/, mcp/ consumer invocation guides
 │   ├── operations/         ← deployment, credentials, ssl/, runbooks/, incidents/,
 │   │                         performance/, rate-limiting/, reports/, supporting evidence
 │   └── engineering/        ← architecture/, compaction/, dashboard/, session-identity/,

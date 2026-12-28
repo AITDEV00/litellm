@@ -175,6 +175,7 @@ Click a path to open the page. Paths are relative to `oicm-litellm-layer/docs/`.
 | guides/models-and-voice | [QWEN_VISION_GUIDE.md](guides/models-and-voice/QWEN_VISION_GUIDE.md) | `guides/models-and-voice/QWEN_VISION_GUIDE.md` |
 | guides/models-and-voice | [REASONING_CONTROL_GUIDE.md](guides/models-and-voice/REASONING_CONTROL_GUIDE.md) | `guides/models-and-voice/REASONING_CONTROL_GUIDE.md` |
 | guides/models-and-voice | [VIBEVOICE_ASR_GUIDE.md](guides/models-and-voice/VIBEVOICE_ASR_GUIDE.md) | `guides/models-and-voice/VIBEVOICE_ASR_GUIDE.md` |
+| guides/openrouter | [OPENROUTER_ENDPOINTS_GUIDE.md](guides/openrouter/OPENROUTER_ENDPOINTS_GUIDE.md) | `guides/openrouter/OPENROUTER_ENDPOINTS_GUIDE.md` |
 | mcp | [architecture-research-index.md](mcp/architecture-research-index.md) | `mcp/architecture-research-index.md` |
 | mcp | [client-install.md](mcp/client-install.md) | `mcp/client-install.md` |
 | mcp | [guardrailing.md](mcp/guardrailing.md) | `mcp/guardrailing.md` |
