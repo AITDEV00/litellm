@@ -7,13 +7,14 @@ reverse chronological order (newest first).
 
 ## 2026-12-29
 
-### Surge hardening refactor and prepared prod rollout
+### Surge hardening refactor, rollback refresh, and prod rollout
 
 - Refactored the surge hot-path changes in commit `277e0cf616b` without reducing concurrency or admission: extracted the async router health-state writer into `litellm/proxy/oicm_health_state.py`, removed the dead cooldown policy helper and wrapper dataclass, reused `CooldownCache.get_cooldown_cache_key`, deduplicated the caching skip path and team single-flight loader, and kept the streaming chunk fast dump path.
-- Rebuilt the source image and pushed the dev channel tag; applied the dev overlay, temporarily lowered the live dev CPU request to fit `adeo-gpu-03`, verified the pod ran `sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`, passed `make smoke-fast` with a temporary scoped key (`35 passed`), then scaled dev back to 0 and restored its canonical resource request. Prod stayed untouched on the prior image.
-- Pushed the prod channel tag and pinned `deploy/overlays/prod/gateway/deployment.yaml` to `litellm-src:jya0-v1.108.34-prod@sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451` without rolling prod out.
+- Rebuilt the source image and pushed the dev channel tag; applied the dev overlay, temporarily lowered the live dev CPU request to fit `adeo-gpu-03`, verified the pod ran `sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`, passed `make smoke-fast` with a temporary scoped key (`35 passed`), then scaled dev back to 0 and restored its canonical resource request.
+- Pushed the prod channel tag and pinned `deploy/overlays/prod/gateway/deployment.yaml` to `litellm-src:jya0-v1.108.34-prod@sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`.
 - Generated the canonical `deploy/rollback/prod-live-20261229/` package from live prod baseline `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341` and updated rollback docs, inventory, and tests.
-- Verified prod readiness: all standalone prod manifests and the overlay pass server-side dry-run, `kubectl diff -k deploy/overlays/prod` shows only the prepared image digest and coordination Redis `socket_timeout: 10.0`, live Postgres reports `max_connections=500` and `600Gi`, and the new rollback package passes preflight through diff review without mutating prod.
+- Verified prod readiness before rollout: rollout guard passed, all standalone prod manifests and the overlay passed server-side dry-run, and the rollback package passed preflight through diff review without mutating prod.
+- Rolled out production with the approved one-line command. The deployment finished 6/6 ready on `sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`, public `/health/liveness` returned 200, authorized `/v1/models` returned 200 with 34 models, and the live `litellm-config` includes coordination Redis `socket_timeout: 10.0`. Live prod reports `max_connections=500` and `600Gi`.
 
 ## 2026-12-28
 

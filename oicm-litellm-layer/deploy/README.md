@@ -312,11 +312,11 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
 | mc | `minio/mc` | `sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd` |
 
-The prod overlay pins the prepared `jya0-v1.108.34-prod` gateway digest above.
-Live prod still runs the prior `jya0-v1.108.34-prod` image at
-`sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
-until that overlay is rolled out, and the canonical rollback package
-`prod-live-20261229` restores that prior baseline if needed.
+The prod overlay pins the `jya0-v1.108.34-prod` gateway digest above, and live
+prod runs that digest after the 2026-12-29 rollout. The canonical rollback
+package `prod-live-20261229` restores the prior
+`litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
+baseline if needed.
 
 The base gateway deployment names the mutable dev channel tag `litellm-src:jya0-v1.108.34-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild
