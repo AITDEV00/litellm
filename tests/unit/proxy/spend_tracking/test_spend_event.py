@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Final
 
 import pytest
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_serializer
 
 import litellm
 from litellm.caching.caching import Cache
@@ -261,8 +261,9 @@ def test_compact_response_does_not_dump_the_whole_response() -> None:
         background: bool | None = False
         choices: tuple[object, ...] = ()
 
-        def model_dump(self, *args: object, **kwargs: object) -> dict[str, object]:
-            raise AssertionError("compact response must not dump the full response")
+        @field_serializer("choices")
+        def _serialize_choices(self, choices: tuple[object, ...]) -> tuple[object, ...]:
+            raise AssertionError("compact response must not serialize choices")
 
     compact: Final = _compact_response(_ExplodingModelResponse(), {})
 

@@ -2,7 +2,10 @@ import inspect
 import logging
 import os
 import runpy
+import signal
+import subprocess
 import sys
+import threading
 import types
 import urllib.parse as urlparse
 from contextlib import nullcontext
@@ -33,6 +36,62 @@ def fork_reservation():
         ) as reserve
     ):
         yield reserve
+
+
+class _FakeGranianProcess:
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.terminated = False
+        self.waited = False
+
+    def poll(self) -> int | None:
+        return -15 if self.waited else None
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waited = True
+        return -15
+
+
+class _StubbornGranianProcess:
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.terminated = False
+        self.killed = False
+        self.waited = False
+
+    def poll(self) -> int | None:
+        return -9 if self.killed else None
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.killed:
+            self.waited = True
+            return -9
+        raise subprocess.TimeoutExpired("granian", timeout or 0.0)
+
+
+class _ExitedGranianProcess:
+    pid = 499
+
+    def poll(self) -> int:
+        return 1
+
+    def terminate(self) -> None:
+        raise AssertionError("an exited process must not be terminated again")
+
+    def kill(self) -> None:
+        raise AssertionError("an exited process must not be killed again")
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 1
 
 
 @pytest.mark.xdist_group("proxy_cli")
@@ -437,6 +496,7 @@ class TestProxyInitializationHelpers:
         assert command[command.index("--host") + 1] == "0.0.0.0"
         assert command[command.index("--port") + 1] == "4000"
         assert command[command.index("--workers") + 1] == "1"
+        assert "--ws" in command
         assert command[command.index("--runtime-threads") + 1] == "2"
         assert command[command.index("--workers-lifetime") + 1] == "3600"
         assert command[command.index("--backlog") + 1] == "4096"
@@ -445,35 +505,51 @@ class TestProxyInitializationHelpers:
         assert command[command.index("--ssl-keyfile") + 1] == "/path/to/key.pem"
         assert command[-1] == "litellm.proxy.proxy_server:app"
 
+    def test_granian_isolated_worker_command_omits_unset_options(self) -> None:
+        command = ProxyInitializationHelpers.granian_isolated_worker_command(
+            host="0.0.0.0",
+            port=4000,
+            ssl_certfile_path=None,
+            ssl_keyfile_path=None,
+            options=GranianOptions(),
+        )
+
+        for flag in (
+            "--runtime-threads",
+            "--workers-lifetime",
+            "--backlog",
+            "--backpressure",
+            "--ssl-certificate",
+            "--ssl-keyfile",
+        ):
+            assert flag not in command
+
     def test_isolated_granian_workers_spawns_one_process_per_worker_and_stops_them(self) -> None:
         stop_handlers: dict[int, object] = {}
-
-        class _FakeProcess:
-            pid = 123
-
-            def __init__(self) -> None:
-                self.terminated = False
-                self.waited = False
-
-            def poll(self) -> int | None:
-                return None if not self.terminated else -15
-
-            def terminate(self) -> None:
-                self.terminated = True
-
-            def wait(self) -> int:
-                self.waited = True
-                return -15
+        restored_handlers: dict[int, object] = {}
+        spawned: list[_FakeGranianProcess] = []
+        all_spawned = threading.Event()
+        previous_handlers: Final = {
+            signal.SIGTERM: object(),
+            signal.SIGINT: object(),
+        }
 
         def fake_signal(sig: int, handler: object) -> object:
-            stop_handlers[sig] = handler
-            return object()
+            if callable(handler):
+                stop_handlers[sig] = handler
+                return previous_handlers[sig]
+            restored_handlers[sig] = handler
+            return handler
 
-        import signal as signal_module
-        import threading
+        def fake_popen(command: tuple[str, ...]) -> _FakeGranianProcess:
+            process = _FakeGranianProcess(100 + len(spawned))
+            spawned.append(process)
+            if len(spawned) == 3:
+                all_spawned.set()
+            return process
 
         with (
-            patch("litellm.proxy.proxy_cli.subprocess.Popen", side_effect=lambda command: _FakeProcess()) as mock_popen,
+            patch("litellm.proxy.proxy_cli.subprocess.Popen", side_effect=fake_popen) as mock_popen,
             patch("litellm.proxy.proxy_cli.signal.signal", side_effect=fake_signal),
         ):
             supervisor = threading.Thread(
@@ -481,16 +557,96 @@ class TestProxyInitializationHelpers:
                 kwargs={"command": ("granian",), "num_workers": 3},
             )
             supervisor.start()
-            deadline = 1000
-            while signal_module.SIGTERM not in stop_handlers and deadline > 0:
-                deadline -= 1
-                threading.Event().wait(0.001)
-            handler = stop_handlers[signal_module.SIGTERM]
+            assert all_spawned.wait(timeout=2)
+            handler = stop_handlers[signal.SIGTERM]
             assert callable(handler)
-            handler(signal_module.SIGTERM, None)
+            handler(signal.SIGTERM, None)
             supervisor.join(timeout=2)
+
         assert not supervisor.is_alive()
         assert mock_popen.call_count == 3
+        assert all(process.terminated and process.waited for process in spawned)
+        assert restored_handlers == previous_handlers
+
+    def test_isolated_granian_workers_clean_up_on_partial_spawn_failure(self) -> None:
+        spawned: list[_FakeGranianProcess] = []
+
+        def fake_popen(command: tuple[str, ...]) -> _FakeGranianProcess:
+            if len(spawned) == 2:
+                raise OSError("cannot fork")
+            process = _FakeGranianProcess(200 + len(spawned))
+            spawned.append(process)
+            return process
+
+        with (
+            patch("litellm.proxy.proxy_cli.subprocess.Popen", side_effect=fake_popen),
+            patch("litellm.proxy.proxy_cli.signal.signal", side_effect=lambda sig, handler: object()),
+            patch("litellm.proxy.proxy_cli._granian_shutdown_grace_seconds", return_value=0.01),
+            pytest.raises(OSError, match="cannot fork"),
+        ):
+            ProxyInitializationHelpers.serve_isolated_granian_workers(command=("granian",), num_workers=3)
+
+        assert len(spawned) == 2
+        assert all(process.terminated and process.waited for process in spawned)
+
+    def test_isolated_granian_workers_escalate_to_sigkill_when_shutdown_hangs(self) -> None:
+        stop_handlers: dict[int, object] = {}
+        spawned: list[_StubbornGranianProcess] = []
+        all_spawned = threading.Event()
+
+        def fake_popen(command: tuple[str, ...]) -> _StubbornGranianProcess:
+            process = _StubbornGranianProcess(300 + len(spawned))
+            spawned.append(process)
+            if len(spawned) == 2:
+                all_spawned.set()
+            return process
+
+        def fake_signal(sig: int, handler: object) -> object:
+            if callable(handler):
+                stop_handlers[sig] = handler
+            return object()
+
+        with (
+            patch("litellm.proxy.proxy_cli.subprocess.Popen", side_effect=fake_popen),
+            patch("litellm.proxy.proxy_cli.signal.signal", side_effect=fake_signal),
+            patch("litellm.proxy.proxy_cli._granian_shutdown_grace_seconds", return_value=0.01),
+        ):
+            supervisor = threading.Thread(
+                target=ProxyInitializationHelpers.serve_isolated_granian_workers,
+                kwargs={"command": ("granian",), "num_workers": 2},
+            )
+            supervisor.start()
+            assert all_spawned.wait(timeout=2)
+            handler = stop_handlers[signal.SIGTERM]
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+            supervisor.join(timeout=2)
+
+        assert not supervisor.is_alive()
+        assert all(process.terminated and process.killed and process.waited for process in spawned)
+
+    def test_isolated_granian_workers_propagates_unexpected_child_exit_and_stops_siblings(self) -> None:
+        spawned: list[object] = []
+
+        def fake_popen(command: tuple[str, ...]) -> object:
+            process = _ExitedGranianProcess() if not spawned else _FakeGranianProcess(400 + len(spawned))
+            spawned.append(process)
+            return process
+
+        with (
+            patch("litellm.proxy.proxy_cli.subprocess.Popen", side_effect=fake_popen),
+            patch("litellm.proxy.proxy_cli.signal.signal", side_effect=lambda sig, handler: object()),
+            patch("litellm.proxy.proxy_cli._granian_shutdown_grace_seconds", return_value=0.01),
+            pytest.raises(SystemExit) as raised,
+        ):
+            ProxyInitializationHelpers.serve_isolated_granian_workers(command=("granian",), num_workers=3)
+
+        assert raised.value.code == 1
+        siblings = spawned[1:]
+        assert len(siblings) == 2
+        assert all(
+            isinstance(process, _FakeGranianProcess) and process.terminated and process.waited for process in siblings
+        )
 
     @patch("granian.Granian")
     @patch("builtins.print")
@@ -3972,23 +4128,3 @@ class TestValidateConfigFlag:
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         assert "config OK" in result.output
         mock_popen.assert_not_called()
-    def test_isolated_granian_workers_propagates_unexpected_child_exit(self) -> None:
-        class _ExitedProcess:
-            pid = 456
-
-            def poll(self) -> int:
-                return 1
-
-            def terminate(self) -> None:
-                raise AssertionError("an exited process must not be terminated again")
-
-            def wait(self) -> int:
-                return 1
-
-        with (
-            patch("litellm.proxy.proxy_cli.subprocess.Popen", side_effect=lambda command: _ExitedProcess()),
-            patch("litellm.proxy.proxy_cli.signal.signal", side_effect=lambda sig, handler: object()),
-            pytest.raises(SystemExit) as raised,
-        ):
-            ProxyInitializationHelpers.serve_isolated_granian_workers(command=("granian",), num_workers=3)
-        assert raised.value.code == 1

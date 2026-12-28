@@ -8,9 +8,11 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse as urlparse
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -68,6 +70,8 @@ class LiteLLMDatabaseConnectionPool(Enum):
 
 GRANIAN_MIN_BACKLOG: Final = 128
 GRANIAN_MIN_BACKPRESSURE: Final = 1
+_GRANIAN_TARGET: Final = "litellm.proxy.proxy_server:app"
+_GRANIAN_KILL_WAIT_SECONDS: Final = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +88,95 @@ class GranianOptions:
             raise ValueError(
                 f"Granian backpressure must be at least {GRANIAN_MIN_BACKPRESSURE}, got {self.backpressure}"
             )
+
+
+def _granian_forwarded_options(
+    options: GranianOptions,
+    *,
+    ssl_certfile_path: str | None,
+    ssl_keyfile_path: str | None,
+) -> tuple[tuple[str, str, object | None], ...]:
+    return (
+        ("runtime_threads", "--runtime-threads", options.runtime_threads),
+        ("workers_lifetime", "--workers-lifetime", options.workers_lifetime),
+        ("backlog", "--backlog", options.backlog),
+        ("backpressure", "--backpressure", options.backpressure),
+        (
+            "ssl_cert",
+            "--ssl-certificate",
+            Path(ssl_certfile_path) if ssl_certfile_path is not None else None,
+        ),
+        (
+            "ssl_key",
+            "--ssl-keyfile",
+            Path(ssl_keyfile_path) if ssl_keyfile_path is not None else None,
+        ),
+    )
+
+
+def _granian_shutdown_grace_seconds() -> float:
+    from litellm.constants import GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    return GracefulShutdownManager.get_timeout() + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
+
+
+def _await_isolated_granian_workers(
+    processes: tuple[subprocess.Popen[bytes], ...],
+    deadline: float,
+) -> None:
+    if not processes:
+        return
+    remaining: Final = max(0.0, deadline - time.monotonic())
+    try:
+        processes[0].wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        pass
+    _await_isolated_granian_workers(processes[1:], deadline)
+
+
+def _stop_isolated_granian_workers(processes: tuple[subprocess.Popen[bytes], ...]) -> None:
+    for process in processes:
+        if process.poll() is not None:
+            continue
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+    deadline: Final = time.monotonic() + _granian_shutdown_grace_seconds()
+    _await_isolated_granian_workers(processes, deadline)
+    survivors: Final = tuple(process for process in processes if process.poll() is None)
+    for process in survivors:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    for process in survivors:
+        try:
+            process.wait(timeout=_GRANIAN_KILL_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            print(f"Granian worker process {process.pid} did not exit after SIGKILL")
+
+
+def _spawn_isolated_granian_workers(
+    command: tuple[str, ...],
+    num_workers: int,
+    stop_event: threading.Event,
+) -> tuple[subprocess.Popen[bytes], ...]:
+    def spawn(
+        index: int,
+        spawned: tuple[subprocess.Popen[bytes], ...],
+    ) -> tuple[subprocess.Popen[bytes], ...]:
+        if index >= num_workers or stop_event.is_set():
+            return spawned
+        try:
+            process: Final = subprocess.Popen(command)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            _stop_isolated_granian_workers(spawned)
+            raise
+        return spawn(index + 1, (*spawned, process))
+
+    return spawn(0, ())
 
 
 def _build_db_connection_url_params(
@@ -562,15 +655,15 @@ class ProxyInitializationHelpers:
 
         if (ssl_certfile_path is None) != (ssl_keyfile_path is None):
             raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
-        ssl_kwargs: Final[Mapping[str, object]] = (
-            {"ssl_cert": Path(ssl_certfile_path), "ssl_key": Path(ssl_keyfile_path)}
-            if ssl_certfile_path is not None and ssl_keyfile_path is not None
-            else {}
-        )
-        if ssl_kwargs:
+        if ssl_certfile_path is not None and ssl_keyfile_path is not None:
             print(
                 f"\033[1;32mLiteLLM Proxy: Using SSL with certfile: {ssl_certfile_path} and keyfile: {ssl_keyfile_path}\033[0m\n"
             )
+        forwarded_options: Final = _granian_forwarded_options(
+            options,
+            ssl_certfile_path=ssl_certfile_path,
+            ssl_keyfile_path=ssl_keyfile_path,
+        )
 
         worker_count: Final = max(1, num_workers)
         start_query_engine_reaper()
@@ -590,17 +683,13 @@ class ProxyInitializationHelpers:
             return
 
         granian_kwargs: Final[Mapping[str, object]] = {
-            "target": "litellm.proxy.proxy_server:app",
+            "target": _GRANIAN_TARGET,
             "address": host,
             "port": port,
             "workers": worker_count,
             "interface": Interfaces.ASGI,
             "websockets": True,
-            **({"runtime_threads": options.runtime_threads} if options.runtime_threads is not None else {}),
-            **({"workers_lifetime": options.workers_lifetime} if options.workers_lifetime is not None else {}),
-            **({"backlog": options.backlog} if options.backlog is not None else {}),
-            **({"backpressure": options.backpressure} if options.backpressure is not None else {}),
-            **ssl_kwargs,
+            **{python_key: value for python_key, _flag, value in forwarded_options if value is not None},
         }
         Granian(**granian_kwargs).serve()
 
@@ -613,13 +702,16 @@ class ProxyInitializationHelpers:
         ssl_keyfile_path: str | None,
         options: GranianOptions,
     ) -> tuple[str, ...]:
-        option_pairs: Final = (
-            ("--runtime-threads", options.runtime_threads),
-            ("--workers-lifetime", options.workers_lifetime),
-            ("--backlog", options.backlog),
-            ("--backpressure", options.backpressure),
-            ("--ssl-certificate", ssl_certfile_path),
-            ("--ssl-keyfile", ssl_keyfile_path),
+        option_args: Final = tuple(
+            chain.from_iterable(
+                (flag, str(value))
+                for _python_key, flag, value in _granian_forwarded_options(
+                    options,
+                    ssl_certfile_path=ssl_certfile_path,
+                    ssl_keyfile_path=ssl_keyfile_path,
+                )
+                if value is not None
+            )
         )
         return (
             sys.executable,
@@ -634,13 +726,8 @@ class ProxyInitializationHelpers:
             "--workers",
             "1",
             "--ws",
-            *(
-                token
-                for flag, value in option_pairs
-                if value is not None
-                for token in (flag, str(value))
-            ),
-            "litellm.proxy.proxy_server:app",
+            *option_args,
+            _GRANIAN_TARGET,
         )
 
     @staticmethod
@@ -649,33 +736,30 @@ class ProxyInitializationHelpers:
         SO_REUSEPORT listening socket. Granian's multi-worker mode shares one
         listening socket across workers, and Linux accept wakeups then pin
         sequential keep-alive connections to one worker per pod."""
-        processes: Final = tuple(subprocess.Popen(command) for _ in range(num_workers))
-        stop_event = threading.Event()
+        stop_event: Final = threading.Event()
 
         def request_stop(_signum: int, _frame: object) -> None:
             stop_event.set()
 
-        previous_handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+        previous_handlers: Final = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
-            while not stop_event.is_set():
-                for process in processes:
-                    exit_code = process.poll()
-                    if exit_code is None:
-                        continue
-                    if not stop_event.is_set():
-                        print(f"Granian worker process {process.pid} exited with code {exit_code}; stopping supervisor")
-                        raise SystemExit(exit_code or 1)
-                stop_event.wait(0.25)
+            processes: Final = _spawn_isolated_granian_workers(command, num_workers, stop_event)
+            try:
+                while not stop_event.is_set():
+                    for process in processes:
+                        exit_code = process.poll()
+                        if exit_code is None:
+                            continue
+                        if not stop_event.is_set():
+                            print(
+                                f"Granian worker process {process.pid} exited with code {exit_code}; "
+                                "stopping supervisor"
+                            )
+                            raise SystemExit(exit_code or 1)
+                    stop_event.wait(0.25)
+            finally:
+                _stop_isolated_granian_workers(processes)
         finally:
-            for process in processes:
-                if process.poll() is not None:
-                    continue
-                try:
-                    process.terminate()
-                except ProcessLookupError:
-                    pass
-            for process in processes:
-                process.wait()
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
 

@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias, cast
+from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -304,22 +304,14 @@ def _with_billed_usage(response: CompactResponse | None, billed_usage: Usage | N
     return billed
 
 
-_COMPACT_RESPONSE_SCALAR_KEYS: Final = ("id", "model", "usage", "usage_info", "status", "background")
-
-
-def _dump_if_model(value: object) -> object:
-    return value.model_dump() if isinstance(value, BaseModel) else value
+_COMPACT_RESPONSE_SCALAR_KEYS: Final = tuple(key for key in CompactResponse.__annotations__ if key != "choices")
 
 
 def _compact_response_scalars(response_obj: object) -> ObjectMapping | None:
     if not isinstance(response_obj, BaseModel):
         mapping: Final = _mapping_or_none(response_obj)
         return None if mapping is None else _drop_keys(mapping, frozenset({"choices"}))
-    return {
-        key: _dump_if_model(cast(object, getattr(response_obj, key)))
-        for key in _COMPACT_RESPONSE_SCALAR_KEYS
-        if hasattr(response_obj, key)
-    }
+    return response_obj.model_dump(include=set(_COMPACT_RESPONSE_SCALAR_KEYS))
 
 
 def _compact_response(response_obj: object, full_names: Mapping[str, str]) -> CompactResponse | None:
