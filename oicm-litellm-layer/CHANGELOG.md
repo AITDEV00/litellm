@@ -15,7 +15,7 @@ reverse chronological order (newest first).
 - Added dedicated prod `litellm-redis-cache` and `litellm-redis-coordination` StatefulSets/Services (`maxclients 65536` / `32768`), with the legacy `litellm-redis` kept as the rollback target; Postgres manifest tuning sets `max_connections 500`, `shared_buffers 4GB`, and `effective_cache_size 12GB` (live prod still reports 200 pending a restart window).
 - Removed the `model_max_parallel_requests` 64-entry cap from base, dev, and prod config; limiter support remains available for deliberate future caps.
 - Fixed the rollback `diff_review` helper to write outside a read-only package, refreshed rollback checksums, and updated deployment, incident, performance, MCP, structure, datasource, config, and README references for the current fleet and Redis split.
-- Pinned the prepared prod overlay to `litellm-src:jya0-v1.108.34-prod@sha256:9a03b6067c8476b7b386357af1307e0c1698f6f876d26584e306fcd31bb20ce3`, validated dry-run and the `prod-live-20261228` rollback package, and updated deployment/incident/performance docs.
+- Rebuilt and pushed the final gateway image from the hardening commit, updated the dev channel tag to the same bytes, and pinned the prepared prod overlay to `litellm-src:jya0-v1.108.34-prod@sha256:fcb66955eeeb44e43334659fbaf50e19d9d50f20aee08a5546a4053d68abb2e9`; verified the `prod-live-20261228` rollback package and updated deployment, incident, performance, MCP, structure, datasource, config, and README docs. Server-side prod dry-run and diff must be rerun from `deploy/README.md` before rollout once cluster API access is available.
 - Prod remains unapplied and unchanged at `jya0-v1.108.33-prod` until explicit rollout approval.
 
 ## 2026-11-02 (later)

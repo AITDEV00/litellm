@@ -71,7 +71,7 @@ plus every supporting object a gateway release can change, including the Redis
 `litellm-redis-config` ConfigMap and the sanitized CNPG
 `Cluster adeo-litellm-postgres` spec. This is a configuration restore, not a data
 or fresh-cluster restoration. The prepared prod overlay pins the
-`litellm-src:jya0-v1.108.34-prod@sha256:9a03b6067c8476b7b386357af1307e0c1698f6f876d26584e306fcd31bb20ce3`
+`litellm-src:jya0-v1.108.34-prod@sha256:fcb66955eeeb44e43334659fbaf50e19d9d50f20aee08a5546a4053d68abb2e9`
 gateway image, but no prod rollout has happened yet.
 
 The apply set is `apply-inputs.txt`: 30 non-Secret objects. `manifest.json`,
