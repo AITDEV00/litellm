@@ -59,21 +59,19 @@ they diverge in any way those patches do not declare.
 | `deploy/dev/litellm-postgres-dev-cluster.yaml` | Dev Postgres cluster | `adeo-litellm` |
 | `deploy/dev/litellm-servicemonitor-dev.yaml` | Dev ServiceMonitor | `adeo-litellm` |
 | `deploy/dev/spend-logs-janitor/` | Dev janitor (adds README) | `adeo-litellm` |
-| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261228/` (live jya0-v1.108.33-prod baseline plus sanitized CNPG `Cluster` and Redis ConfigMap); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
+| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261229/` (live jya0-v1.108.34-prod baseline plus sanitized CNPG `Cluster` and Redis ConfigMap); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
 
 ## Configuration rollback
 
-**Canonical: `deploy/rollback/prod-live-20261228/`**, captured read-only from
-live production at 2026-12-27T22:36:57Z UTC (2026-12-28 +04) by
-`scripts/generate_rollback_package.py`. It pins the live jya0-v1.108.33-prod
+**Canonical: `deploy/rollback/prod-live-20261229/`**, captured read-only from
+live production at 2026-12-28T20:17:29Z UTC (2026-12-29 +04) by
+`scripts/generate_rollback_package.py`. It pins the live jya0-v1.108.34-prod
 baseline gateway, controller, broker and sidecar at their exact running digests,
 plus every supporting object a gateway release can change, including the Redis
 `litellm-redis-config` ConfigMap and the sanitized CNPG
 `Cluster adeo-litellm-postgres` spec. This is a configuration restore, not a data
-or fresh-cluster restoration. The prod overlay pins
-`litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`,
-which live prod runs after the approved 2026-12-28 rollout. The rollback package
-restores the captured `jya0-v1.108.33-prod` baseline if needed.
+or fresh-cluster restoration. It restores the live baseline that ran before the
+next gateway rollout: `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`.
 
 The apply set is `apply-inputs.txt`: 30 non-Secret objects. `manifest.json`,
 `README.md`, `SHA256SUMS`, `rollback.sh`, `release-created.txt` and the other
@@ -86,7 +84,7 @@ fabricating one.
 ```bash
 export KUBECONFIG="$HOME/.kube/oicm-alain.conf"
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"
-bash deploy/rollback/prod-live-20261228/rollback.sh
+bash deploy/rollback/prod-live-20261229/rollback.sh
 ```
 
 The restore script requires the captured production context, checks every

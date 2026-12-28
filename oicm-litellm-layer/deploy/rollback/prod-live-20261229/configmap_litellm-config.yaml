@@ -1,0 +1,40 @@
+---
+apiVersion: v1
+data:
+  config.yaml: "model_list: []\nlitellm_settings:\n  store_model_in_db: true\n  cache:\
+    \ true\n  cache_params:\n    type: redis\n    ttl: 3600\n    default_in_memory_ttl:\
+    \ 60\n    max_connections: 256\n    socket_timeout: 10.0\n    cache_streaming_responses:\
+    \ true\n    max_response_bytes: 65536\n    host: litellm-redis-cache.redis.svc.cluster.local\n\
+    \    port: 6379\n  enable_redis_auth_cache: true\n  callbacks:\n    - litellm_hooks.vllm_param_injector.vllm_param_injector\n\
+    \    - dynamic_rate_limiter_v3_htb\n    - litellm_hooks.priority_bridge.priority_bridge\n\
+    \    - prometheus\n    - litellm.router_utils.session_identity.resolver.proxy_handler_instance\n\
+    \    - litellm_hooks.switchyard_forward_auth.switchyard_forward_auth\n  require_auth_for_metrics_endpoint:\
+    \ true\n  priority_reservation:\n    prior1: 0.50\n    prior2: 0.30\n    prior3:\
+    \ 0.20\n  priority_reservation_settings:\n    saturation_threshold: 1.0\n  priority_body_fields:\n\
+    \    prior1:\n      priority: 0\n    prior2:\n      priority: 100\n    prior3:\n\
+    \      priority: 200\nrouter_settings:\n  routing_strategy: usage-based-routing-v2\n\
+    \  optional_pre_call_checks:\n    - enforce_model_rate_limits\n    - session_affinity\n\
+    \  deployment_affinity_ttl_seconds: 86400\n  retry_policy:\n    InternalServerErrorRetries:\
+    \ 3\n    ServiceUnavailableErrorRetries: 1\n    TimeoutErrorRetries: 2\n    RateLimitErrorRetries:\
+    \ 0\n    AuthenticationErrorRetries: 0\n    BadRequestErrorRetries: 0\n    ContentPolicyViolationErrorRetries:\
+    \ 0\n  retry_after: 0.5\n  timeout: 600\n  stream_timeout: 300\n  allowed_fails:\
+    \ 3\n  cooldown_time: 30\ngeneral_settings:\n  user_url_allowed_hosts:\n    -\
+    \ 127.0.0.1:4000\n  use_redis_transaction_buffer: true\n  use_spend_logs_partitioning:\
+    \ true\n  maximum_spend_logs_retention_period: \"999d\"\n  maximum_spend_logs_retention_interval:\
+    \ \"1h\"\n  allow_requests_on_db_unavailable: true\n  cancel_on_disconnect: true\n\
+    \  max_request_size_mb: 16\n  database_connection_pool_limit: 6\n  max_in_flight_requests_per_worker:\
+    \ 320\n  max_queued_requests_per_worker: 64\n  admission_queue_timeout_seconds:\
+    \ 2.0\n  user_api_key_cache_max_size: 5000\n  proxy_batch_write_at: 30\n  enable_drain_endpoint:\
+    \ true\n  # Dedicated coordination Redis for rate limits, spend tracking, pod\
+    \ locks,\n  # and shared health checks; noeviction so limiter/gauge keys cannot\
+    \ be\n  # evicted. Password stays the shared REDIS_PASSWORD env wiring.\n  coordination_redis:\n\
+    \    host: litellm-redis-coordination.redis.svc.cluster.local\n    port: 6379\n\
+    \    password: os.environ/REDIS_PASSWORD\n    max_connections: 128\n  # Enterprise\
+    \ Entra JWT bearer auth. JWT_AUDIENCE and JWT_ISSUER are\n  # required; pin the\
+    \ exact `iss` form (v1 sts.windows.net or v2).\n  enable_jwt_auth: true\n  litellm_jwtauth:\n\
+    \    user_id_jwt_field: \"oid\"\n    user_email_jwt_field: \"upn\"\n    team_id_jwt_field:\
+    \ null\n    user_id_upsert: true\n"
+kind: ConfigMap
+metadata:
+  name: litellm-config
+  namespace: adeo-litellm

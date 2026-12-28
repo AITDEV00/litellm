@@ -1,0 +1,91 @@
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  labels:
+    app.kubernetes.io/component: spend-logs-janitor
+    app.kubernetes.io/part-of: litellm-prod
+  name: spend-logs-janitor-prod
+  namespace: adeo-litellm
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    metadata: {}
+    spec:
+      activeDeadlineSeconds: 600
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: spend-logs-janitor
+        spec:
+          containers:
+          - command:
+            - /bin/bash
+            - /scripts/janitor.sh
+            env:
+            - name: ARCHIVE_ROOT
+              value: /archive
+            - name: MASTER_TABLE
+              value: LiteLLM_SpendLogs
+            - name: ARCHIVE_LEDGER
+              value: LiteLLM_SpendLogsArchiveLedger
+            - name: RETENTION_DAYS
+              value: '60'
+            - name: RETENTION_FLOOR_HOURS
+              value: '24'
+            - name: PRESSURE_THRESHOLD_BYTES
+              value: '80530636800'
+            - name: DB_HOST
+              value: adeo-litellm-postgres-rw
+            - name: DB_PORT
+              value: '5432'
+            - name: DB_NAME
+              value: litellm
+            - name: DB_USER
+              value: oicm
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: adeo-litellm-postgres-app
+            image: ghcr.io/cloudnative-pg/postgresql:17.5
+            imagePullPolicy: IfNotPresent
+            name: janitor
+            resources:
+              limits:
+                cpu: '1'
+                memory: 1Gi
+              requests:
+                cpu: 100m
+                memory: 256Mi
+            terminationMessagePath: /dev/termination-log
+            terminationMessagePolicy: File
+            volumeMounts:
+            - mountPath: /archive
+              name: archive
+            - mountPath: /scripts
+              name: scripts
+              readOnly: true
+          dnsPolicy: ClusterFirst
+          imagePullSecrets:
+          - name: registry-credentials
+          restartPolicy: Never
+          schedulerName: default-scheduler
+          securityContext:
+            fsGroup: 0
+            runAsUser: 0
+          terminationGracePeriodSeconds: 30
+          volumes:
+          - name: archive
+            persistentVolumeClaim:
+              claimName: spend-logs-archive-prod
+          - configMap:
+              defaultMode: 493
+              name: spend-logs-janitor-scripts-prod
+            name: scripts
+  schedule: 0 */2 * * *
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  suspend: false

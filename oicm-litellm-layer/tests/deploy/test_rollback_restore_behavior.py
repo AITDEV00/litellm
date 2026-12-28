@@ -30,7 +30,7 @@ sys.path.insert(0, str(_SCRIPTS))
 
 import generate_rollback_package as grm  # noqa: E402
 
-_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261228"
+_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261229"
 _HISTORICAL_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261221"
 
 BASH: Final = shutil.which("bash")
@@ -852,8 +852,8 @@ class TestHistoricalBaselinePreserved:
     def test_canonical_gateway_pins_the_live_release(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
         gateway: Final = manifest["images_by_workload"]["litellm-proxy"]["litellm"]
-        assert "jya0-v1.108.33-prod" in gateway
-        assert "085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6" in gateway
+        assert "jya0-v1.108.34-prod" in gateway
+        assert "9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341" in gateway
 
     def test_historical_package_remains_untouched(self) -> None:
         manifest: Final = json.loads((_HISTORICAL_PACKAGE / "manifest.json").read_text())

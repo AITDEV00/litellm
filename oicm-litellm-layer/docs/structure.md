@@ -91,7 +91,8 @@ oicm-litellm-layer/
 │   ├── dev/                           ← dev variants (controller, exclusions,
 │   │   │                                  postgres, servicemonitor, janitor)
 │   └── rollback/                      ← dated live-production rollback packages
-│       ├── prod-live-20261228/         ← canonical package for the prepared jya0-v1.108.34 rollout
+│       ├── prod-live-20261229/         ← canonical package for the prepared surge-fix rollout
+│       ├── prod-live-20261228/         ← historical snapshot
 │       └── prod-live-20261221/         ← historical snapshot (older dated packages remain history)
 │
 ├── docs/                   ← ALL documentation; indexes add status and context

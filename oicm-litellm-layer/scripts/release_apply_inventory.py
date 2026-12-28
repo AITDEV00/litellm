@@ -1078,7 +1078,7 @@ def _historical() -> tuple[InvObj, ...]:
             "rollback",
             "restore only through its rollback.sh, driven by apply-inputs.txt",
             "Historical v1.108.21 configuration restore captured before the jya0-v1.108.33 release, "
-            "superseded by the prod-live-20261228 package. Its apply set is the explicit "
+            "superseded by the prod-live-20261229 package. Its apply set is the explicit "
             "apply-inputs.txt (28 non-Secret objects), never the directory, because a directory apply "
             "feeds manifest.json to kubectl and fails. Credential Secrets are preserve-only: "
             "credentials.txt records identity and key names, the stubs in audit-stubs/ are never "
@@ -1099,14 +1099,57 @@ def _historical() -> tuple[InvObj, ...]:
         ),
         _o(
             "ManifestSet",
+            "deploy/rollback/prod-live-20261229/",
+            "adeo-litellm",
+            HISTORICAL,
+            "deploy/rollback/prod-live-20261229/",
+            "rollback",
+            "restore only through its rollback.sh, driven by apply-inputs.txt",
+            "Canonical configuration restore captured read-only from live prod running "
+            "jya0-v1.108.34-prod at sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341. "
+            "Its apply set is the explicit apply-inputs.txt (30 non-Secret objects), including the Redis "
+            "litellm-redis-config ConfigMap and the sanitized CNPG Cluster adeo-litellm-postgres spec. "
+            "Credential Secrets are preserve-only, audit-stubs/ are never applied, and the script aborts "
+            "if a required key is absent. Restores configuration only: no SQL/Redis/RustFS data, no PVC "
+            "undo, no CNPG data restore, no schema undo, no prune, no broker deletion",
+            environment=ENV_PROD,
+        ),
+        _o(
+            "ManifestSet",
+            "deploy/rollback/prod-live-20261229/audit-stubs/",
+            "adeo-litellm",
+            HISTORICAL,
+            "deploy/rollback/prod-live-20261229/audit-stubs/",
+            "rollback",
+            "never applied; audit context only",
+            "Metadata-only Secret stubs kept for provenance, including the redis-namespace "
+            "litellm-redis-password stub. They carry no data and are outside every apply input by "
+            "construction; their presence does not mean credentials are restored",
+            environment=ENV_PROD,
+        ),
+        _o(
+            "ManifestSet",
+            "deploy/rollback/prod-live-20261229/release-created.txt",
+            "adeo-litellm",
+            HISTORICAL,
+            "deploy/rollback/prod-live-20261229/release-created.txt",
+            "rollback",
+            "never applied; metadata only",
+            "Lists the release-created cache/coordination Redis ConfigMaps, StatefulSets and Services "
+            "present at capture. Rollback restores the captured gateway config and leaves these objects "
+            "untouched for optional explicit cleanup, never automatic delete or prune",
+            environment=ENV_PROD,
+        ),
+        _o(
+            "ManifestSet",
             "deploy/rollback/prod-live-20261228/",
             "adeo-litellm",
             HISTORICAL,
             "deploy/rollback/prod-live-20261228/",
             "rollback",
             "restore only through its rollback.sh, driven by apply-inputs.txt",
-            "Canonical configuration restore captured read-only from live prod running "
-            "jya0-v1.108.33-prod. Its apply set is the explicit apply-inputs.txt (30 non-Secret "
+            "Historical configuration restore captured read-only from live prod running "
+            "jya0-v1.108.33-prod, superseded by prod-live-20261229. Its apply set is the explicit apply-inputs.txt (30 non-Secret "
             "objects), adding the Redis litellm-redis-config ConfigMap and the sanitized CNPG Cluster "
             "adeo-litellm-postgres spec to the 28 objects. Credential Secrets are preserve-only: "
             "credentials.txt records identity and key names for both adeo-litellm and redis "

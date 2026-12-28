@@ -305,18 +305,18 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 
 | Component | Repo / tag | Digest |
 | --------- | ---------- | ------ |
-| gateway | `litellm-src:jya0-v1.108.34-prod` | `sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341` |
+| gateway | `litellm-src:jya0-v1.108.34-prod` | `sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451` |
 | broker | `litellm-mcp-broker:jya0-v1.108.33-prod` | `sha256:bde15dd8b1ee74a35823277562abd4d76da898a1d205141cf38d80bd4a6c6e2f` |
 | sidecar | `mcp-source-link-worker:jya0-v1.108.33-prod` | `sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c` |
 | controller | `oicm-discovery-controller:0.1.0-20261221-2cfe99e` | `sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c` |
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
 | mc | `minio/mc` | `sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd` |
 
-The prod overlay pins the `jya0-v1.108.34-prod` gateway image above, and live
-prod runs that digest after the 2026-12-28 rollout. The canonical rollback
-package restores the prior
-`litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`
-baseline if needed.
+The prod overlay pins the prepared `jya0-v1.108.34-prod` gateway digest above.
+Live prod still runs the prior `jya0-v1.108.34-prod` image at
+`sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
+until that overlay is rolled out, and the canonical rollback package
+`prod-live-20261229` restores that prior baseline if needed.
 
 The base gateway deployment names the mutable dev channel tag `litellm-src:jya0-v1.108.34-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild
@@ -524,21 +524,23 @@ Peer authentication fails for `litellm` over the unix socket; connect over
 
 ## Rollback
 
-**Canonical: `deploy/rollback/prod-live-20261228/`**, generated from live prod
-at 2026-12-27T22:36:57Z UTC (2026-12-28 +04) by
+**Canonical: `deploy/rollback/prod-live-20261229/`**, generated from live prod
+at 2026-12-28T20:17:29Z UTC (2026-12-29 +04) by
 `scripts/generate_rollback_package.py` before the next prod gateway rollout. It
-pins the live jya0-v1.108.33-prod baseline (gateway, controller, broker and
-sidecar at their exact running digests), adds the Redis `litellm-redis-config`
-ConfigMap and the sanitized CNPG `Cluster adeo-litellm-postgres` spec, and
-restores only the explicit `apply-inputs.txt` set: 30 non-Secret objects, never
-the directory, so `manifest.json` cannot reach kubectl as an object. Credential
-Secrets are preserve-only in both `adeo-litellm` and `redis`, validated for
-presence, never applied. The script never deletes, never prunes, fails closed on
-any drift, wrong image, wrong context or failed health check:
+pins the live jya0-v1.108.34-prod baseline at
+`sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
+(gateway, controller, broker and sidecar at their exact running digests), adds
+the Redis `litellm-redis-config` ConfigMap and the sanitized CNPG `Cluster
+adeo-litellm-postgres` spec, and restores only the explicit `apply-inputs.txt`
+set: 30 non-Secret objects, never the directory, so `manifest.json` cannot reach
+kubectl as an object. Credential Secrets are preserve-only in both
+`adeo-litellm` and `redis`, validated for presence, never applied. The script
+never deletes, never prunes, fails closed on any drift, wrong image, wrong
+context or failed health check:
 
 ```bash
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"
-bash deploy/rollback/prod-live-20261228/rollback.sh
+bash deploy/rollback/prod-live-20261229/rollback.sh
 ```
 
 Stateful caveats: the release creates dedicated cache and coordination Redis
@@ -550,22 +552,23 @@ the release-created objects are listed in `release-created.txt` and remain for
 optional explicit cleanup with no automatic delete or prune. The captured CNPG
 `Cluster` restores config/spec only, not data; a parameter change such as
 `max_connections` can restart the Postgres primary. Live prod reports
-`max_connections` 200 while the committed manifest says 500; 200 is insufficient
-for the six-pod connection budget and the package captures the live 200 baseline,
-so rollout is blocked until the planned 500 restart window or measured preflight
-proves adequate headroom. Restoring configuration does not undo Prisma
-migrations; check the newest `_prisma_migrations` row against the capture
-timestamp first. No prod rollout without explicit user approval.
+`max_connections` 500 (matching the committed manifest), and `adeo-litellm-postgres-1`
+is expanded to `600Gi`; the captured baseline preserves both. Restoring
+configuration does not undo Prisma migrations; check the newest
+`_prisma_migrations` row against the capture timestamp first. No prod rollout
+without explicit user approval.
 
 See `docs/operations/runbooks/rollback.md` for the full contract,
 deliberate exclusions and the migration-compatibility rule.
 
 The older packages are immutable history, not current shell commands:
 
+- `deploy/rollback/prod-live-20261228/` pins the v1.108.33 baseline, superseded
+  by prod-live-20261229.
 - `deploy/rollback/prod-live-20261221/` pins the v1.108.21 baseline, superseded
-  by prod-live-20261228.
+  by prod-live-20261229.
 - `deploy/rollback/prod-live-20261201/` pins the v1.108.5 baseline, superseded
-  by prod-live-20261228.
+  by prod-live-20261229.
 - `deploy/rollback/prod-live-20261119/rollback.sh` deletes the four broker
   objects, which is destructive against the current live broker. Do not run
   it as a rollback.

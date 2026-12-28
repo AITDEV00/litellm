@@ -151,12 +151,12 @@ digest>`. The bare branch tag names the local build and is never pushed, so a
 dev rebuild cannot overwrite bytes prod names. (`litellm-src-deploy-prod` does
 not re-pin; run the pin first, or use the release composite that chains them.)
 
-Current state: the prod overlay pins the
+Current state: the prod overlay pins the prepared
+`litellm-src:jya0-v1.108.34-prod@sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`
+image. Live prod still runs the prior
 `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
-image, and live prod runs that digest after the 2026-12-28 rollout. The
-canonical rollback package restores
-`litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`
-if needed.
+until the prepared rollout is applied. The canonical rollback package
+`prod-live-20261229` restores that live baseline if needed.
 Dev runs the mutable `litellm-src:jya0-v1.108.34-dev` tag with 8 workers and is
 scaled to 0 replicas after the prod rollout prerequisite.
 
@@ -323,7 +323,7 @@ Two scripts own the audited release path; both are tested under
 - `scripts/generate_rollback_package.py` cuts a dated production rollback
   package from live state (sanitized: no secret material, no server noise)
   with a guarded restore script that never deletes objects. The canonical
-  package and its runbook are `deploy/rollback/prod-live-20261228/` and
+  package and its runbook are `deploy/rollback/prod-live-20261229/` and
   `docs/operations/runbooks/rollback.md`.
 
 ## Notes

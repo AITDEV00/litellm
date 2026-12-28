@@ -19,7 +19,7 @@ import yaml
 
 _LAYER_ROOT: Final = Path(__file__).resolve().parents[2]
 _SCRIPT: Final = _LAYER_ROOT / "scripts" / "generate_rollback_package.py"
-_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261228"
+_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261229"
 _HISTORICAL_PACKAGE: Final = _LAYER_ROOT / "deploy" / "rollback" / "prod-live-20261221"
 
 spec: Final = importlib.util.spec_from_file_location("generate_rollback_package", _SCRIPT)
@@ -271,8 +271,8 @@ class TestPackageShape:
     def test_manifest_records_provenance_and_context(self) -> None:
         manifest: Final = json.loads((_PACKAGE / "manifest.json").read_text())
         assert manifest["expected_context"] == grm.EXPECTED_CONTEXT
-        assert manifest["release_preceding"] == "jya0-v1.108.33-prod"
-        assert manifest["baseline_gateway_tag"] == "jya0-v1.108.33-prod"
+        assert manifest["release_preceding"] == "jya0-v1.108.34-prod"
+        assert manifest["baseline_gateway_tag"] == "jya0-v1.108.34-prod"
         assert manifest["captured_at_utc"]
 
     def test_release_created_redis_objects_are_listed_but_not_apply_inputs(self) -> None:

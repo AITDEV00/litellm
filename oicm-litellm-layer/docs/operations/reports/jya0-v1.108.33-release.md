@@ -1,6 +1,6 @@
 # jya0-v1.108.33 prod release record (2026-12-21)
 
-> **Historical release record.** This page preserves the 2026-12-21 release facts and its pre-release rollback package (`deploy/rollback/prod-live-20261221/`). The canonical rollback package for current live prod is `deploy/rollback/prod-live-20261228/`, and current rollout state is in `deploy/README.md` and [deployment](../deployment.md).
+> **Historical release record.** This page preserves the 2026-12-21 release facts and its pre-release rollback package (`deploy/rollback/prod-live-20261221/`). The canonical rollback package for current live prod is `deploy/rollback/prod-live-20261229/`, and current rollout state is in `deploy/README.md` and [deployment](../deployment.md).
 
 Gateway release from branch `jya0-v1.108.33` (runtime source commit `2cfe99e87bf`, hosted_vllm decision image forwarding, orphaned query-engine reap, and routing-strategy sync key fix). Released to dev first, then prod, per the standard two-stage flow.
 
