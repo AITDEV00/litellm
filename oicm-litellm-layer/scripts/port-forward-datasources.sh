@@ -10,7 +10,9 @@
 #   datasource          namespace                 local port  ->  remote
 #   ----------------    ------------------------  ----------      -----
 #   Postgres (Prisma)   adeo-litellm/adeo-litellm-postgres-rw   5432 -> 5432
-#   Redis  (cache)      redis/litellm-redis       16379      ->    6379
+#   Redis cache         redis/litellm-redis-cache 16379      ->    6379
+#   Redis coordination  redis/litellm-redis-coordination 16380 ->  6379
+#   Redis legacy        redis/litellm-redis       16381      ->    6379
 #   Prometheus (metrics)kube-prometheus-stack     9090       ->    9090
 #
 # Prerequisites:
@@ -33,7 +35,9 @@ NAMESPACE_PROM="kube-prometheus-stack"
 
 # local:remote
 POSTGRES_PF="5432:5432"
-REDIS_PF="16379:6379"
+REDIS_CACHE_PF="16379:6379"
+REDIS_COORD_PF="16380:6379"
+REDIS_LEGACY_PF="16381:6379"
 PROM_PF="9090:9090"
 
 VALIDATE=0
@@ -72,11 +76,9 @@ trap cleanup EXIT INT TERM
 
 start_pf() {
     local ns="$1" svc="$2" mapping="$3"
-    if [ "$VALIDATE" = "1" ]; then
-        if ! kubectl -n "$ns" get svc "$svc" >/dev/null 2>&1; then
-            echo "WARN: service $ns/$svc not found; skipping" >&2
-            return
-        fi
+    if ! kubectl -n "$ns" get svc "$svc" >/dev/null 2>&1; then
+        echo "WARN: service $ns/$svc not found; skipping" >&2
+        return
     fi
     log "forwarding $ns/$svc $mapping"
     kubectl -n "$ns" port-forward "svc/$svc" "$mapping" >/tmp/pf_${svc}.log 2>&1 &
@@ -86,17 +88,21 @@ start_pf() {
 # --- Postgres (LiteLLM Prisma DB) ---
 start_pf "$NAMESPACE_LITELLM" "adeo-litellm-postgres-rw" "$POSTGRES_PF"
 
-# --- Redis (cache / auth cache / transaction buffer) ---
-start_pf "$NAMESPACE_REDIS" "litellm-redis" "$REDIS_PF"
+# --- Redis (cache, coordination, and legacy rollback endpoint) ---
+start_pf "$NAMESPACE_REDIS" "litellm-redis-cache" "$REDIS_CACHE_PF"
+start_pf "$NAMESPACE_REDIS" "litellm-redis-coordination" "$REDIS_COORD_PF"
+start_pf "$NAMESPACE_REDIS" "litellm-redis" "$REDIS_LEGACY_PF"
 
 # --- Prometheus (metrics queries for /model/performance, /global spend) ---
 start_pf "$NAMESPACE_PROM" "kube-prometheus-stack-prometheus" "$PROM_PF"
 
 sleep 1
 echo "Port-forwards active (Ctrl+C to stop):"
-echo "  Postgres:   127.0.0.1:5432   (adeo-litellm/adeo-litellm-postgres-rw)"
-echo "  Redis:      127.0.0.1:16379  (redis/litellm-redis)"
-echo "  Prometheus: 127.0.0.1:9090   (kube-prometheus-stack/prometheus)"
+echo "  Postgres:        127.0.0.1:5432   (adeo-litellm/adeo-litellm-postgres-rw)"
+echo "  Redis cache:     127.0.0.1:16379  (redis/litellm-redis-cache)"
+echo "  Redis coord:     127.0.0.1:16380  (redis/litellm-redis-coordination)"
+echo "  Redis legacy:    127.0.0.1:16381  (redis/litellm-redis)"
+echo "  Prometheus:      127.0.0.1:9090   (kube-prometheus-stack/prometheus)"
 
 # Stay alive; on Ctrl+C the trap cleans up.
 while true; do sleep 3600; done

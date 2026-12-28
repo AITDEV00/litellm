@@ -21,7 +21,7 @@ data:
 
     maxmemory 8gb
     maxmemory-policy noeviction
-    maxclients 16384
+    maxclients 32768
 
     timeout 0
     tcp-keepalive 60

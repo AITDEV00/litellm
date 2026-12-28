@@ -7,16 +7,20 @@ proxy loads on startup via `--config /app/config.yaml`.
 
 | File | Environment | Purpose |
 |------|-------------|---------|
-| `deploy/base/gateway/config/litellm-config.yaml` | Production | The **deployed** config, inlined as the `litellm-config` ConfigMap `data.config.yaml`. Models are registered dynamically by the controller (`model_list: []`) |
+| `deploy/base/gateway/config/litellm-config.yaml` | Shared base | Base `litellm-config` ConfigMap `data.config.yaml`; overlays patch the full config for dev and prod. Models are registered dynamically by the controller (`model_list: []`) |
+| `deploy/overlays/dev/gateway/config.yaml` | Dev overlay | Replaces `data.config.yaml` for dev; mirror shared edits here |
+| `deploy/overlays/prod/gateway/config.yaml` | Prod overlay | Replaces `data.config.yaml` for prod; mirror shared edits here |
 | `config/local_dev.yaml` | Local dev | `master_key: os.environ/LITELLM_MASTER_KEY`, no DB persistence |
 | `config/local_test_voice.yaml` | Local test | voice test, `master_key: os.environ/LITELLM_MASTER_KEY` |
 | `config/local_datasource.yaml` | Local datasource | reads `LITELLM_MASTER_KEY` from env |
 
 ## Where the production config lives in the cluster
 
-The production config is the `litellm-config` ConfigMap declared at
-`deploy/base/gateway/config/litellm-config.yaml` and rendered by both overlays.
-When you edit production proxy settings, edit that file, then
+The production config is the `litellm-config` ConfigMap from the prod overlay
+(`deploy/overlays/prod/gateway/config.yaml`), which replaces the base
+`data.config.yaml` wholesale. When you change shared proxy settings, update
+base, dev overlay, and prod overlay together and run the parity/deploy tests;
+then apply prod with
 `python3 scripts/guarded_apply.py prod --target gateway` (with the prod approval env vars) or `make deploy`.
 
 !!! important

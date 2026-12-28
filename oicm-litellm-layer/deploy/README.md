@@ -67,6 +67,14 @@ LITELLM_PROD_APPLY_APPROVAL=approved \
   python3 scripts/guarded_apply.py prod --target gateway   # exits 0
 ```
 
+Before any prod apply, run the read-only preflight checks:
+
+```bash
+python3 scripts/guarded_apply.py prod --check-only   # fails closed without approval
+kubectl kustomize deploy/overlays/prod | kubectl apply --dry-run=server -f -
+kubectl diff -k deploy/overlays/prod   # exit 1 means a diff was found
+```
+
 The dev guard allows dev applies without the prod approval variables
 (`--check-apply-guard dev` exits 0).
 
@@ -153,9 +161,9 @@ when the model has no TPM configured.
 The release adds dedicated cache and coordination Redis StatefulSets/Services in
 namespace `redis` and leaves the existing `litellm-redis` StatefulSet untouched as
 the rollback target. The cache instance uses 32gb maxmemory, `volatile-lru`, a
-128Gi PVC, requests 2 CPU / 8Gi and limits 8 CPU / 48Gi, `maxclients 32768`, and
+128Gi PVC, requests 2 CPU / 8Gi and limits 8 CPU / 48Gi, `maxclients 65536`, and
 `tcp-backlog 4096`. The coordination instance uses 8gb maxmemory, `noeviction`, a
-32Gi PVC, requests 2 CPU / 4Gi and limits 4 CPU / 16Gi, and `maxclients 16384`;
+32Gi PVC, requests 2 CPU / 4Gi and limits 4 CPU / 16Gi, and `maxclients 32768`;
 limiter and gauge keys cannot be evicted there. The prod gateway config points
 `cache_params` at
 `litellm-redis-cache.redis.svc.cluster.local` and `coordination_redis` at

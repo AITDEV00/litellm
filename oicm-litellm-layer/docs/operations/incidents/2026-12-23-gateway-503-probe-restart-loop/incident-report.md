@@ -65,7 +65,7 @@ Load context: 92–97% of gateway concurrency is one client `GOVLINK-APP-PROD-DO
 - The 7.3 GB "high memory" is page cache (file 7.4–7.6 GB; anon ~190 MB; RSS 150–250 MB; 0 OOM/restarts). DB is 134 GB: SpendLogs 130 GB = heap 19 GB + indexes 12 GB + TOAST 98 GB; metadata avg 10.7 KB, `model_map_information` 8.29 KB (~78% of metadata); `p20261221` 18 GB is payload not bloat.
 - Analytics: `Last30dModelsBySpend` 21.7 s / 657 M blocks; `Last30dKeysBySpend` 23.5 s; team daily spend 33.2 s with 469 GiB temp spill (DB total temp 728 GiB). Existing rollup tables: `LiteLLM_DailyModelUsage` is complete (rewritten query ~3.7 ms, matches raw); `LiteLLM_DailyUserSpend`/`LiteLLM_DailyTeamSpend` undercount under load (71–85% on 12/21) -> fix before switching keys/teams. View DDL is owned by `litellm/proxy/db/spend_view_definitions.py` + migration render/check scripts; do not hand-ALTER prod views.
 - No usable read replica (`instances: 1`, `-ro` endpoints empty); `DATABASE_URL_READ_REPLICA` routes all reads; high effort, not the primary fix.
-- Server tuning: CPU limit 1 (35% throttling alert, CFS 25–31% throttled; max 0.81 cores), `max_parallel_workers=32`, `shared_buffers=256MB`, `work_mem=4MB`, `effective_cache_size=4GB`, `maintenance_work_mem=64MB`; checkpoint 255–270 s is completion-target pacing (sync 0.02–0.09 s), not IO failure. Reload-safe tuning exists; static changes (`shared_buffers`, `max_worker_processes`, `wal_buffers`) and the CPU change require a restart of single-instance prod (downtime). Manifest mirror `deploy/prod/litellm-postgres-cluster.yaml` is not applied by the release path.
+- Server tuning (incident-time 2026-12-23 snapshot; current manifest is 2 CPU / 8Gi request, 8 CPU / 16Gi limit, `shared_buffers=4GB`, `effective_cache_size=12GB`, `max_connections=500`, while live prod still reports 200 pending the restart window): CPU limit 1 (35% throttling alert, CFS 25–31% throttled; max 0.81 cores), `max_parallel_workers=32`, `shared_buffers=256MB`, `work_mem=4MB`, `effective_cache_size=4GB`, `maintenance_work_mem=64MB`; checkpoint 255–270 s is completion-target pacing (sync 0.02–0.09 s), not IO failure. Reload-safe tuning exists; static changes (`shared_buffers`, `max_worker_processes`, `wal_buffers`) and the CPU change require a restart of single-instance prod (downtime). Manifest mirror `deploy/prod/litellm-postgres-cluster.yaml` is not applied by the release path.
 - Lock timeouts (79 `55P03`/24 h): 41 advisory lock (`pg_advisory_xact_lock`; 5 s timeout = `SPEND_ROLLUP_LOCK_TIMEOUT_MS`, not 1 s) from spend writer `_write_team_member_spend` holding multiple team locks while idle in transaction >=5.5 s (observed); other 38 on row/index writes (`DailyTagSpend`, `DailyTeamSpend`, `VerificationToken`, `UserTable`). 8 workers/8 schedulers compete for leader lock (TTL 60 s), drain 100 entries/flush, `update_spend` every 10–14 s and skipping; `lock_timeout=30000` calls are janitor/partition DDL, not spend rollup. Deadlocks 3, statement timeouts 42 (analytics).
 - Retention: janitor 60 d, pressure 75 GiB, one state transition per 2 h (one drop/day observed), `activeDeadlineSeconds: 600`, archive 6.65 GiB ledger / 11.6 GB PVC, **no CNPG backup**, one partition already dropped without artifact (`p20260724`), `BatchJobUnhealthy` firing on stale failed jobs, no janitor/disk alerts. 30 d frees ~38 GB (~10 days to drain); 14 d frees ~62 GB (~15 days); large-day dump/verify (18 GB) may exceed 600 s. Config lever `general_settings.spend_logs_metadata_fields.exclude: [model_map_information]` cuts future TOAST ~75% (needs consumer confirmation).
 
@@ -167,6 +167,12 @@ Load context: 92–97% of gateway concurrency is one client `GOVLINK-APP-PROD-DO
 ---
 
 ## 7. Confirmed decisions (2026-12-23)
+
+> **Configuration status (2026-12-28).** The "leave admission control unset"
+> and two-replica decisions below are the 2026-12-23 baseline. The current
+> prepared config runs 6 replicas x 8 Granian workers with admission
+> 320/64/2.0s, Granian backlog 4096/backpressure 512, and no model-level
+> concurrency cap; see section 8.5 and `deploy/README.md`.
 
 The open questions in section 6 were resolved by the user:
 
@@ -340,7 +346,7 @@ The four pending prod migrations were proved against the production database as 
 
 The 2026-12-27 restart capture showed the remaining prod failure mode was load, not the earlier probe bug. An unconfigured streaming key drove one vLLM model (`Qwen/Qwen4-35B-A3B-SUPER-HOT`) to 3,000 to 4,000 in-flight requests. Per-pod CPU saturated the 4-core limit, the event loop could not answer liveness, and kubelet killed every pod at the graceful shutdown limit. The load was amplified by per-stream response-cache deep copies and writes into a 512 MB Redis with `timeout 60` and frequent AOF rewrites, concurrent auth and budget lookups with no single-flight, and a Postgres connection budget that allowed 240 connections against 197 usable
 
-The hardening changes prepared in the tree are:
+The 2026-12-27 draft hardening changes were:
 
 - admission control at 32 in-flight requests per worker with zero queue and a 0.2s timeout, plus Granian `--granian_backlog 512` and `--granian_backpressure 64`
 - model-group concurrency cap support in the v3 limiter through `general_settings.model_max_parallel_requests` using the existing Redis slot gauge and its success, failure, and disconnect releases (the 64-entry Qwen4 cap added during the draft was removed from base, dev, and prod on 2026-12-28)

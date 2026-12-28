@@ -154,7 +154,7 @@ def test_cache_redis_config_is_sized_for_response_cache() -> None:
     config = _conf_values(docs["ConfigMap/litellm-redis-cache-config"])
     assert config["maxmemory"] == "32gb"
     assert config["maxmemory-policy"] == "volatile-lru"
-    assert config["maxclients"] == "32768"
+    assert config["maxclients"] == "65536"
     assert config["tcp-backlog"] == "4096"
     assert config["io-threads"] == "3"
     assert config["hz"] == "20"
@@ -176,7 +176,7 @@ def test_coordination_redis_config_is_noeviction_and_sized() -> None:
     config = _conf_values(docs["ConfigMap/litellm-redis-coordination-config"])
     assert config["maxmemory"] == "8gb"
     assert config["maxmemory-policy"] == "noeviction"
-    assert config["maxclients"] == "16384"
+    assert config["maxclients"] == "32768"
     assert config["tcp-backlog"] == "4096"
 
     resources = docs["StatefulSet/litellm-redis-coordination"]["spec"]["template"]["spec"]["containers"][0][
@@ -235,8 +235,8 @@ def test_redis_connection_pools_fit_under_maxclients_with_headroom(
         ("coordination", coordination_pool, coordination_maxclients),
     ):
         for pods in (replicas, replicas + 1):
-            demand = pods * workers * pool
+            demand = 2 * pods * workers * pool
             assert demand <= int(maxclients * 0.7), (
-                f"{label} Redis with {pods} pods x {workers} workers x {pool} pool demands {demand} "
+                f"{label} Redis with {pods} pods x {workers} workers x {pool} sync+async pools demands {demand} "
                 f"of maxclients={maxclients}, leaving under 30% headroom"
             )

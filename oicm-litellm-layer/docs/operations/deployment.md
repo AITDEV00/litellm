@@ -156,6 +156,13 @@ apply-excluded objects, and for prod also applies the ServiceMonitor. The
 Makefile prod apply targets depend on `prod-apply-guard` and invoke the wrapper
 before any cluster call.
 
+For a read-only prod preflight, run
+`python3 scripts/guarded_apply.py prod --check-only` (it fails closed without
+approval), then `kubectl kustomize deploy/overlays/prod | kubectl apply
+--dry-run=server -f -` and `kubectl diff -k deploy/overlays/prod` (exit 1 means
+a diff was found). See [deploy/README.md](../../deploy/README.md) for the full
+approval flow.
+
 The rustfs bootstrap Job is never part of the main overlays. Apply the main
 overlay first (it creates the referenced ConfigMap and credentials Secret),
 then apply `deploy/overlays/<env>/rustfs-bootstrap` through

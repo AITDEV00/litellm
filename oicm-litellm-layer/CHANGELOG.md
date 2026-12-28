@@ -5,6 +5,19 @@ reverse chronological order (newest first).
 
 ---
 
+## 2026-12-28
+
+### Gateway 10k concurrency hardening and prod rollout preparation (not applied)
+
+- Added request-body streaming and bounded replay, streaming response-cache optimizations, connection-pool and admission control tuning, and overload hardening for 10k concurrent gateway requests.
+- Kept router fallback streaming chunks lazy, bounded Anthropic stream-cache buffering at `max_response_bytes`, added reiterable JSON request bodies for retry-safe streaming calls, aligned Lua demand mirroring and disconnect billing, and restored cache-key parity for nested custom values.
+- Prepared 6 gateway replicas on `adeo-gpu-03`, 8 Granian workers per pod, admission `320/64/2.0s`, Granian backlog 4096 / backpressure 512, cache streaming enabled with `max_response_bytes: 65536`, cache pool 256, and coordination pool 128.
+- Added dedicated prod `litellm-redis-cache` and `litellm-redis-coordination` StatefulSets/Services (`maxclients 65536` / `32768`), with the legacy `litellm-redis` kept as the rollback target; Postgres manifest tuning sets `max_connections 500`, `shared_buffers 4GB`, and `effective_cache_size 12GB` (live prod still reports 200 pending a restart window).
+- Removed the `model_max_parallel_requests` 64-entry cap from base, dev, and prod config; limiter support remains available for deliberate future caps.
+- Fixed the rollback `diff_review` helper to write outside a read-only package, refreshed rollback checksums, and updated deployment, incident, performance, MCP, structure, datasource, config, and README references for the current fleet and Redis split.
+- Pinned the prepared prod overlay to `litellm-src:jya0-v1.108.34-prod@sha256:9a03b6067c8476b7b386357af1307e0c1698f6f876d26584e306fcd31bb20ce3`, validated dry-run and the `prod-live-20261228` rollback package, and updated deployment/incident/performance docs.
+- Prod remains unapplied and unchanged at `jya0-v1.108.33-prod` until explicit rollout approval.
+
 ## 2026-11-02 (later)
 
 ### Upstream merge v1.106.1 -> v1.106.6 executed with the full 8-step process

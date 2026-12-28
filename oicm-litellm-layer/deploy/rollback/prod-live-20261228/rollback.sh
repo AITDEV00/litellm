@@ -111,13 +111,14 @@ server_dry_run() {
 
 diff_review() {
   local status=0
-  kubectl diff "${INPUTS[@]}" > "$here/last-diff.txt" 2>&1 || status=$?
+  local diff_file="${ROLLBACK_DIFF_FILE:-${TMPDIR:-/tmp}/litellm-rollback-last-diff.txt}"
+  kubectl diff "${INPUTS[@]}" > "$diff_file" 2>&1 || status=$?
   case "$status" in
     0) echo "   no differences: live already matches this package" ;;
-    1) echo "   differences found; review $here/last-diff.txt" ;;
-    *) fail "kubectl diff failed with status $status; see $here/last-diff.txt" ;;
+    1) echo "   differences found; review $diff_file" ;;
+    *) fail "kubectl diff failed with status $status; see $diff_file" ;;
   esac
-  sed -n '1,200p' "$here/last-diff.txt" || true
+  sed -n '1,200p' "$diff_file" || true
   if [ "${ROLLBACK_YES:-0}" != "1" ]; then
     printf 'Review the diff above. Restore this package? (yes/no) '
     read -r answer

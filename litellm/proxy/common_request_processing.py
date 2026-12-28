@@ -568,6 +568,13 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
     ) and not _assembled_model_is_the_name_the_client_asked_for(request_data, partial_response.model)
     if isinstance(wrapper_model, str) and wrapper_model and not builder_recovered_the_routed_model:
         partial_response.model = wrapper_model
+    additional_cost: Final = logging_obj.model_call_details.get("additional_response_cost")
+    if (
+        isinstance(partial_response, ModelResponse)
+        and isinstance(additional_cost, (int, float))
+        and additional_cost > 0
+    ):
+        cast(dict[str, object], partial_response.hidden_params).pop("response_cost", None)
     partial_usage: Final = getattr(partial_response, "usage", None)
     if isinstance(partial_usage, Usage):
         backfill_missing_cache_usage_fields(partial_usage)

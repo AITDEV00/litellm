@@ -20,7 +20,7 @@ data:
 
     maxmemory 32gb
     maxmemory-policy volatile-lru
-    maxclients 32768
+    maxclients 65536
 
     timeout 0
     tcp-keepalive 60

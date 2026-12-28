@@ -73,42 +73,32 @@ kubectl cluster-info   # reachable via tunnel
 
 ## STEP 2 — Port-forward the datasources
 
-Use the provided script for Postgres, Prometheus, and the legacy
-`svc/litellm-redis` Service. The script does not yet forward the split cache and
-coordination Services, so add those forwards separately when validating against
-the current prod Redis topology.
+The provided script forwards Postgres, Prometheus, the split
+`svc/litellm-redis-cache` and `svc/litellm-redis-coordination` Services, and the
+legacy `svc/litellm-redis` rollback endpoint. Services that are not present on
+the current cluster are skipped with a warning.
 
 ```bash
 cd oicm-litellm-layer/scripts
 ./port-forward-datasources.sh --validate
 ```
 
-Expected output:
+Expected output on a split-Redis cluster:
 
 ```
 Port-forwards active (Ctrl+C to stop):
-  Postgres:   127.0.0.1:5432   (adeo-litellm/adeo-litellm-postgres-rw)
-  Redis:      127.0.0.1:16379  (redis/litellm-redis)   # legacy endpoint
-  Prometheus: 127.0.0.1:9090   (kube-prometheus-stack/prometheus)
+  Postgres:        127.0.0.1:5432   (adeo-litellm/adeo-litellm-postgres-rw)
+  Redis cache:     127.0.0.1:16379  (redis/litellm-redis-cache)
+  Redis coord:     127.0.0.1:16380  (redis/litellm-redis-coordination)
+  Redis legacy:    127.0.0.1:16381  (redis/litellm-redis)
+  Prometheus:      127.0.0.1:9090   (kube-prometheus-stack/prometheus)
 cluster-info: API reachable via tunnel
-```
-
-For the split cache/coordination datasources, use raw commands (or stop the
-script's legacy Redis forward first so port 16379 is free):
-
-```bash
-kubectl -n adeo-litellm port-forward svc/adeo-litellm-postgres-rw 5432:5432 &
-kubectl -n redis port-forward svc/litellm-redis-cache 16379:6379 &
-kubectl -n redis port-forward svc/litellm-redis-coordination 16380:6379 &
-kubectl -n kube-prometheus-stack port-forward svc/kube-prometheus-stack-prometheus 9090:9090 &
-# Legacy endpoint, only when testing pre-split or rollback behavior:
-# kubectl -n redis port-forward svc/litellm-redis 16381:6379 &
 ```
 
 Verify each is bound:
 
 ```bash
-ss -tlnp | grep -E ':5432|:16379|:16380|:9090'
+ss -tlnp | grep -E ':5432|:16379|:16380|:16381|:9090'
 ```
 
 ---

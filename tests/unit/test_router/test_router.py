@@ -3269,6 +3269,62 @@ async def test_acompletion_streaming_iterator():
 
 
 @pytest.mark.asyncio
+async def test_acompletion_streaming_iterator_keeps_chunks_lazy_until_requested():
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    class LazyChunkStream:
+        model = "gpt-4"
+        custom_llm_provider = "openai"
+        logging_obj = MagicMock()
+
+        def __init__(self) -> None:
+            self.chunks_access_count = 0
+            self._chunks = [
+                ModelResponseStream(
+                    id="chatcmpl-lazy",
+                    created=1,
+                    model="gpt-4",
+                    object="chat.completion.chunk",
+                    choices=[StreamingChoices(index=0, delta=Delta(content=text))],
+                )
+                for text in ("hello", " world")
+            ]
+            self._index = 0
+
+        @property
+        def chunks(self) -> list[ModelResponseStream]:
+            self.chunks_access_count += 1
+            return self._chunks
+
+        def __aiter__(self) -> "LazyChunkStream":
+            return self
+
+        async def __anext__(self) -> ModelResponseStream:
+            if self._index >= len(self._chunks):
+                raise StopAsyncIteration
+            chunk = self._chunks[self._index]
+            self._index += 1
+            return chunk
+
+    router = litellm.Router(
+        model_list=[{"model_name": "gpt-4", "litellm_params": {"model": "gpt-4", "api_key": "fake"}}]
+    )
+    source = LazyChunkStream()
+    stream = await router._acompletion_streaming_iterator(
+        model_response=source,
+        messages=[{"role": "user", "content": "Hello"}],
+        initial_kwargs={"model": "gpt-4", "stream": True},
+    )
+
+    assert source.chunks_access_count == 0
+    seen = [chunk async for chunk in stream]
+    assert len(seen) == 2
+    assert source.chunks_access_count == 0
+    assert stream.chunks is source._chunks
+    assert source.chunks_access_count == 1
+
+
+@pytest.mark.asyncio
 async def test_acompletion_streaming_iterator_reraises_original_exception_when_available():
     """Async: when the mid-stream MidStreamFallbackError wraps a real provider
     exception (original_exception), the router must re-raise that original

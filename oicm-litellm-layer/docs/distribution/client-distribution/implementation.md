@@ -109,9 +109,12 @@ Those gateway figures are the 2026-10-12 read and are kept as the plan's startin
    `spec.template`), the recovery is written down next to the object rather
    than performed by hand: see "Idempotency and re-apply" in Phase 1.
 4. Once dev is verified and the manifests are known-good, prod gets **one
-   round of clean `kubectl apply -k deploy/overlays/prod`** (plus the
-   ImagePull restart the Makefile performs). No incremental prod changes, no
-   prod-specific hand edits: prod receives exactly the bytes dev validated.
+   guarded apply through `python3 scripts/guarded_apply.py prod --target gateway`**
+   with both required approval env vars, followed by the rollout restart
+   (`LITELLM_PROD_APPLY_APPROVAL=approved` and
+   `LITELLM_PROD_APPROVAL_REFERENCE=<ref>`). The guard fails closed without
+   approval. No incremental prod changes, no prod-specific hand edits: prod
+   receives exactly the bytes dev validated.
 
 Why this is safe here: dev and prod share the same image tag
 (`litellm-src:$(LITELLM_SRC_TAG)`, per the Makefile caveat), so the dev
@@ -657,14 +660,15 @@ The single prod round (this is the entire prod change):
    already in the image bytes (same tag, from the dev build). So the actual
    prod delta at this point is: the prod `LITELLM_PUBLIC_BASE_URL` value (if
    not yet present), the image pin (if the tag moved), and nothing else.
-2. `kubectl apply -k deploy/overlays/prod` — one clean apply of the
-   known-good manifests. This picks up: RustFS (already running, no-op
-   diff), the NetworkPolicy (no-op, already applied with dev), the gateway
-   env vars, and the image pin. Then
+2. `LITELLM_PROD_APPLY_APPROVAL=approved
+   LITELLM_PROD_APPROVAL_REFERENCE=<ref> python3 scripts/guarded_apply.py prod
+   --target gateway` — one guarded apply of the known-good manifests. This
+   picks up: RustFS (already running, no-op diff), the NetworkPolicy (no-op,
+   already applied with dev), the gateway env vars, and the image pin. Then
    `kubectl -n adeo-litellm rollout restart deployment/litellm-proxy` +
-   `rollout status` (or `make litellm-src-release` once, which does build +
-   pin + apply + restart in one step — but since the image is already
-   pushed from the dev phase, the apply-and-restart alone is the cleanest
+   `rollout status` (or `make litellm-src-release-prod` once, which does
+   build + pin + guarded apply + restart in one step — but since the image is
+   already pushed from the dev phase, apply-and-restart alone is the cleanest
    single prod action).
 3. Verify prod: `curl -fsSL https://litellm.ecouncil.ae/install`,
    `/install/manifest.json`, and one full user journey (install -> login ->

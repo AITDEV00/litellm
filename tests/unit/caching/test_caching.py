@@ -1827,6 +1827,14 @@ def _legacy_get_cache_key_material(cache: Cache, kwargs: dict[str, object]) -> s
     return cache.scoped_cache_key(cache._add_namespace_to_cache_key(hashed, **kwargs), kwargs)
 
 
+class _DistinctStrRepr:
+    def __str__(self) -> str:
+        return "str-value"
+
+    def __repr__(self) -> str:
+        return "repr-value"
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -1850,6 +1858,10 @@ def _legacy_get_cache_key_material(cache: Cache, kwargs: dict[str, object]) -> s
             "messages": [{"role": "user", "content": "order"}],
             "top_p": 0.9,
             "temperature": 0.7,
+        },
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": {"custom": _DistinctStrRepr()}}],
         },
     ],
 )

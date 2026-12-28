@@ -6,7 +6,9 @@ import pytest
 
 from litellm.proxy.common_utils.request_body_stream import (
     INLINE_REPLAY_THRESHOLD_BYTES,
+    ReiterableJSONBody,
     ReplayableJSONBody,
+    SyncReiterableJSONBody,
     ReplayBodyLimitExceeded,
     RequestBodySpool,
     aiter_json_bytes,
@@ -181,6 +183,21 @@ def test_replayable_json_body_closes_its_spool_when_the_stream_is_closed_early()
     assert spool.closed is True
     with pytest.raises(ValueError):
         spool.write(b"x")
+
+
+def test_reiterable_json_body_starts_over_for_each_consumer() -> None:
+    body: Final = SyncReiterableJSONBody(_COMPLEX_VALUE)
+    expected: Final = json.dumps(_COMPLEX_VALUE).encode("utf-8")
+    assert b"".join(body) == expected
+    assert b"".join(body) == expected
+
+
+@pytest.mark.asyncio
+async def test_reiterable_json_body_async_starts_over_for_each_consumer() -> None:
+    body: Final = ReiterableJSONBody(_COMPLEX_VALUE)
+    expected: Final = json.dumps(_COMPLEX_VALUE).encode("utf-8")
+    assert b"".join([chunk async for chunk in body]) == expected
+    assert b"".join([chunk async for chunk in body]) == expected
 
 
 @pytest.mark.asyncio

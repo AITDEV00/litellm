@@ -128,7 +128,6 @@ def convert_tool_call_to_json_mode(
 # the original string (including content that starts with whitespace).
 _REPLAY_CONTENT_SLICE_RE: Final = re.compile(r"\s*\S+\s*", re.UNICODE)
 _REPLAY_MAX_FRAMES: Final = 128
-_REPLAY_ABSENT: Final = object()
 
 
 def _split_assembled_content_for_replay(content: str | None) -> list[str]:

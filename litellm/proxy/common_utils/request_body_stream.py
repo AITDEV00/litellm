@@ -76,13 +76,12 @@ async def aiter_json_bytes(value: object, *, chunk_size: int = JSON_STREAM_CHUNK
         yield chunk
 
 
-def _contains_string_longer_than(value: object, max_chars: int) -> bool:
+def _iter_payload_strings(value: object) -> Iterator[str]:
     stack: Final[list[object]] = [value]  # mutable-ok: iterative walk avoids recursion depth limits
     while stack:
         item = stack.pop()
         if isinstance(item, str):
-            if len(item) > max_chars:
-                return True
+            yield item
             continue
         if isinstance(item, Mapping):
             stack.extend(item.keys())
@@ -90,26 +89,19 @@ def _contains_string_longer_than(value: object, max_chars: int) -> bool:
             continue
         if isinstance(item, (list, tuple, set, frozenset)):
             stack.extend(item)
-    return False
+
+
+def _contains_string_longer_than(value: object, max_chars: int) -> bool:
+    return any(len(text) > max_chars for text in _iter_payload_strings(value))
 
 
 def json_payload_requires_streaming(value: object, *, threshold_chars: int = JSON_STREAM_CHUNK_BYTES) -> bool:
     """Return whether JSON string content is large enough to warrant chunked provider encoding."""
-    stack: Final[list[object]] = [value]  # mutable-ok: iterative walk avoids recursion depth limits
     total_chars = 0  # rebind-ok: running string-size total while walking the payload
-    while stack:
-        item = stack.pop()
-        if isinstance(item, str):
-            total_chars += len(item)
-            if total_chars > threshold_chars:
-                return True
-            continue
-        if isinstance(item, Mapping):
-            stack.extend(item.keys())
-            stack.extend(item.values())
-            continue
-        if isinstance(item, (list, tuple, set, frozenset)):
-            stack.extend(item)
+    for text in _iter_payload_strings(value):
+        total_chars += len(text)
+        if total_chars > threshold_chars:
+            return True
     return False
 
 
@@ -355,6 +347,26 @@ class RequestBodySpool:
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
         self.close()
+
+
+class ReiterableJSONBody:
+    """Async JSON body that restarts from the beginning for every consumer, including HTTP retries."""
+
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return aiter_json_bytes(self._value)
+
+
+class SyncReiterableJSONBody:
+    """Sync JSON body that restarts from the beginning for every consumer, including HTTP retries."""
+
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def __iter__(self) -> Iterator[bytes]:
+        return iter_json_bytes(self._value)
 
 
 class ReplayableJSONBody:

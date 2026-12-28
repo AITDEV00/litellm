@@ -8,7 +8,7 @@
 
 Prove that the current bounded Prisma shutdown change keeps one engine per live worker through Granian worker recycling, and use that evidence to gate rollout of existing commits. Optionally measure the existing in-container PgBouncer in dev, only after the lifecycle verification passes. No new engine ownership, reaper, cache, pooling, or observability implementation is authorized here
 
-This plan corrects two earlier wrong estimates. Prisma's actual pool fallback is 10 per engine; the initial 100 value in the CLI is overwritten. At two pods and four workers, the maximum writer pool is 80, not 800. A healthy client cannot exceed its own pool limit, so allocation leakage must be tested by process ownership and database provenance, not inferred from a total backend count. Without that census proof, no claim of a single root cause or complete incident resolution is justified
+This plan corrects two earlier wrong estimates. Prisma's actual pool fallback is 10 per engine; the initial 100 value in the CLI is overwritten. At the plan-time two pods and four workers, the maximum writer pool was 80, not 800; the current fleet is 6 replicas x 8 workers with `database_connection_pool_limit: 6`. A healthy client cannot exceed its own pool limit, so allocation leakage must be tested by process ownership and database provenance, not inferred from a total backend count. Without that census proof, no claim of a single root cause or complete incident resolution is justified
 
 The second correction is important for verification: **uvicorn/gunicorn run a supervisor orphan reaper but the Granian server path does not call it**. Clean handler shutdown can retire an engine correctly while a worker's parent-docked orphan can still survive. Healthy HTTP requests and green unit tests do not prove orphan prevention
 
@@ -28,12 +28,12 @@ The other bug of a database registry outage exposed as `Invalid model name` rema
 | Start existing bundled PgBouncer | Dormant first-class support in `proxy/db/pgbouncer.py`; image includes pinned PgBouncer 1.26.0; small deployment-only delta | Optional dev A/B experiment, not the first cause-fixing action and not automatic production rollout |
 | Change `database_connection_pool_limit` from 10 | Only render-compatible config; does raise or lower actual concurrent server connection budget | Use only as a measured rollback/diagnostic experiment, not an arbitrary permanent number |
 | Add PgBouncer defaults explicitly while enabling it | Two additional environment values in the same declarative manifest | Prefer leave default 20 for first proof; cap 10 is optional because four Prisma workers can otherwise expose 40 clients to one pool |
-| Change PostgreSQL `max_connections` 200 | Restart and resource consequences; configured upstream has one CPU, shared_buffers 256MB, 8GiB memory limit | Do not change without actual database concurrency and memory evidence |
+| Change PostgreSQL `max_connections` 200 | Restart and resource consequences; current manifest is 2 CPU / 8Gi request and 8 CPU / 16Gi limit, `shared_buffers 4GB`, `effective_cache_size 12GB`, `max_connections 500`, while live prod still reports 200 pending the planned restart window | Do not change without actual database concurrency and memory evidence |
 | New cache, registry cache, metrics endpoint, an alternate pooler or an automatic budget enforcer | New request/degrade or lifecycle semantics, extra code ownership, merge surface | Exclude from this work. Reuse existing startup `postgres_connection_budget_message`, CNPG exporter and pgbouncer `SHOW POOLS` measurements |
 
 ## Dated evidence, not present-day guarantees
 
-On 2026-11-28T20:47:53Z the dev gateway `litellm-proxy-dev` had one worker and a digest ending `4e38b36c090503d...`. Prod `litellm-proxy` had two pods and four workers, with image ID `litellm-src:jya0-v1.108.5-prod@sha256:754159cc12a773d1ce253c701d20bf6315ccd8a3a155c31505bf4b8acc8c500b`. Those observations are a prior example, not a rollback target
+On 2026-11-28T20:47:53Z the dev gateway `litellm-proxy-dev` had one worker and a digest ending `4e38b36c090503d...`. Prod `litellm-proxy` then had two pods and four workers (plan-time observation; current prepared shape is 6 replicas x 8 workers), with image ID `litellm-src:jya0-v1.108.5-prod@sha256:754159cc12a773d1ce253c701d20bf6315ccd8a3a155c31505bf4b8acc8c500b`. Those observations are a prior example, not a rollback target
 
 The two prod pods carried 17 and 15 query-engine processes. Thirteen and eleven were adopted by PID 1 respectively, alongside the four live workers. This must be re-measured with a sanitized census. Every baseline measurement used in the release decision must include its collection time, Deployment revision and immutable image ID
 

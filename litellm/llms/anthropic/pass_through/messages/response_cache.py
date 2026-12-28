@@ -47,6 +47,7 @@ class AnthropicMessagesStreamCacheWriter:
         self.caching_handler = caching_handler
         self._collected_stream: bytearray = bytearray()
         self._collected_byte_size: int = 0
+        self._buffer_limit_exceeded: bool = False
         self.persisted = False
         self._hidden_params: dict[str, object] = dict(  # mutable-ok: callers stamp cache_key in here
             stream.hidden_params if isinstance(stream, AnthropicMessagesStreamingResponse) else _EMPTY_MAPPING
@@ -91,8 +92,15 @@ class AnthropicMessagesStreamCacheWriter:
             self._persist()
             raise
         chunk_bytes: Final = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
-        self._collected_stream.extend(chunk_bytes)
-        self._collected_byte_size += len(chunk_bytes)
+        if not self._buffer_limit_exceeded:
+            max_response_bytes: Final = getattr(litellm.cache, "max_response_bytes", None)
+            if max_response_bytes is not None and self._collected_byte_size + len(chunk_bytes) > max_response_bytes:
+                self._buffer_limit_exceeded = True
+                self._collected_stream.clear()
+                self._collected_byte_size = 0
+            else:
+                self._collected_stream.extend(chunk_bytes)
+                self._collected_byte_size += len(chunk_bytes)
         return chunk
 
     async def aclose(self) -> None:
@@ -102,9 +110,10 @@ class AnthropicMessagesStreamCacheWriter:
         cache: Final = litellm.cache
         if self.persisted or cache is None:
             return
-        collected_stream_bytes: Final = bytes(self._collected_stream)
-        if not is_message_stop_chunk(collected_stream_bytes) or is_provider_error_chunk(collected_stream_bytes):
-            return
+        if not self._buffer_limit_exceeded:
+            collected_stream_bytes: Final = bytes(self._collected_stream)
+            if not is_message_stop_chunk(collected_stream_bytes) or is_provider_error_chunk(collected_stream_bytes):
+                return
         self.persisted = True
 
         if not self.caching_handler.should_store_result_in_cache(
@@ -112,11 +121,11 @@ class AnthropicMessagesStreamCacheWriter:
             kwargs=self.caching_handler.request_kwargs,
         ):
             return
-        max_response_bytes: Final = getattr(cache, "max_response_bytes", None)
-        if max_response_bytes is not None and self._collected_byte_size > max_response_bytes:
+        if self._buffer_limit_exceeded:
             record_cache_write_skip("max_response_bytes")
             verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
             return
+        collected_stream_bytes = bytes(self._collected_stream)
         preset_cache_key: Final = self.caching_handler.preset_cache_key
         cache_key_override: Final[Mapping[str, object]] = (
             MappingProxyType({"cache_key": preset_cache_key}) if preset_cache_key is not None else _EMPTY_MAPPING

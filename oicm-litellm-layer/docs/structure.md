@@ -66,9 +66,11 @@ oicm-litellm-layer/
 │   │   ├── gateway/                        ← gateway objects (prod names/values)
 │   │   │   ├── kustomization.yaml
 │   │   │   ├── proxy/                      ← Deployment, Service, PDB
-│   │   │   ├── config/litellm-config.yaml  ← proxy ConfigMap (the deployed config)
+│   │   │   ├── config/litellm-config.yaml  ← shared base ConfigMap (overlays replace data.config.yaml)
 │   │   │   └── secrets/                    ← litellm-master-key, litellm-salt-key,
-│   │   │                                      litellm-db-credentials
+│   │   │                                      litellm-db-credentials,
+│   │   │                                      litellm-mcp-source-broker,
+│   │   │                                      litellm-drain-token
 │   │   └── shared/                        ← litellm-hooks ConfigMap + litellm-redis-password
 │   │                                          Secret (unsuffixed; consumed by both envs)
 │   ├── overlays/                      ← kustomize overlays that render what runs
@@ -78,7 +80,9 @@ oicm-litellm-layer/
 │   ├── oicm/                          ← OICM source/exclusion ConfigMaps, service-account Jobs
 │   ├── prod/                          ← non-kustomized prod resources (apply these)
 │   │   ├── discovery-controller.yaml       ← controller Deployment + RBAC + SA
-│   │   ├── litellm-redis.yaml              ← Redis StatefulSet
+│   │   ├── litellm-redis.yaml              ← legacy Redis StatefulSet (rollback target)
+│   │   ├── litellm-redis-cache.yaml        ← dedicated response-cache Redis
+│   │   ├── litellm-redis-coordination.yaml ← dedicated coordinator Redis (noeviction)
 │   │   ├── litellm-ingress.yaml            ← ingress
 │   │   ├── litellm-servicemonitor.yaml     ← Prometheus ServiceMonitor
 │   │   ├── litellm-network-policy-to-adeo.yaml
@@ -86,13 +90,9 @@ oicm-litellm-layer/
 │   │   └── spend-logs-janitor/             ← CronJob + PVC + scripts/sql
 │   ├── dev/                           ← dev variants (controller, exclusions,
 │   │   │                                  postgres, servicemonitor, janitor)
-│   └── rollback/                      ← 2026-11-12 live-production snapshot
-│       ├── gateway.yaml                ← v1.106.6 gateway pinned by digest
-│       ├── controller.yaml             ← current controller pinned by digest
-│       ├── store.yaml                  ← Redis + RustFS declarations
-│       ├── database.yaml               ← Postgres + archive definitions
-│       ├── monitoring.yaml             ← production ServiceMonitor
-│       └── access.yaml                 ← Ingress + network policy
+│   └── rollback/                      ← dated live-production rollback packages
+│       ├── prod-live-20261228/         ← canonical package for the prepared jya0-v1.108.34 rollout
+│       └── prod-live-20261221/         ← historical snapshot (older dated packages remain history)
 │
 ├── docs/                   ← ALL documentation; indexes add status and context
 │   │                          mkdocs.yml nav is the full browsing registry

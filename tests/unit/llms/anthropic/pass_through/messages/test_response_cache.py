@@ -1,5 +1,5 @@
 import asyncio
-from typing import Any, AsyncIterator, Dict, List
+from typing import Any, AsyncIterator, Dict, List, cast
 
 import pytest
 
@@ -146,6 +146,31 @@ async def test_streaming_request_is_replayed_from_cache(local_cache, request_kwa
     assert first == STREAM_EVENTS
     assert second == STREAM_EVENTS
     assert second_stream._hidden_params["cache_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_streaming_cache_writer_stops_buffering_at_max_response_bytes(local_cache) -> None:
+    class _CacheWriterHandler:
+        original_function = "anthropic_messages"
+        request_kwargs: Dict[str, Any] = {}
+        preset_cache_key = None
+
+        @staticmethod
+        def should_store_result_in_cache(original_function: str, kwargs: Dict[str, Any]) -> bool:
+            return True
+
+    local_cache.max_response_bytes = 64
+    chunks = [b"event: content_block_delta\n\n" + b"x" * 32 for _ in range(8)]
+    writer = AnthropicMessagesStreamCacheWriter(
+        _byte_stream(chunks),
+        cast(LLMCachingHandler, _CacheWriterHandler()),
+    )
+
+    received = [chunk async for chunk in writer]
+
+    assert received == chunks
+    assert writer._collected_byte_size == 0
+    assert not writer._collected_stream
 
 
 @pytest.mark.asyncio

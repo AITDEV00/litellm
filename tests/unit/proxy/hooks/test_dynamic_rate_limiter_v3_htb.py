@@ -99,6 +99,39 @@ async def test_verified_premium_priority_counters_roll_over_at_midnight(
 
 
 @pytest.mark.asyncio
+async def test_lua_success_updates_local_demand_mirror(monkeypatch: pytest.MonkeyPatch, verified_license: LicenseCheck):
+    monkeypatch.setattr(litellm, "priority_reservation", {"high": 0.5})
+    handler = DynamicRateLimitHandler(internal_usage_cache=DualCache(), license_verifier=verified_license)
+    model = "lua-mirror"
+    handler.update_variables(
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": model,
+                    "litellm_params": {
+                        "model": "openai/lua-mirror",
+                        "api_key": "test-key",
+                        "api_base": "http://localhost/test",
+                        "rpm": 2,
+                    },
+                }
+            ]
+        )
+    )
+
+    async def _script(keys: list[str], args: list[object]) -> list[int]:
+        return [0, 1, 1]
+
+    monkeypatch.setattr(handler.v3_limiter, "htb_check_and_increment_script", _script)
+    model_group_info = handler.llm_router.get_model_group_info(model_group=model)
+    response = await handler._run_htb_check(model, model_group_info, "high", None)
+
+    assert response["overall_code"] == "OK"
+    cache = handler.internal_usage_cache.dual_cache.in_memory_cache
+    assert cache.get_cache(f"{{htb:{model}}}:{model}:high:demand:requests") == 1
+
+
+@pytest.mark.asyncio
 async def test_priority_weight_allocation(verified_license):
     """
     Test that priority weights are correctly applied instead of equal splitting.

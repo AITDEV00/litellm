@@ -23,7 +23,7 @@ litellm_settings:
     type: redis
     ttl: 3600
     default_in_memory_ttl: 60
-    max_connections: 500
+    max_connections: 256
     socket_timeout: 10.0
   enable_redis_auth_cache: true
   callbacks:

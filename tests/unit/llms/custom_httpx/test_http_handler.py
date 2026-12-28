@@ -1672,6 +1672,33 @@ class _RetryClientHandler(AsyncHTTPHandler):
 
 
 @pytest.mark.asyncio
+async def test_connection_error_retry_restarts_reiterable_json_body():
+    from litellm.proxy.common_utils.request_body_stream import ReiterableJSONBody
+
+    body: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "x" * 70000}]}
+    expected: Final = json.dumps(body).encode("utf-8")
+    retried: Final[list[bytes]] = []  # mutable-ok: async closure capture buffer
+
+    async def raise_after_partial_read(request: httpx.Request) -> httpx.Response:
+        async for first_chunk in request.stream:
+            assert first_chunk
+            break
+        raise httpx.ConnectError("connection dropped mid-body", request=request)
+
+    async def capture_and_succeed(request: httpx.Request) -> httpx.Response:
+        retried.append(b"".join([chunk async for chunk in request.stream]))
+        return httpx.Response(200, request=request)
+
+    first: Final = httpx.AsyncClient(transport=httpx.MockTransport(raise_after_partial_read))
+    retry: Final = httpx.AsyncClient(transport=httpx.MockTransport(capture_and_succeed))
+    async with first, retry:
+        handler: Final = _RetryClientHandler(first=first, retry=retry)
+        await handler.post("https://api.example.com/runs/batch", content=ReiterableJSONBody(body))
+        assert retried == [expected]
+        await handler.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
 async def test_connection_error_retry_forwards_content(method: str):
     captured: Final[list[tuple[str, bytes]]] = []  # mutable-ok: async closure capture buffer

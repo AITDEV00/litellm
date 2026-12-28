@@ -89,7 +89,9 @@ inputs:
 The existing `StatefulSet/litellm-redis` and `Service/litellm-redis` remain the
 rollback target. Rollback restores the captured old Redis config and the old
 `litellm-redis` endpoint. These release-created objects are left untouched for
-optional explicit cleanup; `rollback.sh` never deletes or prunes them.
+optional explicit cleanup; `rollback.sh` never deletes or prunes them. See the
+[rollback runbook](../../../docs/operations/runbooks/rollback.md) for the
+explicit cleanup commands to run only after the restored endpoint is healthy.
 
 ## Credentials are preserve-only
 

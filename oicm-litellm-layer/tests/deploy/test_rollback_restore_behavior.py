@@ -472,6 +472,19 @@ class TestFailClosedBeforeMutation:
         assert "diff failed" in result.stderr
         assert _applied(state) == []
 
+    def test_diff_output_stays_outside_read_only_package(self, tmp_path: Path) -> None:
+        package: Final = _copy_package(tmp_path)
+        package.chmod(0o555)
+        diff_file: Final = tmp_path / "review.diff"
+        try:
+            state: Final = _state(tmp_path)
+            result: Final = _run(package, tmp_path, state, env={"ROLLBACK_DIFF_FILE": str(diff_file)})
+            assert result.returncode == 0, result.stderr
+            assert diff_file.is_file()
+            assert not (package / "last-diff.txt").exists()
+        finally:
+            package.chmod(0o755)
+
     def test_failing_server_dry_run_aborts(self, tmp_path: Path) -> None:
         package: Final = _copy_package(tmp_path)
         state: Final = _state(tmp_path)

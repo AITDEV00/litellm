@@ -142,8 +142,8 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.stream_close import aiter_bytes_then_close
 from litellm.proxy.common_utils.request_body_stream import (
-    aiter_json_bytes,
-    iter_json_bytes,
+    ReiterableJSONBody,
+    SyncReiterableJSONBody,
     json_payload_requires_streaming,
 )
 from litellm.responses.streaming_iterator import (
@@ -655,7 +655,7 @@ class BaseLLMHTTPHandler:
                     else None
                     if stream_json
                     else json.dumps(data),
-                    content=aiter_json_bytes(data) if stream_json else None,
+                    content=ReiterableJSONBody(data) if stream_json else None,
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
@@ -711,7 +711,7 @@ class BaseLLMHTTPHandler:
                     else None
                     if stream_json
                     else json.dumps(data),
-                    content=iter_json_bytes(data) if stream_json else None,
+                    content=SyncReiterableJSONBody(data) if stream_json else None,
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,

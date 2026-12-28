@@ -177,7 +177,10 @@ def _httpx_limits() -> httpx.Limits:
     """The connection pool limits for plain httpx transports and clients.
 
     Reuses the aiohttp limits env contract so the non-aiohttp path never sits on
-    httpx's default 100-connection pool. A non-positive env value means unlimited.
+    httpx's default 100-connection pool. httpx has no per-host concurrency cap,
+    so the per-host env value bounds idle keepalive connections while
+    `max_connections` bounds total concurrent connections. A non-positive env
+    value means unlimited.
     """
     return httpx.Limits(
         max_connections=AIOHTTP_CONNECTOR_LIMIT if AIOHTTP_CONNECTOR_LIMIT > 0 else None,

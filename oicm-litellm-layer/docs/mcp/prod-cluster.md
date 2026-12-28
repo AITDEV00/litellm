@@ -9,7 +9,7 @@ Prod is `deploy/overlays/prod/kustomization.yaml`, which layers four resource gr
 ```yaml
 resources:
   - ../../base/shared      # litellm-hooks ConfigMap, redis password, UNSUFFIXED
-  - ../../base/gateway     # gateway Deployment, Service, PDB, 4 Secrets, config
+  - ../../base/gateway     # gateway Deployment, Service, PDB, 5 Secrets, config
   - ../../base/rustfs      # object store
   - mcp-source-broker      # the feature
 patches:
@@ -22,7 +22,7 @@ The ingresses are **not** in this kustomization. `deploy/prod/litellm-ingress.ya
 ## Pod A: the gateway
 
 - File: `deploy/base/gateway/proxy/deployment.yaml`, patched by `deploy/overlays/prod/gateway/deployment.yaml`.
-- Two replicas, both pinned to node `adeo-gpu-03` because of a Cilium BPF and Submariner return-path limitation documented in the manifest header. Do not add a second gateway node without addressing that.
+- Six replicas, each running 8 Granian workers, all pinned to node `adeo-gpu-03` because of a Cilium BPF and Submariner return-path limitation documented in the manifest header. Do not add a second gateway node without addressing that.
 - Listens on 4000.
 - Prod turns the feature on and wires it with five env vars added by the patch:
 
@@ -42,7 +42,7 @@ The image is digest-pinned so dev rebuilds cannot overwrite prod through its mut
 
 Container `broker` (Python):
 
-- Image `litellm-mcp-broker:jya0-v1.108.5-prod@sha256:2728d6a7...`
+- Image `litellm-mcp-broker:jya0-v1.108.33-prod@sha256:bde15dd8b1ee74a35823277562abd4d76da898a1d205141cf38d80bd4a6c6e2f`
 - Command `python -m litellm.proxy.mcp_source_broker.main`
 - Env: `MCP_SOURCE_BROKER_ENABLED=true`, `MCP_SOURCE_LINK_ENABLED=true`, the pepper and service token, and `DATABASE_URL` from secret `litellm-db-credentials` (the same one the gateway uses).
 - Port 9091, readiness and liveness on `/health`.
@@ -50,7 +50,7 @@ Container `broker` (Python):
 
 Container `source-link` (Go):
 
-- Image `mcp-source-link-worker:jya0-v1.108.5-prod@sha256:ce3c214c...`
+- Image `mcp-source-link-worker:jya0-v1.108.33-prod@sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c`
 - Command `["/source-link", "worker"]`
 - Env: `MCP_SOURCE_LINK_CONTROL_URL=http://127.0.0.1:9091`, service token, `MCP_SOURCE_LINK_DATA_LISTEN=0.0.0.0:9092`, `MCP_SOURCE_LINK_REVERSE_LISTEN=0.0.0.0:8093`.
 - Ports 9092 `link-data`, 8093 `link-tunnel`, readiness `/readyz` on 9092.

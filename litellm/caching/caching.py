@@ -150,7 +150,7 @@ def _update_hasher_with_string_repr(hasher: _BytesHasher, value: str) -> None:
     hasher.update(quote.encode("ascii"))
 
 
-def _update_hasher_with_python_repr(hasher: _BytesHasher, value: object) -> None:
+def _update_hasher_with_python_repr(hasher: _BytesHasher, value: object, *, top_level: bool = False) -> None:
     if isinstance(value, str):
         _update_hasher_with_string_repr(hasher, value)
     elif isinstance(value, list):
@@ -179,7 +179,8 @@ def _update_hasher_with_python_repr(hasher: _BytesHasher, value: object) -> None
             _update_hasher_with_python_repr(hasher, item)
         hasher.update(b"}")
     else:
-        hasher.update(str(value).encode("utf-8"))
+        material: Final = str(value) if top_level else repr(value)
+        hasher.update(material.encode("utf-8"))
 
 
 def _update_hasher_with_param_material(hasher: _BytesHasher, param: str, value: object) -> None:
@@ -189,7 +190,7 @@ def _update_hasher_with_param_material(hasher: _BytesHasher, param: str, value: 
         for offset in range(0, len(value), 8192):
             hasher.update(value[offset : offset + 8192].encode("utf-8"))
     else:
-        _update_hasher_with_python_repr(hasher, value)
+        _update_hasher_with_python_repr(hasher, value, top_level=True)
 
 
 def _extra_body_cache_material(kwargs: Mapping[str, object]) -> str:

@@ -35,9 +35,10 @@ using only LiteLLM's public extension points — **no fork required** (except on
 │                           └──────────────────────────────────┘  │
 │                                                                 │
 │  ┌──────────────┐         ┌──────────────────────────────────┐  │
-│  │   Redis      │◄───────│  Shared cache for multi-replica   │  │
-│  │   (existing) │         └──────────────────────────────────┘  │
-│  └──────────────┘                                               │
+│  │   Redis      │◄───────│  Response cache (cache Redis;     │  │
+│  │ cache/coord  │         │  coordination Redis; legacy       │  │
+│  └──────────────┘         │  litellm-redis is rollback only)  │  │
+│                           └──────────────────────────────────┘  │
 │                                                                 │
 │  ┌──────────────┐         ┌──────────────────────────────────┐  │
 │  │  PostgreSQL  │◄───────│  OICM api_keys table (read-only)  │  │
@@ -53,7 +54,7 @@ using only LiteLLM's public extension points — **no fork required** (except on
 | 1 | Discovery Controller | K8s sidecar | `controller/` | Watch `j-{uuid}` deployments, register/deregister models via LiteLLM API |
 | 3 | VLLM Param Injector | Plugin | `hooks/vllm_param_injector.py` | Relocate vLLM-specific params into `extra_body` via `async_pre_call_hook` (wired in the `litellm-hooks` ConfigMap) |
 | 4 | KEDA Metrics Callback | Plugin | `hooks/keda_metrics.py` | Emit `ml_model_concurrent_requests` Prometheus gauge for KEDA (present in the repo, not currently registered) |
-| 5 | Config Template | Config | `deploy/base/gateway/config/litellm-config.yaml` | LiteLLM proxy configuration (the deployed `litellm-config` ConfigMap) |
+| 5 | Config Template | Config | `deploy/base/gateway/config/litellm-config.yaml` | Base LiteLLM proxy config; dev and prod overlays replace `data.config.yaml` |
 
 Component #2 (a `custom_auth` handler validating keys against OICM's `api_keys` table) and component #6 (the embedding `extra_body` patch) are both **not in use**. Auth is LiteLLM's native virtual-key auth, and the embedding patch is superseded by upstream (see `docs/platform/components/patches.md`).
 
@@ -63,13 +64,19 @@ Component #2 (a `custom_auth` handler validating keys against OICM's `api_keys` 
 # 1. Build and push the discovery controller image (versioned tag, see docs/operations/Makefile-reference.md)
 make controller-release
 
-# 2. Apply the prod manifests (gateway overlay + controller + sources/exclusions)
+# 2. Prod apply requires explicit approval env vars (the guard fails closed):
+#    LITELLM_PROD_APPLY_APPROVAL=approved
+#    LITELLM_PROD_APPROVAL_REFERENCE=<approval-or-change-ref>
 make deploy
 
-# 3. Or roll the gateway image and restart it in one step
+# 3. Or build, pin, guarded-apply, and restart the gateway in one step
 make litellm-src-release-prod
 
 ```
+
+Prod preflight is read-only: `python3 scripts/guarded_apply.py prod --check-only`,
+`kubectl kustomize deploy/overlays/prod | kubectl apply --dry-run=server -f -`,
+and `kubectl diff -k deploy/overlays/prod`. See `deploy/README.md` for details.
 
 There is no Helm chart: everything is applied with `kubectl apply` / kustomize
 from `deploy/` (see `docs/operations/deployment.md`). For a dev iteration use

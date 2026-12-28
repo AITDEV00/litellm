@@ -1,5 +1,12 @@
 # Cache Invalidation Fix: Testing Methodology
 
+> **Status (2026-12-28).** This is a dated validation procedure from branch
+> `jya0-v1.96.2`. Its 2-pod deployment, pod names, `maxUnavailable: 0`, and
+> "both pods" instructions are historical plan-time values. The current base
+> gateway is 6 replicas x 8 Granian workers all on `adeo-gpu-03` with
+> `maxSurge: 0` / `maxUnavailable: 1`; use `deploy/README.md` and
+> `docs/operations/deployment.md` for current rollout commands.
+
 ## Problem
 
 When a team's model list is updated (`/team/update`, `/team/model_add`, `/team/model_delete`), the proxy invalidates the team cache but does NOT invalidate the key caches for keys assigned to that team. Keys cached with the `all-team-models` sentinel carry a frozen `team_models` snapshot (pulled from the `combined_view` SQL JOIN at cache time) that stays stale for up to 60 seconds (in-memory TTL). This means a model removed from a team can still be accessed by keys in that team until the cache expires naturally.

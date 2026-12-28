@@ -310,6 +310,7 @@ class _PROXY_HtbMaxParallelRequestsHandlerV3(_PROXY_MaxParallelRequestsHandler_v
             0,
         ] + sibling_args
 
+        script_response: RateLimitResponse | None = None
         if self.htb_check_and_increment_script is not None:
             redis_cache: Final = self.internal_usage_cache.dual_cache.redis_cache
             request_batch: Final = None if redis_cache is None else active_request_redis_batch(redis_cache)
@@ -323,11 +324,22 @@ class _PROXY_HtbMaxParallelRequestsHandlerV3(_PROXY_MaxParallelRequestsHandler_v
                 )
                 if not isinstance(raw, (list, tuple)):
                     raise TypeError(f"HTB Lua script returned {type(raw).__name__}, expected list")
-                return self._build_htb_response(list(raw), priority_limit, model_limit)
+                script_response = self._build_htb_response(list(raw), priority_limit, model_limit)
             except Exception as e:  # noqa: BLE001 - any Redis/Lua failure degrades to in-memory HTB, never a 500
                 verbose_proxy_logger.error(
                     f"htb_check_and_increment: Redis Lua failed ({type(e).__name__}: {e}). Falling back to in-memory."
                 )
+
+        if script_response is not None:
+            await self._increment_demand_counter(
+                my_demand_window_key,
+                my_demand_counter_key,
+                window_size,
+                ttl,
+                parent_otel_span,
+                local_only=True,
+            )
+            return script_response
 
         await self._increment_demand_counter(
             my_demand_window_key,
@@ -335,7 +347,7 @@ class _PROXY_HtbMaxParallelRequestsHandlerV3(_PROXY_MaxParallelRequestsHandler_v
             window_size,
             ttl,
             parent_otel_span,
-            local_only=True,
+            local_only=self.htb_check_and_increment_script is not None,
         )
         async with self._check_and_increment_lock:
             return await self._htb_in_memory(
