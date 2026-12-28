@@ -152,7 +152,7 @@ dev rebuild cannot overwrite bytes prod names. (`litellm-src-deploy-prod` does
 not re-pin; run the pin first, or use the release composite that chains them.)
 
 Current state: the prod overlay pins the prepared
-`litellm-src:jya0-v1.108.34-prod@sha256:fcb66955eeeb44e43334659fbaf50e19d9d50f20aee08a5546a4053d68abb2e9`
+`litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
 image and has not been rolled out. Live prod still runs
 `litellm-src:jya0-v1.108.33-prod@sha256:085d20360f25e2ac0dbad94e48a9fe02f161c22bf4ffa1dc8a93e2f06ec1dbc6`.
 Dev runs the mutable `litellm-src:jya0-v1.108.34-dev` tag with 1 replica and 8

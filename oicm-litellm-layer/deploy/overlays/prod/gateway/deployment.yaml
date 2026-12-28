@@ -15,7 +15,7 @@ spec:
         - name: litellm
           # Prod pins the exact bytes it validated. The base names the mutable
           # `-dev` channel tag, which every dev rebuild overwrites.
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.34-prod@sha256:fcb66955eeeb44e43334659fbaf50e19d9d50f20aee08a5546a4053d68abb2e9
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341
           env:
             - name: LITELLM_PUBLIC_BASE_URL
               value: "https://litellm.ecouncil.ae"
@@ -103,7 +103,7 @@ spec:
         # data-plane sources it needs; UI, SSO, MCP, provider and drain secrets
         # stay on the gateway container.
         - name: collector
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.34-prod@sha256:fcb66955eeeb44e43334659fbaf50e19d9d50f20aee08a5546a4053d68abb2e9
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341
           imagePullPolicy: Always
           command:
             - python
