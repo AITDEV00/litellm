@@ -15,7 +15,7 @@ import os
 import re
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -29,6 +29,7 @@ from typing import (
     Optional,
     Protocol,
     TypeAlias,
+    TypeVar,
     cast,  # noqa: TID251  # LimitedSizeOrderedDict is untyped; casts only narrow known cache values
 )
 
@@ -512,6 +513,28 @@ _team_object_inflight: Final[  # mutable-ok: shared inflight coalescing map
     MutableMapping[str, asyncio.Task[LiteLLM_TeamTableCachedObj]],
     LimitedSizeOrderedDict(max_size=_TEAM_OBJECT_INFLIGHT_MAX),
 )
+_T = TypeVar("_T")  # rebind-ok: a TypeVar cannot be Final
+
+
+async def _await_coalesced_inflight(
+    inflight: MutableMapping[str, asyncio.Task[_T]],
+    key: str,
+    load: Callable[[], Coroutine[object, object, _T]],
+) -> _T:
+    existing: Final = inflight.get(key)
+    if isinstance(existing, asyncio.Task):
+        return await asyncio.shield(existing)
+    task: Final = asyncio.create_task(load())
+    inflight[key] = task
+
+    def _clear_inflight(_done: object) -> None:
+        if inflight.get(key) is task:
+            inflight.pop(key, None)
+
+    task.add_done_callback(_clear_inflight)
+    return await asyncio.shield(task)
+
+
 _USER_READ_FAILURE_BACKOFF_SECONDS: Final = 1.0
 _USER_READ_FAILURE_BACKOFF_MAX: Final = 10000
 _user_read_failure_backoff: Final[  # mutable-ok: per-cache failure backoff entries expire and evict
@@ -3812,11 +3835,10 @@ async def get_team_object(
             f"{team_id}:{bool(check_db_only)}:{bool(team_id_upsert)}:"
             f"{id(prisma_client)}:{id(user_api_key_cache)}:{id(proxy_logging_obj)}"
         )
-        inflight: Final = _team_object_inflight.get(inflight_key)
-        if isinstance(inflight, asyncio.Task):
-            return await asyncio.shield(inflight)
-        task: Final = asyncio.create_task(
-            _get_team_object_from_user_api_key_cache(
+        return await _await_coalesced_inflight(
+            _team_object_inflight,
+            inflight_key,
+            lambda: _get_team_object_from_user_api_key_cache(
                 team_id=team_id,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
@@ -3826,16 +3848,8 @@ async def get_team_object(
                 key=key,
                 team_id_upsert=team_id_upsert,
                 use_writer=bool(check_db_only),
-            )
+            ),
         )
-        _team_object_inflight[inflight_key] = task
-
-        def _clear_inflight(_done: object) -> None:
-            if _team_object_inflight.get(inflight_key) is task:
-                _team_object_inflight.pop(inflight_key, None)
-
-        task.add_done_callback(_clear_inflight)
-        return await asyncio.shield(task)
     except TeamNotFoundError:
         raise
     except Exception:

@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, TypeAlias
+from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -61,18 +61,10 @@ _CREDENTIAL_VALUES_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
 @dataclass(frozen=True, slots=True)
-class _CooldownDecision:
-    should_cooldown: bool
-
-
-@dataclass(frozen=True, slots=True)
 class _AllowedFailsPolicyDecision:
     allowed_fails_override: int | None
     cooldown_time_override: float | None
     cache_key_suffix: str | None
-
-
-_CooldownEvaluation: TypeAlias = _CooldownDecision | _AllowedFailsPolicyDecision
 
 
 def mark_advisor_orchestration_failure(exception: BaseException) -> None:
@@ -264,34 +256,6 @@ def _should_cooldown_based_on_deployment_policy(
     if decision is None:
         return False
     return should_cooldown_based_on_allowed_fails_policy(
-        litellm_router_instance=litellm_router_instance,
-        deployment=deployment,
-        original_exception=original_exception,
-        allowed_fails_override=decision.allowed_fails_override,
-        cooldown_time_override=decision.cooldown_time_override,
-        cache_key_suffix=decision.cache_key_suffix,
-    )
-
-
-async def _async_should_cooldown_based_on_deployment_policy(
-    litellm_router_instance: LitellmRouter,
-    deployment: str,
-    original_exception: Exception,
-    dep_policy: Mapping[str, int] | None,
-    dep_allowed_fails: int | None,
-    is_single_deployment_model_group: bool,
-) -> bool:
-    decision: Final = _deployment_policy_allowed_fails_decision(
-        litellm_router_instance,
-        deployment,
-        original_exception,
-        dep_policy,
-        dep_allowed_fails,
-        is_single_deployment_model_group,
-    )
-    if decision is None:
-        return False
-    return await async_should_cooldown_based_on_allowed_fails_policy(
         litellm_router_instance=litellm_router_instance,
         deployment=deployment,
         original_exception=original_exception,
@@ -540,7 +504,7 @@ def _evaluate_should_cooldown_deployment(
     exception_status: str | int,
     original_exception: Exception,
     requested_model_group: str | None = None,
-) -> _CooldownEvaluation:
+) -> bool | _AllowedFailsPolicyDecision:
     model_group: Final = litellm_router_instance.get_model_group(id=deployment)
     is_single_deployment_model_group = False
     if model_group is not None and len(model_group) == 1:
@@ -560,7 +524,7 @@ def _evaluate_should_cooldown_deployment(
         and _resolve_allowed_fails_from_policy(dep_policy, original_exception) is None
         and litellm_router_instance.get_allowed_fails_from_policy(original_exception) is None
     ):
-        return _CooldownDecision(False)
+        return False
 
     ## CHECK DEPLOYMENT-LEVEL POLICY FIRST (overrides router-level)
     if dep_policy is not None or dep_allowed_fails is not None:
@@ -572,7 +536,7 @@ def _evaluate_should_cooldown_deployment(
             dep_allowed_fails,
             is_lone_deployment,
         )
-        return _CooldownDecision(False) if decision is None else decision
+        return False if decision is None else decision
 
     ## BASE CASE - single deployment
     if (
@@ -599,25 +563,25 @@ def _evaluate_should_cooldown_deployment(
         )
 
         if exception_status_int == 429 and not is_single_deployment_model_group:
-            return _CooldownDecision(True)
+            return True
         elif percent_fails == 1.0 and total_requests_this_minute >= SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD:
             # Cooldown if all requests failed and we have reasonable traffic
-            return _CooldownDecision(True)
+            return True
         elif (
             percent_fails > DEFAULT_FAILURE_THRESHOLD_PERCENT
             and total_requests_this_minute >= DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
             and not is_single_deployment_model_group  # by default we should avoid cooldowns on single deployment model groups
         ):
             # Only apply error rate cooldown when we have enough requests to make the percentage meaningful
-            return _CooldownDecision(True)
+            return True
 
         elif litellm.should_retry(status_code=exception_status_int) is False:
-            return _CooldownDecision(True)
+            return True
 
-        return _CooldownDecision(False)
+        return False
     else:
         if is_lone_deployment and litellm_router_instance.get_allowed_fails_from_policy(original_exception) is None:
-            return _CooldownDecision(False)
+            return False
         return _AllowedFailsPolicyDecision(
             allowed_fails_override=None,
             cooldown_time_override=None,
@@ -657,8 +621,8 @@ def _should_cooldown_deployment(
         original_exception=original_exception,
         requested_model_group=requested_model_group,
     )
-    if isinstance(evaluation, _CooldownDecision):
-        return evaluation.should_cooldown
+    if isinstance(evaluation, bool):
+        return evaluation
     return should_cooldown_based_on_allowed_fails_policy(
         litellm_router_instance=litellm_router_instance,
         deployment=deployment,
@@ -683,8 +647,8 @@ async def _async_should_cooldown_deployment(
         original_exception=original_exception,
         requested_model_group=requested_model_group,
     )
-    if isinstance(evaluation, _CooldownDecision):
-        return evaluation.should_cooldown
+    if isinstance(evaluation, bool):
+        return evaluation
     return await async_should_cooldown_based_on_allowed_fails_policy(
         litellm_router_instance=litellm_router_instance,
         deployment=deployment,
@@ -692,6 +656,49 @@ async def _async_should_cooldown_deployment(
         allowed_fails_override=evaluation.allowed_fails_override,
         cooldown_time_override=evaluation.cooldown_time_override,
         cache_key_suffix=evaluation.cache_key_suffix,
+    )
+
+
+def _prepare_cooldown_attempt(
+    litellm_router_instance: LitellmRouter,
+    original_exception: Exception,
+    exception_status: str | int,
+    deployment: str | None,
+    time_to_cooldown: float | None,
+    request_kwargs: Mapping[str, object] | None,
+) -> tuple[str, int] | None:
+    verbose_router_logger.debug("checks 'should_run_cooldown_logic'")
+    if (
+        _should_run_cooldown_logic(
+            litellm_router_instance=litellm_router_instance,
+            deployment=deployment,
+            exception_status=exception_status,
+            original_exception=original_exception,
+            time_to_cooldown=time_to_cooldown,
+            request_kwargs=request_kwargs,
+        )
+        is False
+        or deployment is None
+    ):
+        verbose_router_logger.debug("should_run_cooldown_logic returned False")
+        return None
+    verbose_router_logger.debug("Attempting to add %s to cooldown list", deployment)
+    return deployment, cast_exception_status_to_int(exception_status)
+
+
+def _schedule_cooldown_event_callback(
+    litellm_router_instance: LitellmRouter,
+    deployment: str,
+    exception_status: str | int,
+    time_to_cooldown: float | None,
+) -> None:
+    asyncio.create_task(
+        router_cooldown_event_callback(
+            litellm_router_instance=litellm_router_instance,
+            deployment_id=deployment,
+            exception_status=exception_status,
+            cooldown_time=time_to_cooldown,
+        )
     )
 
 
@@ -715,48 +722,35 @@ def set_cooldown_deployments(
     - True if the deployment should be put in cooldown
     - False if the deployment should not be put in cooldown
     """
-    verbose_router_logger.debug("checks 'should_run_cooldown_logic'")
-
-    if (
-        _should_run_cooldown_logic(
-            litellm_router_instance=litellm_router_instance,
-            deployment=deployment,
-            exception_status=exception_status,
-            original_exception=original_exception,
-            time_to_cooldown=time_to_cooldown,
-            request_kwargs=request_kwargs,
-        )
-        is False
-        or deployment is None
-    ):
-        verbose_router_logger.debug("should_run_cooldown_logic returned False")
+    attempt: Final = _prepare_cooldown_attempt(
+        litellm_router_instance=litellm_router_instance,
+        original_exception=original_exception,
+        exception_status=exception_status,
+        deployment=deployment,
+        time_to_cooldown=time_to_cooldown,
+        request_kwargs=request_kwargs,
+    )
+    if attempt is None:
         return False
-
-    exception_status_int: Final = cast_exception_status_to_int(exception_status)
-    verbose_router_logger.debug("Attempting to add %s to cooldown list", deployment)
-
+    deployment_id, exception_status_int = attempt
     if _should_cooldown_deployment(
         litellm_router_instance=litellm_router_instance,
-        deployment=deployment,
+        deployment=deployment_id,
         exception_status=exception_status,
         original_exception=original_exception,
         requested_model_group=requested_model_group,
     ):
         litellm_router_instance.cooldown_cache.add_deployment_to_cooldown(
-            model_id=deployment,
+            model_id=deployment_id,
             original_exception=original_exception,
             exception_status=exception_status_int,
             cooldown_time=time_to_cooldown,
         )
-
-        # Trigger cooldown callback handler
-        asyncio.create_task(
-            router_cooldown_event_callback(
-                litellm_router_instance=litellm_router_instance,
-                deployment_id=deployment,
-                exception_status=exception_status,
-                cooldown_time=time_to_cooldown,
-            )
+        _schedule_cooldown_event_callback(
+            litellm_router_instance=litellm_router_instance,
+            deployment=deployment_id,
+            exception_status=exception_status,
+            time_to_cooldown=time_to_cooldown,
         )
         return True
     return False
@@ -774,47 +768,35 @@ async def async_set_cooldown_deployments(
     requested_model_group: str | None = None,
     request_kwargs: Mapping[str, object] | None = None,
 ) -> bool:
-    verbose_router_logger.debug("checks 'should_run_cooldown_logic'")
-
-    if (
-        _should_run_cooldown_logic(
-            litellm_router_instance=litellm_router_instance,
-            deployment=deployment,
-            exception_status=exception_status,
-            original_exception=original_exception,
-            time_to_cooldown=time_to_cooldown,
-            request_kwargs=request_kwargs,
-        )
-        is False
-        or deployment is None
-    ):
-        verbose_router_logger.debug("should_run_cooldown_logic returned False")
+    attempt: Final = _prepare_cooldown_attempt(
+        litellm_router_instance=litellm_router_instance,
+        original_exception=original_exception,
+        exception_status=exception_status,
+        deployment=deployment,
+        time_to_cooldown=time_to_cooldown,
+        request_kwargs=request_kwargs,
+    )
+    if attempt is None:
         return False
-
-    exception_status_int: Final = cast_exception_status_to_int(exception_status)
-    verbose_router_logger.debug("Attempting to add %s to cooldown list", deployment)
-
+    deployment_id, exception_status_int = attempt
     if await _async_should_cooldown_deployment(
         litellm_router_instance=litellm_router_instance,
-        deployment=deployment,
+        deployment=deployment_id,
         exception_status=exception_status,
         original_exception=original_exception,
         requested_model_group=requested_model_group,
     ):
         await litellm_router_instance.cooldown_cache.async_add_deployment_to_cooldown(
-            model_id=deployment,
+            model_id=deployment_id,
             original_exception=original_exception,
             exception_status=exception_status_int,
             cooldown_time=time_to_cooldown,
         )
-
-        asyncio.create_task(
-            router_cooldown_event_callback(
-                litellm_router_instance=litellm_router_instance,
-                deployment_id=deployment,
-                exception_status=exception_status,
-                cooldown_time=time_to_cooldown,
-            )
+        _schedule_cooldown_event_callback(
+            litellm_router_instance=litellm_router_instance,
+            deployment=deployment_id,
+            exception_status=exception_status,
+            time_to_cooldown=time_to_cooldown,
         )
         return True
     return False

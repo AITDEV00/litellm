@@ -61,14 +61,6 @@ def _as_object_mapping(value: object) -> Mapping[str, object] | None:
     return None
 
 
-async def _async_write_double_cache(
-    cache: DualCache, key: str, value: Mapping[str, object], ttl: int
-) -> None:
-    await cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped
-        key=key, value=value, ttl=ttl
-    )
-
-
 def _is_fresh_health_state(state: object, now: float, expiry_seconds: float) -> bool:
     state_mapping: Final = _as_object_mapping(state)
     if state_mapping is None:
@@ -159,7 +151,9 @@ class DeploymentHealthCache:
                 states,
                 expiry_seconds,
             )
-            await _async_write_double_cache(self.cache, self.CACHE_KEY, merged, int(expiry_seconds))
+            await self.cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped
+                key=self.CACHE_KEY, value=merged, ttl=int(expiry_seconds)
+            )
         except Exception as e:  # noqa: BLE001  # mirror sync path: never fail the background health loop
             verbose_logger.error(
                 "DeploymentHealthCache::async_set_deployment_health_states - Exception: %s",

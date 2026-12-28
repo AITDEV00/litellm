@@ -286,6 +286,11 @@ def _current_format_embedding_entry(entry: object) -> CachedEmbedding | None:
     return cached
 
 
+def _record_oversized_cache_write() -> None:
+    record_cache_write_skip("max_response_bytes")
+    verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+
+
 class LLMCachingHandler:
     def __init__(
         self,
@@ -1219,13 +1224,11 @@ class LLMCachingHandler:
                         max_response_bytes is not None
                         and response_payload_lower_bound_bytes(cacheable_result) > max_response_bytes
                     ):
-                        record_cache_write_skip("max_response_bytes")
-                        verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+                        _record_oversized_cache_write()
                         return
                     result_json: Final = cacheable_result.model_dump_json(exclude_unset=True)
                     if max_response_bytes is not None and len(result_json.encode("utf-8")) > max_response_bytes:
-                        record_cache_write_skip("max_response_bytes")
-                        verbose_logger.debug("LiteLLM Cache: skipping response larger than max_response_bytes")
+                        _record_oversized_cache_write()
                         return
                     create_cache_write_task(
                         lambda: cache.async_add_cache(

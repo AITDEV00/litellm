@@ -258,8 +258,7 @@ class CooldownCache:
     def get_min_cooldown(self, model_ids: Sequence[str], parent_otel_span: Span | None) -> float:
         """Return min cooldown time required for a group of model id's."""
 
-        # Generate the keys for the deployments
-        keys: Final = [f"deployment:{model_id}:cooldown" for model_id in model_ids]
+        keys: Final = [CooldownCache.get_cooldown_cache_key(model_id) for model_id in model_ids]
 
         # Retrieve the values for the keys using mget
         with service_target(ROUTER_COOLDOWNS_TARGET):
@@ -269,7 +268,7 @@ class CooldownCache:
 
     async def async_get_min_cooldown(self, model_ids: Sequence[str], parent_otel_span: Span | None) -> float:
         """Async version of get_min_cooldown."""
-        keys: Final = [f"deployment:{model_id}:cooldown" for model_id in model_ids]
+        keys: Final = [CooldownCache.get_cooldown_cache_key(model_id) for model_id in model_ids]
         with service_target(ROUTER_COOLDOWNS_TARGET):
             results: Final = (
                 await self.cooldown_store.async_batch_get_cache(keys=keys, parent_otel_span=parent_otel_span) or []

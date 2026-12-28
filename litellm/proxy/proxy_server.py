@@ -4718,81 +4718,16 @@ async def _async_write_health_state_to_router_cache(
     unhealthy_endpoints: Sequence[Mapping[str, object]],
     exceptions_by_model_id: Mapping[str, Exception] | None = None,
 ) -> None:
-    from litellm.proxy import health_check as hc
-    from litellm.router_utils.cooldown_handlers import async_set_cooldown_deployments
-    from litellm.router_utils.health_state_cache import DeploymentHealthStateValue
-    from litellm.router_utils.router_callbacks.track_deployment_metrics import (
-        increment_deployment_failures_for_current_minute,
+    from litellm.proxy.oicm_health_state import async_write_health_state_to_router_cache
+
+    await async_write_health_state_to_router_cache(
+        llm_router=llm_router,
+        general_settings=general_settings,
+        healthy_endpoints=healthy_endpoints,
+        unhealthy_endpoints=unhealthy_endpoints,
+        exceptions_by_model_id=exceptions_by_model_id,
+        status_of=_get_endpoint_exception_status,
     )
-
-    _exceptions: Final[Mapping[str, Exception]] = exceptions_by_model_id or MappingProxyType({})
-
-    try:
-        if llm_router is None:
-            return
-        health_check_routing_enabled: Final = llm_router.enable_health_check_routing
-        if not health_check_routing_enabled and not is_healthy_only_listing_default(
-            general_settings  # pyright: ignore[reportUnknownArgumentType]  # legacy general_settings global is untyped
-        ):
-            return
-
-        _effective_unhealthy: Final = (
-            [
-                endpoint
-                for endpoint in unhealthy_endpoints
-                if _get_endpoint_exception_status(endpoint, _exceptions) not in (429, 408)
-            ]
-            if llm_router.health_check_ignore_transient_errors
-            else unhealthy_endpoints
-        )
-
-        states: Final = TypeAdapter(Mapping[str, DeploymentHealthStateValue]).validate_python(
-            hc.build_deployment_health_states(  # pyright: ignore[reportUnknownMemberType]  # untyped builder
-                healthy_endpoints=list(healthy_endpoints),
-                unhealthy_endpoints=list(_effective_unhealthy),
-            )
-        )
-        if states:
-            await llm_router.health_state_cache.async_set_deployment_health_states(states)
-            verbose_proxy_logger.debug(
-                "health_check_routing_state_updated healthy=%d unhealthy=%d",
-                sum(1 for s in states.values() if s.get("is_healthy")),
-                sum(1 for s in states.values() if not s.get("is_healthy")),
-            )
-
-        if not health_check_routing_enabled:
-            return
-
-        for endpoint in unhealthy_endpoints:
-            model_id = endpoint.get("model_id")
-            if not isinstance(model_id, str) or not model_id:
-                continue
-
-            original_exception = _exceptions.get(model_id)
-            if original_exception is None:
-                continue
-
-            raw_status = getattr(original_exception, "status_code", 500)
-            exception_status = raw_status if isinstance(raw_status, int) else 500
-
-            if llm_router.health_check_ignore_transient_errors and exception_status in (429, 408):
-                continue
-
-            increment_deployment_failures_for_current_minute(
-                litellm_router_instance=llm_router,
-                deployment_id=model_id,
-            )
-
-            await async_set_cooldown_deployments(
-                litellm_router_instance=llm_router,
-                original_exception=original_exception,
-                exception_status=exception_status,
-                deployment=model_id,
-                time_to_cooldown=llm_router.cooldown_time,
-            )
-
-    except Exception as e:  # noqa: BLE001  # keep background health loop alive
-        verbose_proxy_logger.warning("Failed to write health state to router cache: %s", str(e))
 
 
 _ADAPTIVE_ROUTER_FLUSH_INTERVAL_SECONDS: Final = 10

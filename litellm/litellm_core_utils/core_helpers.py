@@ -675,8 +675,6 @@ _FAST_DUMP_STREAM_CHUNK_TYPES: Final = frozenset(
         ("openai.types.chat.chat_completion_chunk", "ChatCompletionChunk"),
     }
 )
-
-
 @runtime_checkable
 class _SupportsModelDump(Protocol):
     def model_dump(self) -> object: ...
