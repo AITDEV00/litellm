@@ -176,6 +176,34 @@ def test_get_engine_pid_returns_zero_for_client_with_no_process(disconnected_pri
     assert wrapper._get_engine_pid() == 0
 
 
+def test_get_engine_pid_returns_zero_when_engine_process_is_none():
+    prisma = RealPrisma(use_dotenv=False)
+    setattr(prisma, "_Prisma__engine", SimpleNamespace(process=None))
+    wrapper = PrismaWrapper(original_prisma=prisma, iam_token_db_auth=False)
+
+    assert wrapper._get_engine_pid() == 0
+    assert wrapper._tracked_engine_pid(prisma) == 0
+
+
+@pytest.mark.asyncio
+async def test_recreate_prisma_client_recovers_from_engine_without_process(mock_prisma_binary):
+    mock_prisma = AsyncMock()
+    mock_prisma._engine = SimpleNamespace(process=None)
+
+    wrapper = PrismaWrapper(original_prisma=mock_prisma, iam_token_db_auth=False)
+
+    mock_new_prisma = AsyncMock()
+    mock_prisma_binary.Prisma.return_value = mock_new_prisma
+
+    with patch("os.kill") as mock_kill:
+        result = await wrapper.recreate_prisma_client("postgresql://new")
+
+    assert result is True
+    assert wrapper._original_prisma is mock_new_prisma
+    mock_new_prisma.connect.assert_awaited_once()
+    mock_kill.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_stuck_disconnect_kills_known_engine_pid(cancelled):

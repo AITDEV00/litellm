@@ -54,7 +54,7 @@ class _PrismaProcess(Protocol):
 
 class _PrismaEngine(Protocol):
     @property
-    def process(self) -> _PrismaProcess: ...
+    def process(self) -> _PrismaProcess | None: ...
 
     async def query(self, content: str, *, tx_id: str | None) -> object: ...
 
@@ -119,7 +119,7 @@ class _TrackedPrismaEngine:
         self._detached: frozenset[asyncio.Task[object]] = frozenset()
 
     @property
-    def process(self) -> _PrismaProcess:
+    def process(self) -> _PrismaProcess | None:
         return self._engine.process
 
     def __getattr__(self, name: str) -> object:
@@ -360,9 +360,11 @@ class PrismaWrapper:
         target_prisma: Final = self._original_prisma if prisma_client is None else prisma_client
         engine: Final = self._live_engine(target_prisma)
         if engine is not None:
-            pid: Final = engine.process.pid
-            if isinstance(pid, int):
-                return pid
+            process: Final = engine.process
+            if process is not None:
+                pid: Final = process.pid
+                if isinstance(pid, int):
+                    return pid
         return self._tracked_engine_pid(target_prisma)
 
     @staticmethod
@@ -381,7 +383,10 @@ class PrismaWrapper:
         engine: Final = self._active_drain_tracker.engine
         if engine is None:
             return 0
-        pid: Final = engine.process.pid
+        process: Final = engine.process
+        if process is None:
+            return 0
+        pid: Final = process.pid
         return pid if isinstance(pid, int) else 0
 
     async def _retire_engine_when_drained(

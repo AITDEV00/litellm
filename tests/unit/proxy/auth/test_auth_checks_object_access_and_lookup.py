@@ -10498,6 +10498,7 @@ async def test_delete_cache_key_object_is_best_effort_when_the_cache_backend_fai
     caplog.set_level(logging.WARNING, logger="LiteLLM Proxy")
 
     failing_cache = MagicMock()
+    failing_cache.async_delete_cache = AsyncMock()
     failing_cache.delete_cache = MagicMock()
     failing_logging_obj = MagicMock()
     failing_logging_obj.internal_usage_cache.dual_cache.async_delete_cache = AsyncMock(
@@ -10510,7 +10511,8 @@ async def test_delete_cache_key_object_is_best_effort_when_the_cache_backend_fai
         proxy_logging_obj=failing_logging_obj,
     )
 
-    failing_cache.delete_cache.assert_called_once_with(key=hashed_token)
+    failing_cache.async_delete_cache.assert_awaited_once_with(key=hashed_token)
+    failing_cache.delete_cache.assert_not_called()
     failing_logging_obj.internal_usage_cache.dual_cache.async_delete_cache.assert_awaited_once_with(key=hashed_token)
     assert any("Failed to invalidate cached key entry" in record.getMessage() for record in caplog.records), (
         "a swallowed cache-eviction failure must still be logged, or a stale auth entry goes unnoticed"
@@ -10518,6 +10520,7 @@ async def test_delete_cache_key_object_is_best_effort_when_the_cache_backend_fai
 
     caplog.clear()
     healthy_cache = MagicMock()
+    healthy_cache.async_delete_cache = AsyncMock()
     healthy_cache.delete_cache = MagicMock()
     healthy_logging_obj = MagicMock()
     healthy_logging_obj.internal_usage_cache.dual_cache.async_delete_cache = AsyncMock()
@@ -10528,9 +10531,66 @@ async def test_delete_cache_key_object_is_best_effort_when_the_cache_backend_fai
         proxy_logging_obj=healthy_logging_obj,
     )
 
-    healthy_cache.delete_cache.assert_called_once_with(key=hashed_token)
+    healthy_cache.async_delete_cache.assert_awaited_once_with(key=hashed_token)
+    healthy_cache.delete_cache.assert_not_called()
     healthy_logging_obj.internal_usage_cache.dual_cache.async_delete_cache.assert_awaited_once_with(key=hashed_token)
     assert caplog.records == [], "a healthy eviction must stay silent, and must still reach both caches"
+
+
+@pytest.mark.asyncio
+async def test_delete_cache_team_object_evicts_asynchronously():
+    from litellm.proxy.auth.auth_checks import delete_cache_team_object
+
+    cache = MagicMock()
+    cache.async_delete_cache = AsyncMock()
+    cache.delete_cache = MagicMock()
+    logging_obj = MagicMock()
+    logging_obj.internal_usage_cache.dual_cache.async_delete_cache = AsyncMock()
+
+    with patch(
+        "litellm.proxy.auth.auth_checks.publish_auth_cache_invalidation", new_callable=AsyncMock
+    ) as mock_publish:
+        await delete_cache_team_object(
+            team_id="team-1",
+            team_alias="alias-1",
+            user_api_key_cache=cache,
+            proxy_logging_obj=logging_obj,
+        )
+
+    expected_keys = ("team_id:team-1", "team_alias:alias-1")
+    assert tuple(call.kwargs["key"] for call in cache.async_delete_cache.await_args_list) == expected_keys
+    cache.delete_cache.assert_not_called()
+    assert (
+        tuple(
+            call.kwargs["key"]
+            for call in logging_obj.internal_usage_cache.dual_cache.async_delete_cache.await_args_list
+        )
+        == expected_keys
+    )
+    assert tuple(call.kwargs["cache_key"] for call in mock_publish.await_args_list) == expected_keys
+
+
+@pytest.mark.asyncio
+async def test_delete_cache_access_object_evicts_asynchronously():
+    from litellm.proxy.auth.auth_checks import delete_cache_access_object
+
+    cache = MagicMock()
+    cache.async_delete_cache = AsyncMock()
+    cache.delete_cache = MagicMock()
+    logging_obj = MagicMock()
+    logging_obj.internal_usage_cache.dual_cache.async_delete_cache = AsyncMock()
+
+    await delete_cache_access_object(
+        access_group_id="ag-1",
+        user_api_key_cache=cache,
+        proxy_logging_obj=logging_obj,
+    )
+
+    cache.async_delete_cache.assert_awaited_once_with(key="access_group_id:ag-1")
+    cache.delete_cache.assert_not_called()
+    logging_obj.internal_usage_cache.dual_cache.async_delete_cache.assert_awaited_once_with(
+        key="access_group_id:ag-1"
+    )
 
 
 # ---------------------------------------------------------------------------

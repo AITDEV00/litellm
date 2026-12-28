@@ -639,3 +639,147 @@ async def test_direct_reconnect_probe_success_clears_writer_unavailable(
 
     writer.query_raw.assert_awaited_once_with("SELECT current_setting('transaction_read_only') AS transaction_read_only")
     assert routing.writer_unavailable is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failures", "elapsed", "should_attempt"),
+    (
+        (0, 9.5, False),
+        (0, 10.5, True),
+        (1, 10.5, False),
+        (1, 20.5, True),
+        (2, 20.5, False),
+        (2, 40.5, True),
+    ),
+)
+async def test_failed_reconnect_backoff_grows_with_consecutive_failures(
+    mock_proxy_logging,
+    failures,
+    elapsed,
+    should_attempt,
+):
+    client = PrismaClient(
+        database_url="mock://test", proxy_logging_obj=mock_proxy_logging
+    )
+    now = 1_000_000.0
+    client._db_reconnect_cooldown_seconds = 10
+    client._consecutive_reconnect_failures = failures
+    client._db_last_reconnect_attempt_ts = now - elapsed
+    client._run_reconnect_cycle = AsyncMock(side_effect=RuntimeError("db down"))
+
+    with patch("litellm.proxy.utils.time.time", return_value=now):
+        result = await client.attempt_db_reconnect(reason="backoff_growth")
+
+    assert result is False
+    assert client._run_reconnect_cycle.await_count == (1 if should_attempt else 0)
+
+
+@pytest.mark.asyncio
+async def test_failed_reconnect_backoff_is_bounded_by_cap(mock_proxy_logging):
+    from litellm.proxy.utils import _RECONNECT_BACKOFF_CAP_SECONDS
+
+    now = 1_000_000.0
+    for failures in (8, 50):
+        client = PrismaClient(
+            database_url="mock://test", proxy_logging_obj=mock_proxy_logging
+        )
+        client._db_reconnect_cooldown_seconds = 10
+        client._consecutive_reconnect_failures = failures
+        client._db_last_reconnect_attempt_ts = now - _RECONNECT_BACKOFF_CAP_SECONDS + 1
+        client._run_reconnect_cycle = AsyncMock()
+
+        with patch("litellm.proxy.utils.time.time", return_value=now):
+            skipped = await client.attempt_db_reconnect(reason="backoff_cap_wait")
+
+        client._db_last_reconnect_attempt_ts = now - _RECONNECT_BACKOFF_CAP_SECONDS - 1
+        with patch("litellm.proxy.utils.time.time", return_value=now):
+            attempted = await client.attempt_db_reconnect(reason="backoff_cap_elapsed")
+
+        assert (skipped, attempted, client._run_reconnect_cycle.await_count) == (
+            False,
+            True,
+            1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_successful_reconnect_resets_backoff_to_base_cooldown(mock_proxy_logging):
+    client = PrismaClient(
+        database_url="mock://test", proxy_logging_obj=mock_proxy_logging
+    )
+    now = 1_000_000.0
+    client._db_reconnect_cooldown_seconds = 10
+    client._consecutive_reconnect_failures = 5
+    client._db_last_reconnect_attempt_ts = now
+    client._run_reconnect_cycle = AsyncMock()
+
+    with patch("litellm.proxy.utils.time.time", return_value=now):
+        reconnected = await client.attempt_db_reconnect(reason="recover", force=True)
+    assert reconnected is True
+    assert client._consecutive_reconnect_failures == 0
+
+    with patch("litellm.proxy.utils.time.time", return_value=now + 10.5):
+        recovered_again = await client.attempt_db_reconnect(reason="after_reset")
+
+    assert recovered_again is True
+    assert client._run_reconnect_cycle.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_forced_recreate_declined_resets_backoff(mock_proxy_logging):
+    client = PrismaClient(
+        database_url="mock://test", proxy_logging_obj=mock_proxy_logging
+    )
+    now = 1_000_000.0
+    client._db_reconnect_cooldown_seconds = 10
+    client._consecutive_reconnect_failures = 5
+    client._db_last_reconnect_attempt_ts = now
+    client._engine_confirmed_dead = False
+    client._engine_pid = 0
+    client._start_engine_watcher = AsyncMock()
+    client._cleanup_engine_watcher = MagicMock()
+    client.db.recreate_prisma_client = AsyncMock(return_value=False)
+    client.db.query_raw = AsyncMock(return_value=[{"?column?": 1}])
+
+    with (
+        patch.dict(os.environ, {"DATABASE_URL": "postgresql://test"}),
+        patch("litellm.proxy.utils.time.time", return_value=now),
+    ):
+        declined = await client.attempt_db_reconnect(
+            reason="forced_decline",
+            force=True,
+            force_recreate=True,
+        )
+
+    assert declined is False
+    assert client._consecutive_reconnect_failures == 0
+
+    with (
+        patch.dict(os.environ, {"DATABASE_URL": "postgresql://test"}),
+        patch("litellm.proxy.utils.time.time", return_value=now + 10.5),
+    ):
+        recovered = await client.attempt_db_reconnect(reason="after_decline")
+
+    assert recovered is True
+
+
+@pytest.mark.asyncio
+async def test_force_reconnect_bypasses_backoff_during_sustained_outage(
+    mock_proxy_logging,
+):
+    client = PrismaClient(
+        database_url="mock://test", proxy_logging_obj=mock_proxy_logging
+    )
+    now = 1_000_000.0
+    client._db_reconnect_cooldown_seconds = 10
+    client._consecutive_reconnect_failures = 10
+    client._db_last_reconnect_attempt_ts = now
+    client._run_reconnect_cycle = AsyncMock(side_effect=RuntimeError("db down"))
+
+    with patch("litellm.proxy.utils.time.time", return_value=now):
+        result = await client.attempt_db_reconnect(reason="forced", force=True)
+
+    assert result is False
+    assert client._run_reconnect_cycle.await_count == 1
+    assert client._consecutive_reconnect_failures == 11

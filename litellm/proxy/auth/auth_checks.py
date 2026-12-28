@@ -3496,7 +3496,7 @@ async def delete_cache_team_object(
 
     for key in keys:
         try:
-            user_api_key_cache.delete_cache(key=key)
+            await user_api_key_cache.async_delete_cache(key=key)
 
             ## UPDATE REDIS CACHE ##
             if proxy_logging_obj is not None:
@@ -3558,7 +3558,7 @@ async def delete_cache_key_object(
     key: Final = hashed_token
 
     try:
-        user_api_key_cache.delete_cache(key=key)
+        await user_api_key_cache.async_delete_cache(key=key)
 
         ## UPDATE REDIS CACHE ##
         if proxy_logging_obj is not None:
@@ -3848,7 +3848,7 @@ async def delete_cache_access_object(
 ) -> None:
     key: Final = f"access_group_id:{access_group_id}"
 
-    user_api_key_cache.delete_cache(key=key)
+    await user_api_key_cache.async_delete_cache(key=key)
 
     ## UPDATE REDIS CACHE ##
     if proxy_logging_obj is not None:

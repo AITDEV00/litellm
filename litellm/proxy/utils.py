@@ -5784,6 +5784,7 @@ async def prefetch_config_params(prisma_client: "PrismaClient | None", param_nam
 _WRITER_WRITABILITY_PROBE_SQL: Final = "SELECT current_setting('transaction_read_only') AS transaction_read_only"
 _WRITER_WRITABILITY_PROBE_ROWS: Final = TypeAdapter(list[dict[str, object]])
 _READ_ONLY_RECREATE_BACKOFF_CAP_SECONDS: Final = 600
+_RECONNECT_BACKOFF_CAP_SECONDS: Final = 600
 
 
 class _ForcedRecreateDeclined(Exception):
@@ -7757,6 +7758,14 @@ class PrismaClient:
 
             await asyncio.wait_for(_do_direct_reconnect(), timeout=effective_timeout)
 
+    def _reconnect_backoff_seconds(self) -> float:
+        failures: Final = self._consecutive_reconnect_failures
+        if failures <= 0:
+            return float(self._db_reconnect_cooldown_seconds)
+        exponent: Final = min(failures, 10)
+        scaled: Final = self._db_reconnect_cooldown_seconds * (1 << exponent)
+        return float(max(self._db_reconnect_cooldown_seconds, min(scaled, _RECONNECT_BACKOFF_CAP_SECONDS)))
+
     def _cooldown_applies(self, stale_read_engine: "_StaleReadEngine | None") -> bool:
         """
         Whether the reconnect cooldown should still gate this caller.
@@ -7808,7 +7817,7 @@ class PrismaClient:
         if (
             force is False
             and self._cooldown_applies(stale_read_engine)
-            and now - self._db_last_reconnect_attempt_ts < self._db_reconnect_cooldown_seconds
+            and now - self._db_last_reconnect_attempt_ts < self._reconnect_backoff_seconds()
         ):
             verbose_proxy_logger.debug(
                 "Skipping DB reconnect attempt inside lock due to cooldown. reason=%s",
@@ -7871,8 +7880,10 @@ class PrismaClient:
                     {**self._failed_recreate_generations, stale_read_engine.wrapper: stale_read_engine.generation}
                 )
             verbose_proxy_logger.error(
-                "Prisma DB reconnect failed (%d consecutive). reason=%s error=%s",
+                "Prisma DB reconnect failed (%d consecutive); backing off %ss before the next attempt. "
+                "reason=%s error=%s",
                 self._consecutive_reconnect_failures,
+                self._reconnect_backoff_seconds(),
                 reason,
                 reconnect_err,
             )
@@ -7914,7 +7925,7 @@ class PrismaClient:
         if (
             force is False
             and self._cooldown_applies(stale_read_engine)
-            and now - self._db_last_reconnect_attempt_ts < self._db_reconnect_cooldown_seconds
+            and now - self._db_last_reconnect_attempt_ts < self._reconnect_backoff_seconds()
         ):
             verbose_proxy_logger.debug(
                 "Skipping DB reconnect attempt due to cooldown. reason=%s",

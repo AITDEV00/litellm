@@ -1291,16 +1291,10 @@ async def test_proxy_admin_expired_key_from_cache():
     mock_prisma_client = MagicMock()
 
     # Mock get_key_object to return expired token from cache
-    with (
-        patch(
-            "litellm.proxy.auth.resolvers.store.IdentityStore._resolve_key",
-            new_callable=AsyncMock,
-        ) as mock_get_key_object,
-        patch(
-            "litellm.proxy.auth.user_api_key_auth.delete_cache_key_object",
-            new_callable=AsyncMock,
-        ) as mock_delete_cache,
-    ):
+    with patch(
+        "litellm.proxy.auth.resolvers.store.IdentityStore._resolve_key",
+        new_callable=AsyncMock,
+    ) as mock_get_key_object:
         mock_get_key_object.return_value = expired_token
 
         # Set attributes on proxy_server module (these are imported inside _user_api_key_auth_builder)
@@ -1364,10 +1358,9 @@ async def test_proxy_admin_expired_key_from_cache():
                 f"Param should be abbreviated to 'sk-...XXXX' format. Got: {exc_info.value.param}"
             )
 
-            # Verify that cache deletion was called
-            mock_delete_cache.assert_called_once()
-            call_args = mock_delete_cache.call_args
-            assert call_args[1]["hashed_token"] == hashed_key, "Cache deletion should be called with the hashed key"
+            # Verify that cache deletion ran asynchronously with the hashed key
+            mock_cache.async_delete_cache.assert_awaited_once_with(key=hashed_key)
+            mock_cache.delete_cache.assert_not_called()
         finally:
             # Restore all module-level attributes so subsequent tests are not affected
             for attr, val in _original_values.items():

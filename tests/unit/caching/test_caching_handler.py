@@ -3380,6 +3380,57 @@ async def test_async_cache_write_and_read_around_64kib() -> None:
 
 
 @pytest.mark.asyncio
+async def test_async_cache_write_skips_oversized_response_before_serialization() -> None:
+    cache: Final = setup_cache()
+    cache.max_response_bytes = 64
+    kwargs: Final = {"model": "gpt-4o", "messages": _unique_messages()}
+    handler = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs=kwargs, start_time=_FIXED_START
+    )
+    skipped_before: Final = _cache_write_skip_count("max_response_bytes")
+    pending_before: Final = len(_PENDING_CACHE_WRITES)
+
+    class _MustNotSerializeModelResponse(ModelResponse):
+        def model_dump_json(self, *args: object, **kwargs: object) -> str:
+            raise AssertionError("oversized response must be skipped before serialization")
+
+    oversized: Final = _MustNotSerializeModelResponse(
+        id="chatcmpl-oversized",
+        model="gpt-4o",
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="x" * 128))],
+    )
+    await handler.async_set_cache(
+        result=oversized,
+        original_function=litellm.acompletion,
+        kwargs=kwargs,
+    )
+
+    assert len(_PENDING_CACHE_WRITES) == pending_before
+    assert _cache_write_skip_count("max_response_bytes") == skipped_before + 1
+
+
+@pytest.mark.asyncio
+async def test_async_cache_write_skips_serialized_overhead_over_max_response_bytes_before_task() -> None:
+    cache: Final = setup_cache()
+    cache.max_response_bytes = 65536
+    kwargs: Final = {"model": "gpt-4o", "messages": _unique_messages()}
+    handler = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs=kwargs, start_time=_FIXED_START
+    )
+    skipped_before: Final = _cache_write_skip_count("max_response_bytes")
+    pending_before: Final = len(_PENDING_CACHE_WRITES)
+
+    await handler.async_set_cache(
+        result=_response_with_serialized_size(65537),
+        original_function=litellm.acompletion,
+        kwargs=kwargs,
+    )
+
+    assert len(_PENDING_CACHE_WRITES) == pending_before
+    assert _cache_write_skip_count("max_response_bytes") == skipped_before + 1
+
+
+@pytest.mark.asyncio
 async def test_async_cache_write_skips_anthropic_dict_payload_over_max_response_bytes() -> None:
     cache: Final = setup_cache()
     payload: Final = {
