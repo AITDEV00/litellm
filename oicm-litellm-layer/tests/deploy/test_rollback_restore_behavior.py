@@ -140,7 +140,7 @@ if verb and verb[0] == "get":
         sys.exit(0)
     if kind in ("deployment", "statefulset"):
         workloads = state.get("workloads", {})
-        key = f"{kind}/{name}"
+        key = f"{ns}/{kind}/{name}"
         if selector is not None:
             for pod in state.get("pods", []):
                 print(f"pod/{pod}")
@@ -253,6 +253,9 @@ if verb and verb[0] == "rollout":
     sys.exit(0)
 
 if verb and verb[0] == "exec":
+    if "pgrep -c" in " ".join(argv):
+        print("pgrep: invalid option -- 'c'", file=sys.stderr)
+        sys.exit(1)
     print("1")
     sys.exit(0)
 
@@ -280,7 +283,8 @@ def _state(tmp_path: Path, **overrides) -> Path:
         objects.append(f"{kind}/{name}")
         if kind in ("Deployment", "StatefulSet"):
             plural: Final = "deployment" if kind == "Deployment" else "statefulset"
-            workloads[f"{plural}/{name}"] = {
+            namespace: Final = doc["metadata"].get("namespace", "")
+            workloads[f"{namespace}/{plural}/{name}"] = {
                 ".spec.replicas": "2",
                 ".status.readyReplicas": "2",
                 ".status.replicas": "2",
@@ -680,7 +684,9 @@ class TestImageProvenance:
         assert len(broker) == 2
         assert any("|broker|" in line for line in broker)
         assert any("|source-link|" in line for line in broker)
-        assert broker[0].split("|")[3] != broker[1].split("|")[3]
+        assert broker[0].split("|")[4] != broker[1].split("|")[4]
+        assert any(line.startswith("StatefulSet|redis|litellm-redis|redis|") for line in lines)
+        assert all(len(line.split("|")) == 5 and all(line.split("|")[:4]) for line in lines)
 
 
 def _dual_container_broker(broker_image: str, sidecar_image: str) -> dict:

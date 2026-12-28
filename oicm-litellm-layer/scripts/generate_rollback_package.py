@@ -589,18 +589,20 @@ check_ready_pods() {{
 verify_images() {{
   # Compare every expected workload container image BY CONTAINER NAME against
   # the captured desired value. Container order is never trusted.
-  local line kind name container expected actual
+  local line kind target_namespace name container expected actual
   while IFS= read -r line || [ -n "$line" ]; do
     [ -n "$line" ] || continue
     kind=$(printf '%s' "$line" | cut -d'|' -f1)
-    name=$(printf '%s' "$line" | cut -d'|' -f2)
-    container=$(printf '%s' "$line" | cut -d'|' -f3)
-    expected=$(printf '%s' "$line" | cut -d'|' -f4-)
-    actual=$(kubectl -n "$namespace" get "$kind" "$name" \\
+    target_namespace=$(printf '%s' "$line" | cut -d'|' -f2)
+    name=$(printf '%s' "$line" | cut -d'|' -f3)
+    container=$(printf '%s' "$line" | cut -d'|' -f4)
+    expected=$(printf '%s' "$line" | cut -d'|' -f5-)
+    [ -n "$target_namespace" ] || fail "expected-images line is missing namespace: $line"
+    actual=$(kubectl -n "$target_namespace" get "$kind" "$name" \\
       -o "jsonpath={{.spec.template.spec.containers[?(@.name=='$container')].image}}") \\
-      || fail "cannot read $kind/$name container $container"
+      || fail "cannot read $kind/$name container $container in namespace $target_namespace"
     [ "$actual" = "$expected" ] \\
-      || fail "image mismatch for $kind/$name container $container: expected $expected, live $actual"
+      || fail "image mismatch for $kind/$name container $container in namespace $target_namespace: expected $expected, live $actual"
   done < "$here/expected-images.txt"
 }}
 
@@ -609,7 +611,7 @@ check_pgbouncer() {{
   # pod, transaction pool mode, connection ceilings configured.
   local pod count ini
   for pod in $(kubectl -n "$namespace" get pods -l app=litellm-proxy -o name); do
-    count=$(kubectl -n "$namespace" exec "$pod" -c litellm -- sh -lc 'pgrep -c pgbouncer' 2>/dev/null || true)
+    count=$(kubectl -n "$namespace" exec "$pod" -c litellm -- sh -lc 'pgrep -x pgbouncer | wc -l | tr -d " "' 2>/dev/null || true)
     [ "$count" = "1" ] || fail "$pod does not run exactly one pgbouncer process (found '$count')"
     kubectl -n "$namespace" exec "$pod" -c litellm -- sh -lc \\
       'ini=$(ls /tmp/litellm-pgbouncer-*/pgbouncer.ini | head -1) && grep -q "^pool_mode = transaction" "$ini" && grep -q "^max_db_connections = " "$ini"' \\
@@ -835,7 +837,7 @@ def _images_by_workload(docs: tuple[tuple[str, dict], ...]) -> dict[tuple[str, s
 
 
 def _expected_images_lines(docs: tuple[tuple[str, dict], ...]) -> str:
-    """expected-images.txt: kind|name|container|image, one line per checked container."""
+    """expected-images.txt: kind|namespace|name|container|image, one line per checked container."""
 
     wanted: Final = {(plural, name): names for plural, name, names in WORKLOAD_IMAGES}
     lines: list[str] = []
@@ -844,13 +846,14 @@ def _expected_images_lines(docs: tuple[tuple[str, dict], ...]) -> str:
         if kind not in ("Deployment", "StatefulSet"):
             continue
         plural: Final = "deployment" if kind == "Deployment" else "statefulset"
+        namespace: Final = doc["metadata"].get("namespace", "")
         name: Final = doc["metadata"]["name"]
         names: Final = wanted.get((plural, name), ())
         images: Final = container_images(doc)
         for container in names:
             if container not in images:
                 raise ValueError(f"{kind}/{name}: expected container {container!r} is not in the captured manifest")
-            lines.append(f"{kind}|{name}|{container}|{images[container]}")
+            lines.append(f"{kind}|{namespace}|{name}|{container}|{images[container]}")
     return "".join(line + "\n" for line in lines)
 
 

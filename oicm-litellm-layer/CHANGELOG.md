@@ -19,6 +19,7 @@ reverse chronological order (newest first).
 - Rebuilt and pushed the Wave 4 gateway image from commit `0e1003fb36f`, updated the dev channel tag, and pinned the prepared prod overlay to `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`.
 - Deployed the new image to dev and verified it through port-forward: smoke-fast 35 passed; cache-hit streaming 32/32 HTTP 200 with 32 cache hits; cache-miss 16/16 HTTP 200; 256KiB large-body streaming 4/4 HTTP 200; liveness, `/health/backlog`, and collector metrics passed.
 - Re-ran production readiness checks read-only: inventory validation passed, prod guard failed closed without approval, server-side dry-run passed for the rendered overlay and standalone prod Redis/Postgres/Ingress/ServiceMonitor manifests, and the canonical `prod-live-20261228` rollback package passed `bash -n`, checksum verification, and server-side dry-run over all 30 apply inputs.
+- Fixed the canonical rollback package after end-to-end preflight: image verification now honors each workload namespace (including `redis/litellm-redis`) and PgBouncer counting uses BusyBox-compatible `pgrep -x | wc -l`; refreshed rollback checksums, generator output, and restore behavior tests.
 - Prod remains unapplied and unchanged at `jya0-v1.108.33-prod` until explicit rollout approval. Live Postgres `max_connections=200` and `adeo-gpu-03` scheduler headroom remain pre-rollout blockers.
 
 ## 2026-11-02 (later)
