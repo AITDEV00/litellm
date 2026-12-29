@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -411,9 +412,7 @@ async def test_a_billed_image_refusal_counts_once_toward_the_key_budget_of_the_m
         return_value=httpx.Response(
             200,
             json={
-                "candidates": [
-                    {"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1hZ2U="}}]}}
-                ],
+                "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1hZ2U="}}]}}],
                 "usageMetadata": _IMAGE_USAGE,
             },
         )
@@ -518,3 +517,27 @@ async def test_direct_firerouter_call_charges_the_called_models_budget_when_hidd
     )
 
     assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)
+
+
+class _UnserializableCacheValue:
+    serialized: bool = False
+
+    def __str__(self) -> str:
+        self.serialized = True
+        return "sentinel"
+
+
+@pytest.mark.asyncio
+async def test_cache_state_is_not_serialized_when_debug_logging_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm._logging import verbose_proxy_logger
+
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    cache_value: Final = _UnserializableCacheValue()
+    limiter.dual_cache.in_memory_cache.cache_dict["unserializable"] = cache_value
+    monkeypatch.setattr(verbose_proxy_logger, "level", logging.INFO)
+
+    await _chat(limiter)
+
+    assert cache_value.serialized is False
