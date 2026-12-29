@@ -9,6 +9,7 @@ from kubernetes import watch
 from .config import (
     ENABLE_SUBMARINER_IMPORTS,
     HEALTH_PORT,
+    IMPORT_NAMESPACES,
     MODEL_DEPLOYMENT_TYPE,
     NAMESPACE,
     SYNC_INTERVAL,
@@ -44,6 +45,11 @@ class DiscoveryController:
         # Identities that must never be registered. Injected rather than read
         # from the environment here, so a test can pin the set without a file.
         self.exclusions = exclusions if exclusions is not None else load_exclusions()
+        logger.info(
+            "Namespace configuration: watch=%s imports=%s",
+            NAMESPACE,
+            ",".join(IMPORT_NAMESPACES),
+        )
 
         if sources is not None:
             self.sources = sources
@@ -59,7 +65,12 @@ class DiscoveryController:
                 )
             ]
             if ENABLE_SUBMARINER_IMPORTS:
-                self.sources.append(SubmarinerImportSource())
+                self.sources.append(
+                    SubmarinerImportSource(
+                        task_lookup=self._declared_task,
+                        declaration_lookup=self._deployment_declaration,
+                    )
+                )
                 logger.info("Submariner import source enabled")
             else:
                 logger.info("Submariner import source disabled")
@@ -133,6 +144,7 @@ class DiscoveryController:
             workload_id: {
                 "source": self.status_poller.source_of.get(workload_id),
                 "cluster": snap.cluster,
+                "namespace": snap.namespace,
                 "source_status": snap.source_status.value if snap.source_status else None,
                 "serving_available": snap.serving_available,
                 "desired_replicas": snap.desired_replicas,

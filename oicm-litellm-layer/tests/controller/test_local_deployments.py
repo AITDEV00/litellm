@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from controller.models import InferenceDeclaration
-from controller.sources.base import probe_v1_models
+from controller.sources.base import probe_v1_models_details
 from controller.sources.local_deployments import LocalDeploymentSource
 
 
@@ -552,7 +552,8 @@ class TestProbeV1Models:
                     request=httpx.Request("GET", url),
                 )
 
-        assert await probe_v1_models(_Client(), "http://x/v1/models") == ["org/model"]
+        details = await probe_v1_models_details(_Client(), "http://x/v1/models")
+        assert details[0] == ["org/model"]
 
     @pytest.mark.asyncio
     async def test_405_means_no_openai_surface_not_a_failure(self):
@@ -564,7 +565,8 @@ class TestProbeV1Models:
                     405, request=httpx.Request("GET", url)
                 )
 
-        assert await probe_v1_models(_Client(), "http://x/v1/models") == []
+        details = await probe_v1_models_details(_Client(), "http://x/v1/models")
+        assert details == ([], None, None, frozenset())
 
     @pytest.mark.asyncio
     async def test_server_error_raises_so_the_caller_decides(self):
@@ -577,4 +579,4 @@ class TestProbeV1Models:
                 )
 
         with pytest.raises(httpx.HTTPStatusError):
-            await probe_v1_models(_Client(), "http://x/v1/models")
+            await probe_v1_models_details(_Client(), "http://x/v1/models")

@@ -36,6 +36,15 @@ class StatusSource(ABC):
     def workspace_id(self) -> str:
         ...
 
+    @property
+    def namespace(self) -> str:
+        """Kubernetes namespace where this source's workloads run.
+
+        Optional for status-only sources; when empty, placeholder rows fall back
+        to the controller's local ``WATCH_NAMESPACE``.
+        """
+        return ""
+
     @abstractmethod
     async def summaries(self) -> tuple[OicmDeploymentSummary, ...]:
         """Every deployment in this source's workspace, with its status.

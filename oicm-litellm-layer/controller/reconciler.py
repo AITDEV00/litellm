@@ -172,7 +172,7 @@ def _summaries_to_models(
             uuid=workload_id,
             model_id=workload_id,
             model_name=workload_id,
-            namespace=NAMESPACE,
+            namespace=snap.namespace or NAMESPACE,
             cluster=snap.cluster,
             serving=snap.serving_available,
             inference_task=snap.inference_task,

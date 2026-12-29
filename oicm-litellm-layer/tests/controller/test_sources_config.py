@@ -71,7 +71,10 @@ class TestParse:
     def test_duplicate_name_raises(self):
         import yaml
 
-        dup = "sources:\n  - name: x\n    base_url: a\n    auth_url: b\n    workspace_id: c\n  - name: x\n    base_url: d\n    auth_url: e\n    workspace_id: f\n"
+        dup = (
+            "sources:\n  - name: x\n    base_url: a\n    auth_url: b\n    workspace_id: c\n"
+            "  - name: x\n    base_url: d\n    auth_url: e\n    workspace_id: f\n"
+        )
         with pytest.raises(ValueError, match="duplicate"):
             parse_sources(yaml.safe_load(dup))
 
@@ -129,6 +132,78 @@ class TestCluster:
 
         with pytest.raises(ValueError, match="distinct clusters"):
             parse_sources(yaml.safe_load(doc))
+
+
+class TestNamespace:
+    """Each source declares where its deployments run for OICM-only rows."""
+
+    def test_namespace_is_parsed(self):
+        import yaml
+
+        doc = """
+        sources:
+          - name: alain
+            namespace: adeo
+            base_url: http://a
+            auth_url: http://b
+            workspace_id: c
+          - name: abudhabi
+            namespace: e2eoicm
+            base_url: http://d
+            auth_url: http://e
+            workspace_id: f
+        """
+        sources = parse_sources(yaml.safe_load(doc))
+        assert [s.namespace for s in sources] == ["adeo", "e2eoicm"]
+
+    def test_compatible_files_without_namespace_default_to_empty(self):
+        import yaml
+
+        sources = parse_sources(yaml.safe_load(_document()))
+        assert sources[0].namespace == ""
+
+    def test_namespace_is_stripped(self):
+        import yaml
+
+        doc = """
+        sources:
+          - name: alain
+            namespace: " adeo "
+            base_url: http://a
+            auth_url: http://b
+            workspace_id: c
+        """
+        sources = parse_sources(yaml.safe_load(doc))
+        assert sources[0].namespace == "adeo"
+
+    def test_namespace_can_be_overridden_by_env(self):
+        import yaml
+
+        alain = parse_sources(yaml.safe_load(_document()))[0]
+        assert alain.with_env_overrides(
+            {"OICM_SOURCE_ALAIN_NAMESPACE": "e2eoicm"}
+        ).namespace == "e2eoicm"
+
+    def test_namespace_reaches_configured_status_source(self, tmp_path):
+        import yaml
+
+        doc = """
+        sources:
+          - name: alain
+            namespace: adeo
+            base_url: http://a
+            auth_url: http://b
+            workspace_id: c
+        """
+        configs = parse_sources(yaml.safe_load(doc))
+        env = {
+            "OICM_SOURCE_ALAIN_USERNAME": "u",
+            "OICM_SOURCE_ALAIN_PASSWORD": "p",
+        }
+
+        sources = build_status_sources(env=env, configs=configs)
+
+        assert [source.namespace for source in sources] == ["adeo"]
 
 
 class TestEnvOverrides:

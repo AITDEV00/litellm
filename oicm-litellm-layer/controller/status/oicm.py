@@ -136,6 +136,10 @@ class OicmStatusSource(StatusSource):
     def workspace_id(self) -> str:
         return self.config.workspace_id
 
+    @property
+    def namespace(self) -> str:
+        return self.config.namespace
+
     async def _get(self, path: str, params: Optional[dict[str, str]] = None) -> Any:
         async with self._semaphore:
             resp = await self._client.get(f"{self.base_url}{path}", params=params)

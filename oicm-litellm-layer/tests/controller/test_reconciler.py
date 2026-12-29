@@ -790,11 +790,14 @@ async def test_cross_cluster_entry_absent_from_oicm_is_deleted():
     assert plan.deletes == ["id-import"]
 
 
-def _summary(workload_id, serving, cluster="alain", inference_task=None):
+def _summary(
+    workload_id, serving, cluster="alain", inference_task=None, namespace=""
+):
     return SimpleNamespace(
         workspace_id="ws",
         workload_id=workload_id,
         cluster=cluster,
+        namespace=namespace,
         serving_available=serving,
         inference_task=inference_task,
     )
@@ -1193,3 +1196,21 @@ async def test_oicm_only_deployment_is_unblocked_when_it_serves_again():
 
     assert plan.blocks == [("id-resumed", False)]
 
+
+def test_oicm_placeholder_uses_snapshot_namespace_when_present():
+    """Abu Dhabi Stopped placeholders record e2eoicm, not local adeo."""
+    snap = _summary("stopped-uuid", False, cluster="abudhabi")
+    snap.namespace = "e2eoicm"
+
+    models = _summaries_to_models({"stopped-uuid": snap})
+
+    assert models["stopped-uuid"].namespace == "e2eoicm"
+    assert models["stopped-uuid"].cluster == "abudhabi"
+
+
+def test_oicm_placeholder_falls_back_to_local_namespace_without_snapshot_namespace():
+    models = _summaries_to_models({"stopped-uuid": _summary("stopped-uuid", False)})
+
+    from controller.config import NAMESPACE
+
+    assert models["stopped-uuid"].namespace == NAMESPACE

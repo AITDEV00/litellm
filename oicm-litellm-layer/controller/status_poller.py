@@ -127,6 +127,7 @@ class StatusPoller:
                     cluster=source.cluster,
                     summary=summary,
                     previous=self._snapshots.get(workload_id),
+                    namespace=source.namespace,
                 )
                 source_of[workload_id] = source.name
 

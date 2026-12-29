@@ -32,13 +32,13 @@ metadata:
   namespace: adeo-litellm
 data:
   # Clusterset DNS names, reachable only from a pod on adeo-gpu-03.
-  KC_BASE_URL: "http://keycloak.keycloak.svc.clusterset.local"
-  KC_REALM: "adeo"
-  KC_CLIENT_ID: "adeo"
+  KC_BASE_URL: "http://oicm-keycloak-keycloakx-http.oicm-keycloak.svc.clusterset.local"
+  KC_REALM: "e2eoicm"
+  KC_CLIENT_ID: "e2eoicm"
   SA_USERNAME: "svc-litellm-controller"
   SA_ROLES: "admin default rsc_groups_full_access"
   OICM_API_URL: "http://s-mlops-nginx-be-app.mlops.svc.clusterset.local"
-  OICM_WORKSPACE_ID: "d7bbdde9-c8e2-4c43-8b63-4fc1f0545686"
+  OICM_WORKSPACE_ID: "562ef0e3-d03b-4756-9e55-4ed119fea462"
 ---
 apiVersion: batch/v1
 kind: Job

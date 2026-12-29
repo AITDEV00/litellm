@@ -55,6 +55,7 @@ def build_snapshot(
     summary: OicmDeploymentSummary,
     previous: Optional[OicmStatusSnapshot],
     now: Optional[datetime] = None,
+    namespace: str = "",
 ) -> OicmStatusSnapshot:
     observed = (now or datetime.now(timezone.utc)).isoformat()
 
@@ -94,4 +95,5 @@ def build_snapshot(
         model_server_tag=summary.model_server_tag,
         status_changed_at=status_changed_at,
         observed_at=observed,
+        namespace=namespace,
     )

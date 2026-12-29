@@ -45,6 +45,10 @@ class _FakeSource:
     def workspace_id(self):
         return self._workspace
 
+    @property
+    def namespace(self):
+        return ""
+
     async def summaries(self):
         self.calls += 1
         if self._error:

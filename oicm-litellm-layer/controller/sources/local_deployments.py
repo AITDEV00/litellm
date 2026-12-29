@@ -1,10 +1,9 @@
 import asyncio
 import logging
-import os
-from typing import Callable, Dict, Final, Optional, Tuple
+from typing import Dict, Final, Optional, Tuple
 
 import httpx
-from kubernetes import client, config
+from kubernetes import client
 
 from ..capabilities import (
     CapabilityFacts,
@@ -25,7 +24,6 @@ from ..config import (
     WORKLOAD_TYPE_LABEL,
 )
 from ..models import (
-    InferenceDeclaration,
     OicmModel,
     build_model,
     detect_api_surface,
@@ -33,21 +31,20 @@ from ..models import (
     detect_mode_from_task,
     detect_nim_audio_protocol,
     detect_provider,
-    parse_model_list,
 )
-from .base import ModelSource
+from .base import (
+    DeclarationLookup,
+    ModelSource,
+    TaskLookup,
+    load_kube_config,
+    probe_v1_models_details,
+    resolve_inference,
+)
+from .base import (
+    probe_openapi_paths as fetch_openapi_paths,
+)
 
 logger = logging.getLogger("oicm-discovery")
-
-# Where discovery reads the operator's declared inference task for a
-# deployment. Injected by the controller (a snapshot lookup), so the source
-# itself stays free of poller knowledge and a test can pin the task directly.
-TaskLookup = Callable[[str], Optional[str]]
-
-# The full declared-fact lookup (task + serving-stack identity). Same
-# injection contract as TaskLookup: the controller passes its snapshot join,
-# a test pins the declaration directly.
-DeclarationLookup = Callable[[str], Optional[InferenceDeclaration]]
 
 # A tiny solid-red 1x1 PNG and a 0.1s 8kHz silent WAV, both under 100 bytes
 # base64-encoded, so the synthetic capability probe costs the backend a few
@@ -59,21 +56,6 @@ _SYNTH_IMAGE_URL: Final[str] = (
 _SYNTH_AUDIO_B64: Final[str] = (
     "UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA="
 )
-
-
-def load_kube_config() -> None:
-    """Load kube config from KUBECONFIG, in-cluster, or the default path.
-
-    Shared by every source so the three-way fallback lives in one place.
-    """
-    kubeconfig_path = os.getenv("KUBECONFIG")
-    if kubeconfig_path:
-        config.load_kube_config(config_file=kubeconfig_path)
-        return
-    try:
-        config.load_incluster_config()
-    except config.ConfigException:
-        config.load_kube_config()
 
 
 class LocalDeploymentSource(ModelSource):
@@ -169,13 +151,8 @@ class LocalDeploymentSource(ModelSource):
         # surface, not the individual model id), so compute them once. Tier 0:
         # the operator's declared task decides when its native surface is
         # mounted; tier 3 (path shape) is the floor and stays unchanged.
-        declaration = (
-            self._declaration_lookup(uuid) if self._declaration_lookup else None
-        )
-        inference_task = (
-            declaration.inference_task
-            if declaration is not None
-            else (self._task_lookup(uuid) if self._task_lookup else None)
+        declaration, inference_task = resolve_inference(
+            uuid, self._declaration_lookup, self._task_lookup
         )
         mode = (
             detect_mode_from_task(inference_task, paths)
@@ -377,37 +354,15 @@ class LocalDeploymentSource(ModelSource):
         its capability stamp (see capabilities.py).
         """
         url = f"http://s-{uuid}.{NAMESPACE}.{CLUSTER_DOMAIN}:{MODEL_PORT}/v1/models"
-        resp = await self._client.get(url)
-        if resp.status_code == 405:
-            logger.info(
-                "Model %s returned 405 on /v1/models, non-OpenAI, skipping", uuid
-            )
-            return [], None, None, frozenset()
-        resp.raise_for_status()
-        data = resp.json()
-        model_ids = parse_model_list(data)
-        owned_by = None
-        max_model_len: Optional[int] = None
-        task_types: frozenset[str] = frozenset()
-        openai_data = data.get("data") if isinstance(data, dict) else None
-        if isinstance(openai_data, list) and openai_data and isinstance(openai_data[0], dict):
-            first = openai_data[0]
-            owned_by = first.get("owned_by", "")
-            raw_len = first.get("max_model_len")
-            if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0:
-                max_model_len = raw_len
-            raw_tasks = first.get("supported_task_types")
-            if isinstance(raw_tasks, list):
-                task_types = frozenset(t for t in raw_tasks if isinstance(t, str))
-        return model_ids, owned_by, max_model_len, task_types
+        details = await probe_v1_models_details(self._client, url)
+        if not details[0]:
+            logger.info("Model %s exposed no /v1/models ids; using fallback", uuid)
+        return details
 
     async def _probe_openapi_paths(self, uuid: str) -> frozenset[str]:
         url = f"http://s-{uuid}.{NAMESPACE}.{CLUSTER_DOMAIN}:{MODEL_PORT}/openapi.json"
         try:
-            resp = await self._client.get(url)
-            if resp.status_code != 200:
-                return frozenset()
-            return frozenset(resp.json().get("paths", {}).keys())
+            return await fetch_openapi_paths(self._client, url)
         except Exception as e:
             logger.debug("Failed to probe /openapi.json for %s: %s", uuid, e)
             return frozenset()

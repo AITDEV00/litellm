@@ -27,6 +27,19 @@ def _reload_config_with_env(monkeypatch, env_value=None):
     return importlib.reload(module)
 
 
+@pytest.fixture(autouse=True)
+def _restore_controller_config():
+    """Reload config from the restored env after each test.
+
+    Tests reload ``controller.config`` under a patched environment, and a
+    monkeypatch teardown restores only ``os.environ``, not the module globals.
+    Without this reload the last patched NAMESPACE/IMPORT_NAMESPACES/CLUSTER_NAME
+    would leak into later test modules through class-level defaults.
+    """
+    yield
+    importlib.reload(importlib.import_module("controller.config"))
+
+
 def _manifest_master_key() -> str:
     """The master key the prod manifest declares, read the same way the config does."""
     import yaml
@@ -89,3 +102,31 @@ class TestClusterName:
         config = importlib.reload(importlib.import_module("controller.config"))
 
         assert config._cluster_name() == "abudhabi"
+
+
+class TestImportNamespaces:
+    """IMPORT_NAMESPACES is a comma-separated list, defaulting to WATCH_NAMESPACE."""
+
+    def test_defaults_to_watch_namespace(self, monkeypatch):
+        monkeypatch.setenv("WATCH_NAMESPACE", "adeo")
+        monkeypatch.delenv("IMPORT_NAMESPACES", raising=False)
+        config = importlib.reload(importlib.import_module("controller.config"))
+        assert config.NAMESPACE == "adeo"
+        assert config.IMPORT_NAMESPACES == ("adeo",)
+
+    def test_parses_comma_separated_namespaces_and_deduplicates(self, monkeypatch):
+        monkeypatch.setenv("WATCH_NAMESPACE", "adeo")
+        monkeypatch.setenv("IMPORT_NAMESPACES", " adeo, e2eoicm ,adeo ")
+        config = importlib.reload(importlib.import_module("controller.config"))
+        assert config.IMPORT_NAMESPACES == ("adeo", "e2eoicm")
+
+    def test_blank_import_namespaces_defaults_to_watch_namespace(self, monkeypatch):
+        monkeypatch.setenv("WATCH_NAMESPACE", "e2eoicm")
+        monkeypatch.setenv("IMPORT_NAMESPACES", " , ")
+        config = importlib.reload(importlib.import_module("controller.config"))
+        assert config.IMPORT_NAMESPACES == ("e2eoicm",)
+
+    def test_invalid_namespace_fails_at_import(self, monkeypatch):
+        monkeypatch.setenv("IMPORT_NAMESPACES", "adeo,Not_A_Namespace")
+        with pytest.raises(RuntimeError, match="IMPORT_NAMESPACES"):
+            importlib.reload(importlib.import_module("controller.config"))

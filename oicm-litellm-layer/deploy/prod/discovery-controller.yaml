@@ -27,7 +27,7 @@
 #
 #   # Apply the updated RBAC (the deployed Role was missing the endpointslices rule needed
 #   # by the SubmarinerImportSource to list EndpointSlices created by the lighthouse agent):
-#   kubectl apply -f deploy/discovery-controller.yaml
+#   kubectl apply -f deploy/prod/discovery-controller.yaml
 #
 #   # Build and push the controller image (requires Harbor access, run from oicm-litellm-layer/):
 #   make login && make build && make push-discovery
@@ -45,8 +45,9 @@
 
 ---
 # Deployment manifest for the OICM Discovery Controller
-# This runs as a separate Deployment in the mlops namespace,
-# watching the adeo namespace for model deployments.
+# This runs as a separate Deployment in the adeo-litellm namespace,
+# watching the adeo namespace for local model deployments and importing
+# Submariner-exported model EndpointSlices from adeo and e2eoicm.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -81,6 +82,41 @@ kind: RoleBinding
 metadata:
   name: oicm-discovery-controller
   namespace: adeo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oicm-discovery-controller
+subjects:
+  - kind: ServiceAccount
+    name: oicm-discovery-controller
+    namespace: adeo-litellm
+---
+# Namespace where Lighthouse writes Abu Dhabi model ServiceImports and
+# EndpointSlices in Al Ain. It must exist before the e2eoicm Role can be
+# created and before Abu Dhabi exports are reconciled.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2eoicm
+---
+# Read-only access to the EndpointSlices Lighthouse mirrors into Al Ain
+# namespace e2eoicm. Least privilege: the import source only lists/reads
+# EndpointSlices; Deployment/Service/ConfigMap reads stay in namespace adeo.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oicm-discovery-controller
+  namespace: e2eoicm
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oicm-discovery-controller
+  namespace: e2eoicm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -127,7 +163,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: controller
-          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/oicm-discovery-controller:0.1.0-20261221-2cfe99e@sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c
+          image: registry.adeoaiengine.ecouncil.ae/openinnovationai/platform/mlops/mlops-serving/oicm-discovery-controller:0.1.1-20261230-ab74724@sha256:b71a89d98b46b307e580d5467f2697f06b9e17683bf254895696c811d99a76bc
           # The version tag is immutable (semver + date + git SHA), so prod can
           # never silently change builds on a rollout or node reboot. Bump it
           # deliberately with `make controller-release`.
@@ -135,6 +171,13 @@ spec:
           env:
             - name: WATCH_NAMESPACE
               value: "adeo"
+            # Submariner-imported EndpointSlices can live in a different
+            # namespace from local deployments. `e2eoicm` is the Abu Dhabi
+            # model tenant namespace; Lighthouse mirrors exported Services
+            # into that same namespace in Al Ain. Keep in step with the
+            # e2eoicm Role/RoleBinding in this manifest.
+            - name: IMPORT_NAMESPACES
+              value: "adeo,e2eoicm"
             # The cluster this controller runs in. Stored on every row as
             # `oicm_cluster`, which is what answers "Abu Dhabi or Al Ain" for a
             # model once a cross-cluster import shares a name with a local one.

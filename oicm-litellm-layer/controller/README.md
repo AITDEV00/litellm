@@ -52,7 +52,7 @@ controller/
     service.py             FallbackReconciler. Validates existing fallbacks.
   sources/
     __init__.py            Exports ModelSource.
-    base.py                ModelSource ABC. Single method: discover() -> Dict[str, OicmModel].
+    base.py                ModelSource ABC + shared probe/inference helpers.
     local_deployments.py   LocalDeploymentSource. Watches K8s Deployments + ConfigMaps.
     submariner_imports.py  SubmarinerImportSource. Reads lighthouse EndpointSlices.
   pricing/
@@ -65,7 +65,7 @@ controller/
     utils.py               pricing_to_params converter.
   status/
     availability.py        Shared readiness/availability logic over status_detail[].
-    base.py                OicmStatusSource ABC.
+    base.py                StatusSource ABC.
     builder.py             Builds the OicmModel status payload.
     oicm.py                OICM HTTP status client (works for both OICM versions).
     snapshot.py            Status snapshot model.
@@ -108,19 +108,26 @@ ServiceExport in a remote cluster. These EndpointSlices are labeled with:
 The EndpointSlice's `endpoints[].addresses` field contains the globalnet IP (e.g. `242.0.0.253`),
 which is routable from any node in the local cluster through the Submariner tunnel.
 
-The `SubmarinerImportSource` lists all EndpointSlices in the `adeo` namespace matching the
-lighthouse label and the `oip/workload-type=model_deployment` label. For each one, it:
+The `SubmarinerImportSource` lists all EndpointSlices in every namespace named by
+`IMPORT_NAMESPACES` (default: `WATCH_NAMESPACE`; production: `adeo,e2eoicm`) matching
+the lighthouse label and the `oip/workload-type=model_deployment` label. A listed
+namespace that does not exist yet is skipped with a warning; other API errors still
+fail the source so the delete guard protects its rows. For each EndpointSlice, it:
 
 1. Extracts the globalnet IP and port from the EndpointSlice.
 2. Queries `http://{globalnet_ip}:{port}/v1/models` to discover the model ID.
 3. Constructs a composite UUID: `submariner:{source_cluster}:{workload_id}`.
-4. Creates an `OicmModel` with `source="submariner:{cluster}"` and
-   `api_base_override="http://{globalnet_ip}:{port}/v1"`.
+4. Creates an `OicmModel` with `source="submariner:{cluster}"`,
+   `namespace=<EndpointSlice namespace>`, and
+   `api_base_override="http://{globalnet_ip}:{port}/v1"`. The source-prefixed UUID
+   also joins the OICM status declaration (`inference_task` / server metadata) from
+   the status poller.
 5. Returns it to the controller for reconciliation.
 
 The composite UUID ensures that models from different clusters never collide, even if they share
-the same workload ID. The `model_name` is prefixed with the source cluster name (e.g.
-`abudhabi-Qwen3.5-0.8B`) so it is distinguishable in LiteLLM.
+the same workload ID. The registered `model_name` stays the backend's canonical `/v1/models`
+model ID (no cluster prefix) so clients can keep using HuggingFace-style IDs; the cluster is
+recorded separately as `model_info.oicm_cluster`.
 
 ### Extensibility
 
@@ -136,7 +143,8 @@ the composite UUID format `submariner:{cluster}:{id}` prevents collisions.
 |---|---|---|
 | `LITELLM_ADMIN_URL` | `http://localhost:4000` | LiteLLM proxy admin API URL |
 | `LITELLM_ADMIN_KEY` | env, else the `litellm-master-key` Secret in `deploy/base/gateway/secrets/litellm-master-key.yaml`, else `sk-1234` | LiteLLM master key |
-| `WATCH_NAMESPACE` | `adeo` | Namespace to watch for model deployments and EndpointSlices |
+| `WATCH_NAMESPACE` | `adeo` | Local namespace to watch for model deployments; also the default for `IMPORT_NAMESPACES` |
+| `IMPORT_NAMESPACES` | `WATCH_NAMESPACE` | Comma-separated namespaces to list Lighthouse-imported EndpointSlices from (production: `adeo,e2eoicm`) |
 | `CLUSTER_NAME` | (required, no default) | Names of the cluster this controller runs in (e.g. `alain`); stored on every model row as `oicm_cluster`. Startup fails if unset |
 | `CLUSTER_DOMAIN` | `svc.cluster.local` | Kubernetes cluster domain for local service DNS |
 | `MODEL_PORT` | `8080` | Port that model servers listen on |
@@ -189,10 +197,13 @@ source name:
 | `alain` | `OICM_SOURCE_ALAIN_USERNAME`, `OICM_SOURCE_ALAIN_PASSWORD` |
 | `abudhabi` | `OICM_SOURCE_ABUDHABI_USERNAME`, `OICM_SOURCE_ABUDHABI_PASSWORD` |
 
-Any field in the file can be overridden per deployment with
-`OICM_SOURCE_<NAME>_<FIELD>`, for example `OICM_SOURCE_ALAIN_WORKSPACE_ID`. A
-source listed in the ConfigMap whose credentials are absent is skipped with a
-warning, so a partial rollout degrades to fewer sources rather than failing.
+Each source also declares `namespace` (Al Ain `adeo`, Abu Dhabi `e2eoicm`) so
+OICM-only placeholder rows for Stopped deployments use the workload's real
+namespace. Any field in the file can be overridden per deployment with
+`OICM_SOURCE_<NAME>_<FIELD>`, for example `OICM_SOURCE_ALAIN_WORKSPACE_ID` or
+`OICM_SOURCE_ABUDHABI_NAMESPACE`. A source listed in the ConfigMap whose
+credentials are absent is skipped with a warning, so a partial rollout degrades to
+fewer sources rather than failing.
 
 Both clusters are read at once. Sources are polled concurrently, so a cycle costs
 the slowest source rather than the sum, and a source that fails retains its own
@@ -200,9 +211,11 @@ last snapshots while the others still land. `GET /status` reports each
 snapshot's `source`.
 
 Both OICM versions the controller talks to (Al Ain `1.15.19` and Abu Dhabi
-`1.7.1`) use the same `OicmStatusSource`; they differ only in whether
+`1.15.40`) use the same `OicmStatusSource`; they differ only in whether
 `status_detail[]` carries `metadata`, which the shared availability logic treats
-as optional.
+as optional. The Abu Dhabi clusterset URLs require manual ServiceExports for
+`mlops/s-mlops-nginx-be-app` and `oicm-keycloak/oicm-keycloak-keycloakx-http`
+(see `devops-custom-models/docs/oicm/submariner/abudhabi-oicm-status-serviceexports.yaml`).
 
 ## Excluding models
 
@@ -377,11 +390,17 @@ python -m controller --once
 
 ## RBAC Requirements
 
-The controller's ServiceAccount needs permissions in the `adeo` namespace:
+The controller's ServiceAccount needs permissions in the local `WATCH_NAMESPACE`
+(default `adeo`):
 
 - `apps/deployments`: get, list, watch (local deployment discovery)
 - `services`: get, list (health checks)
 - `configmaps`: get, list (MODEL_ID discovery)
 - `discovery.k8s.io/endpointslices`: get, list, watch (Submariner import discovery)
+
+Every additional namespace in `IMPORT_NAMESPACES` (currently `e2eoicm`) needs a
+Role/RoleBinding granting `discovery.k8s.io/endpointslices`: get, list, watch to
+the same ServiceAccount. Least privilege: Deployment, Service, and ConfigMap reads
+stay in `WATCH_NAMESPACE`.
 
 See `deploy/prod/discovery-controller.yaml` for the full manifest.

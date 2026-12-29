@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from pathlib import Path
 
 import yaml
@@ -44,7 +45,41 @@ def _master_key_from_manifest() -> str | None:
 
 
 LITELLM_ADMIN_KEY = os.getenv("LITELLM_ADMIN_KEY") or _master_key_from_manifest() or "sk-1234"
-NAMESPACE = os.getenv("WATCH_NAMESPACE", "adeo")
+_NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
+
+def _validate_namespace(value: str, *, env_name: str) -> str:
+    name = value.strip()
+    if not name or len(name) > 63 or not _NAMESPACE_RE.fullmatch(name):
+        raise RuntimeError(
+            f"{env_name} contains invalid Kubernetes namespace name {value!r}. "
+            "Expected a lowercase DNS-1123 label."
+        )
+    return name
+
+
+def _parse_namespace_list(
+    value: str, *, default: str, env_name: str
+) -> tuple[str, ...]:
+    names = [
+        _validate_namespace(part, env_name=env_name)
+        for part in value.split(",")
+        if part.strip()
+    ]
+    if not names:
+        names = [default]
+    # Preserve order while dropping duplicate watch entries.
+    return tuple(dict.fromkeys(names))
+
+
+NAMESPACE = _validate_namespace(
+    os.getenv("WATCH_NAMESPACE", "adeo"), env_name="WATCH_NAMESPACE"
+)
+IMPORT_NAMESPACES = _parse_namespace_list(
+    os.getenv("IMPORT_NAMESPACES", ""),
+    default=NAMESPACE,
+    env_name="IMPORT_NAMESPACES",
+)
 
 
 def _cluster_name() -> str:

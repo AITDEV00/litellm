@@ -64,6 +64,10 @@ class OicmSourceConfig:
     # cluster its deployments run in, and it must be unique across sources: a
     # model's cluster is how a consumer finds that cluster's heartbeat.
     cluster: str = ""
+    # Kubernetes namespace where this source's workloads run. Used when an
+    # OICM-only placeholder row is built for a Stopped deployment, so an Abu
+    # Dhabi placeholder records `e2eoicm` rather than the local `adeo` namespace.
+    namespace: str = ""
     realm: str = DEFAULT_REALM
     client_id: str = DEFAULT_CLIENT_ID
     grant_type: str = DEFAULT_GRANT_TYPE
@@ -92,6 +96,7 @@ class OicmSourceConfig:
         return OicmSourceConfig(
             name=self.name,
             cluster=override("CLUSTER", self.cluster),
+            namespace=override("NAMESPACE", self.namespace).strip() or self.namespace,
             base_url=override("BASE_URL", self.base_url),
             auth_url=override("AUTH_URL", self.auth_url),
             workspace_id=override("WORKSPACE_ID", self.workspace_id),
@@ -147,6 +152,7 @@ def parse_sources(document: object) -> Tuple[OicmSourceConfig, ...]:
                 auth_url=_required(name, "auth_url", raw.get("auth_url")),
                 workspace_id=_required(name, "workspace_id", raw.get("workspace_id")),
                 cluster=str(raw.get("cluster") or name),
+                namespace=str(raw.get("namespace") or "").strip(),
                 realm=str(raw.get("realm") or DEFAULT_REALM),
                 client_id=str(raw.get("client_id") or DEFAULT_CLIENT_ID),
                 grant_type=str(raw.get("grant_type") or DEFAULT_GRANT_TYPE),

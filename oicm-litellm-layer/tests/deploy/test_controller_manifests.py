@@ -120,7 +120,7 @@ def test_dev_controller_reuses_the_prod_service_account():
     """Dev declares no ServiceAccount or RBAC, and uses prod's.
 
     The controller only reads the k8s API (deployments, services, configmaps,
-    endpointslices), so prod's single read-only Role covers both instances. Pinned
+    endpointslices), so prod's read-only Roles cover both instances. Pinned
     because a dev manifest that declared its own SA would need matching RBAC, and a
     gap there fails silently as a 403 on one source rather than at apply time.
     """
@@ -134,10 +134,12 @@ def test_dev_controller_reuses_the_prod_service_account():
     for kind in ("ServiceAccount", "Role", "RoleBinding"):
         assert kind in prod_kinds, f"prod must declare the {kind} both controllers use"
 
-    prod_binding = next(d for d in prod_docs if d["kind"] == "RoleBinding")
-    assert prod_binding["subjects"] == [
-        {"kind": "ServiceAccount", "name": "oicm-discovery-controller", "namespace": "adeo-litellm"}
-    ], "prod's RoleBinding must grant the ServiceAccount dev also runs as"
+    prod_bindings = [d for d in prod_docs if d["kind"] == "RoleBinding"]
+    assert prod_bindings, "prod must declare the RoleBindings both controllers use"
+    for prod_binding in prod_bindings:
+        assert prod_binding["subjects"] == [
+            {"kind": "ServiceAccount", "name": "oicm-discovery-controller", "namespace": "adeo-litellm"}
+        ], "prod's RoleBindings must grant the ServiceAccount dev also runs as"
 
     for env in _MANIFESTS:
         assert (
@@ -283,3 +285,89 @@ def test_secret_template_is_never_applied():
     assert not re.search(r"apply -f deploy/oicm/\s*$", makefile, re.MULTILINE), (
         "no Makefile target may apply the whole deploy/oicm directory"
     )
+
+
+def _configmap_data(path: Path) -> dict:
+    docs = [d for d in yaml.safe_load_all(path.read_text()) if isinstance(d, dict)]
+    config_map = next(d for d in docs if d["kind"] == "ConfigMap")
+    return config_map.get("data") or {}
+
+
+def _configured_source_namespaces() -> list[str]:
+    """The namespaces declared by the shared OICM sources ConfigMap."""
+    sources_data = _configmap_data(_LAYER_ROOT / "deploy" / "oicm" / "sources.yaml")
+    document = yaml.safe_load(sources_data["sources.yaml"])
+    return [
+        source["namespace"]
+        for source in document.get("sources", [])
+        if isinstance(source, dict) and source.get("namespace")
+    ]
+
+
+@pytest.mark.parametrize("env", sorted(_MANIFESTS))
+def test_controller_imports_both_local_and_abu_dhabi_namespaces(env: str):
+    """The controller imports every namespace the shared source config declares."""
+    imported = set(_env(env)["IMPORT_NAMESPACES"]["value"].split(","))
+    assert imported == set(_configured_source_namespaces())
+
+
+def test_prod_manifest_provides_e2eoicm_namespace_and_least_privilege_rbac():
+    """Lighthouse needs each import namespace and the controller needs its EndpointSlice reads."""
+    docs = [d for d in yaml.safe_load_all(_MANIFESTS["prod"].read_text()) if isinstance(d, dict)]
+    local_namespace = _env("prod")["WATCH_NAMESPACE"]["value"]
+    extra_namespaces = [
+        namespace
+        for namespace in _env("prod")["IMPORT_NAMESPACES"]["value"].split(",")
+        if namespace != local_namespace
+    ]
+    assert extra_namespaces, "prod must import at least one namespace beyond WATCH_NAMESPACE"
+
+    for namespace in extra_namespaces:
+        assert any(
+            d["kind"] == "Namespace" and d["metadata"]["name"] == namespace
+            for d in docs
+        ), f"prod must create the import namespace {namespace}"
+
+        role = next(
+            d
+            for d in docs
+            if d["kind"] == "Role"
+            and d["metadata"]["namespace"] == namespace
+            and d["metadata"]["name"] == "oicm-discovery-controller"
+        )
+        assert role["rules"] == [
+            {
+                "apiGroups": ["discovery.k8s.io"],
+                "resources": ["endpointslices"],
+                "verbs": ["get", "list", "watch"],
+            }
+        ], f"prod must grant least-privilege EndpointSlice reads in {namespace}"
+
+        binding = next(
+            d
+            for d in docs
+            if d["kind"] == "RoleBinding"
+            and d["metadata"]["namespace"] == namespace
+            and d["metadata"]["name"] == "oicm-discovery-controller"
+        )
+        assert binding["subjects"] == [
+            {"kind": "ServiceAccount", "name": "oicm-discovery-controller", "namespace": "adeo-litellm"}
+        ], f"prod must bind the controller ServiceAccount in {namespace}"
+
+
+def test_abudhabi_source_config_matches_provisioning_manifest():
+    """The shared source config and provisioning Job must describe the same OICM."""
+    sources_data = _configmap_data(_LAYER_ROOT / "deploy" / "oicm" / "sources.yaml")
+    document = yaml.safe_load(sources_data["sources.yaml"])
+    abudhabi = next(
+        source for source in document["sources"] if source["name"] == "abudhabi"
+    )
+    provision = _configmap_data(
+        _LAYER_ROOT / "deploy" / "oicm" / "provision-abudhabi.yaml"
+    )
+
+    assert abudhabi["base_url"] == provision["OICM_API_URL"]
+    assert abudhabi["auth_url"] == provision["KC_BASE_URL"]
+    assert abudhabi["realm"] == provision["KC_REALM"]
+    assert abudhabi["client_id"] == provision["KC_CLIENT_ID"]
+    assert abudhabi["workspace_id"] == provision["OICM_WORKSPACE_ID"]

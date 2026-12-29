@@ -76,3 +76,7 @@ class OicmStatusSnapshot:
     # provider or mode is ever derived from a name substring alone.
     model_server_name: Optional[str] = None
     model_server_tag: Optional[str] = None
+    # Kubernetes namespace where this deployment runs, declared by the OICM
+    # source. Kept on the snapshot so OICM-only placeholder rows use the right
+    # namespace when the deployment is Stopped and the k8s watch cannot see it.
+    namespace: str = ""
