@@ -2,7 +2,7 @@
 
 > **Historical sizing note (2026-12-28).** The Redis/8Gi/12Gi memory figures
 > below are dated observations from 2026-09-08 to 2026-12-22. Current base
-> deployment is 6 replicas x 8 Granian workers per pod with 8 CPU / 24Gi
+> deployment is 6 replicas with 1 supervisor, 8 Granian masters, and 8 Granian worker children per pod with 8 CPU / 24Gi
 > requests and 16 CPU / 64Gi limits, streaming response caching enabled with a
 > 65536-byte cap, and dedicated cache/coordination Redis in prod; see
 > [deployment](../deployment.md) and `deploy/README.md`.

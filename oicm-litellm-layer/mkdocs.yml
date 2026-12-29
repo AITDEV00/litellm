@@ -448,6 +448,7 @@ nav:
       - ADEOGPT Model Performance (7d): operations/reports/ADEOGPT-MODEL-PERFORMANCE.md
       - jya0-v1.108.21 Prod Release (2026-12-01): operations/reports/jya0-v1.108.21-release.md
       - jya0-v1.108.33 Prod Release (2026-12-21): operations/reports/jya0-v1.108.33-release.md
+      - jya0-v1.108.34 SO_REUSEPORT Release (2026-12-29): operations/reports/jya0-v1.108.34-so-reuseport-release.md
   - Persona Drift:
       - Spike Note: engineering/persona-drift/SPIKE.md
   - Context Compaction:
@@ -648,7 +649,8 @@ nav:
       - 'Research Index: Performance and Spend Analytics': research-index.md
       - Spend Dashboard View Repair (plan): operations/performance/spend-view-repair-plan.md
       - Prisma Shutdown and PgBouncer Verification (plan): operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md
-      - Granian Worker Recycle Engine Census (runbook): operations/performance/granian-worker-recycle-engine-census.md
+      - Granian SO_REUSEPORT Worker Isolation (2026-12-29): operations/performance/so-reuseport-worker-isolation-and-overhead-fixes.md
+      - Granian Worker Recycle Engine Census (historical runbook): operations/performance/granian-worker-recycle-engine-census.md
       - Dev PgBouncer A/B Result: operations/performance/dev-pgbouncer-ab-result.md
       - Dev DeepSeek One-token Pooler Load (2026-11-30): operations/performance/dev-deepseek-one-token-pooler-load-result.md
       - Prod Rollout Option 1 Lifecycle Result (2026-11-29): operations/performance/prod-rollout-option1-lifecycle-result.md

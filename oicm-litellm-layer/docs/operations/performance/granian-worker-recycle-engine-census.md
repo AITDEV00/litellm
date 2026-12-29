@@ -2,7 +2,9 @@
 
 **Status:** verified in dev on 2026-11-28 against image manifest digest `sha256:9f8957a6c291...` (tag `litellm-src:jya0-v1.108.5-dev`, source commit `00dcafd6b21d`). Dev is the only environment measured. Prod has not been rolled with this image
 
-**Deployment-shape note (2026-12-28):** this runbook and its measured result describe the 2026-11-28 shape (prod 4 workers, dev 1 worker). Current base deployment is 6 replicas x 8 Granian workers per pod and dev runs 8 workers; adjust the patch and restore worker counts to the current dev overlay before re-running. The 2026-11-28 result remains dated evidence, not a statement about the current worker count
+**Superseded note (2026-12-29):** the worker recycle this runbook studies was removed from base, dev, and prod in Wave 4 (`0e1003fb36f`), and since the 2026-12-29 SO_REUSEPORT rollout multi-worker Granian runs as one isolated single-worker process per worker (see [the SO_REUSEPORT fix record](so-reuseport-worker-isolation-and-overhead-fixes.md)). The procedure below and its 2026-11-28 result are historical. Granian worker counts and process layout in this file are not current
+
+**Deployment-shape note (2026-12-28):** this runbook and its measured result describe the 2026-11-28 shape (prod 4 workers, dev 1 worker). Current base deployment is 6 replicas with 1 supervisor, 8 Granian masters, and 8 Granian worker children per pod; dev uses the same isolated 8-worker shape and is scaled to 0. The 2026-11-28 result remains dated evidence, not a statement about the current worker count
 
 This runbook is the repeatable way to answer one question: after a Granian worker recycles, does the pod still hold exactly one Prisma query engine per live worker, and is there any query engine adopted by PID 1
 
@@ -10,7 +12,7 @@ It exists because healthy HTTP and green unit tests cannot answer that. Granian 
 
 ## Why the ASGI server matters
 
-`litellm/proxy/db/prisma_client.py` retires a captured engine when a close fails, times out or is cancelled, and `litellm/proxy/db/query_engine_reaper.py` terminates orphans adopted by the supervisor. The reaper is started by `proxy_cli.py` on the uvicorn multi-worker branch and inside the gunicorn arbiter. The Granian branch calls neither `start_query_engine_reaper()` nor anything equivalent, so under `--run_granian` nothing reaps an adopted engine. The bounded close in `PrismaWrapper.disconnect()` is therefore the only mechanism that keeps the count bounded on that path
+`litellm/proxy/db/prisma_client.py` retires a captured engine when a close fails, times out or is cancelled, and `litellm/proxy/db/query_engine_reaper.py` terminates orphans adopted by the supervisor. At the 2026-11-28 measurement the reaper was started only on the uvicorn multi-worker branch and inside the gunicorn arbiter, and the Granian branch called neither `start_query_engine_reaper()` nor anything equivalent, so the bounded close in `PrismaWrapper.disconnect()` was the only mechanism that kept the count bounded on that path. Since 2026-12-21 (`2cfe99e87bf`) `proxy_cli.py` also starts the reaper on the Granian path, before the single-worker and isolated-worker branches, so the historical Granian gap no longer exists
 
 Granian 2.7.4 paused a recycled worker as follows (`granian/server/mp.py`, `granian/server/common.py`):
 

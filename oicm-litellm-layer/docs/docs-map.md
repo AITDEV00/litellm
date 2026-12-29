@@ -209,12 +209,14 @@ Use the trust labels in the owning indexes. "Current reference" means behavior i
 | Routing-strategy sync-task leak OOM logic map | `docs/operations/performance/routing-strategy-sync-task-leak-oom-LOGIC-MAP.md` |
 | Spend-view repair plan, dev worker prompt, prod runbook | `docs/operations/performance/spend-view-repair-plan.md` |
 | Prisma shutdown Granian verification and optional PgBouncer A/B plan | `docs/operations/performance/prisma-shutdown-pgbouncer-verification-rollout-plan.md` |
-| Granian worker recycle query-engine census runbook and dev result | `docs/operations/performance/granian-worker-recycle-engine-census.md` |
+| Granian SO_REUSEPORT worker isolation and concurrency overhead fixes (current code reference plus dated proof and monitoring) | `docs/operations/performance/so-reuseport-worker-isolation-and-overhead-fixes.md` |
+| Granian worker recycle query-engine census runbook and dev result (historical: recycle removed, isolated supervisor now in use) | `docs/operations/performance/granian-worker-recycle-engine-census.md` |
 | Dev PgBouncer A/B measurement result | `docs/operations/performance/dev-pgbouncer-ab-result.md` |
-| Option 1 prod rollout result (lifecycle image, recycle pending) | `docs/operations/performance/prod-rollout-option1-lifecycle-result.md` |
-| Option 2 prod rollout result (PgBouncer enablement on the frozen lifecycle image) | `docs/operations/performance/prod-rollout-option2-pgbouncer-result.md` |
+| Option 1 prod rollout result (historical: lifecycle image, recycle later removed) | `docs/operations/performance/prod-rollout-option1-lifecycle-result.md` |
+| Option 2 prod rollout result (historical: PgBouncer enablement on the frozen lifecycle image) | `docs/operations/performance/prod-rollout-option2-pgbouncer-result.md` |
 | jya0-v1.108.21 prod release record (voice SDK-seam guard release, two-stage dev-then-prod) | `docs/operations/reports/jya0-v1.108.21-release.md` |
 | jya0-v1.108.33 prod release record (hosted_vllm decision image forwarding, controller and MCP broker pins, two-stage dev-then-prod) | `docs/operations/reports/jya0-v1.108.33-release.md` |
+| jya0-v1.108.34 SO_REUSEPORT release record (worker isolation, overhead fixes, two-stage dev-then-prod) | `docs/operations/reports/jya0-v1.108.34-so-reuseport-release.md` |
 | Dev DeepSeek unique-prefix one-token PgBouncer load result | `docs/operations/performance/dev-deepseek-one-token-pooler-load-result.md` |
 
 ## Custom routes

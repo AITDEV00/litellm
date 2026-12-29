@@ -1,6 +1,6 @@
 # LiteLLM Gateway Overhead and Resource Adequacy - Before Optimization
 
-> **Historical point-in-time benchmark (2026-07-07).** The baseline and recommendations below describe the deployment of that date and are preserved as measured. Current deployment shape and config are in [deployment](../deployment.md) and `deploy/README.md` (6 replicas x 8 Granian workers, admission 320 in-flight + 64 queued / 2.0s, 8 CPU / 24Gi request and 16 CPU / 64Gi limit, streaming caching enabled with a 65536-byte cap).
+> **Historical point-in-time benchmark (2026-07-07).** The baseline and recommendations below describe the deployment of that date and are preserved as measured. Current deployment shape and config are in [deployment](../deployment.md) and `deploy/README.md` (6 replicas with 1 supervisor, 8 Granian masters, and 8 Granian worker children per pod, admission 320 in-flight + 64 queued / 2.0s, 8 CPU / 24Gi request and 16 CPU / 64Gi limit, streaming caching enabled with a 65536-byte cap).
 
 Date: 2026-07-07
 
@@ -681,7 +681,7 @@ litellm supports 4 ASGI server backends, selected via CLI flags:
 | Flag | Server | Language | Installed in Pod | HTTP/2 | Multi-worker |
 |------|--------|----------|------------------|--------|--------------|
 | (default) | uvicorn | Python + Cython | v0.33.0 | No (h2 not installed) | Yes (`--num_workers`) |
-| `--run_granian` | Granian | Rust + Python | v2.7.4 | Yes | Yes (`--num_workers`) |
+| `--run_granian` | Granian | Rust + Python | v2.7.4 | Yes | Yes (`--num_workers`; since 2026-12-29 one isolated `--workers 1` process per worker) |
 | `--run_gunicorn` | gunicorn + uvicorn workers | C + Python | v23.0.0 | No | Yes (`--num_workers`) |
 | `--run_hypercorn` | hypercorn | Python | NOT installed | Yes | No (single process) |
 

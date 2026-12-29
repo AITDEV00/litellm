@@ -5,6 +5,11 @@ lifecycle image, and verified through a live-traffic window with zero pool
 waits. The option 1 natural-recycle observation remains separately pending;
 this page makes no recycle-proof claim
 
+**Historical note (2026-12-29):** the recycle under study was removed in Wave 4
+(`0e1003fb36f`), so recycle-through-pooler is no longer pending. This page is a
+dated execution record; current deployment shape is in [deployment](../deployment.md)
+and [the SO_REUSEPORT fix record](so-reuseport-worker-isolation-and-overhead-fixes.md)
+
 Companion to `prod-rollout-option1-lifecycle-result.md`. The pooler is the
 existing first-class support in `litellm/proxy/db/pgbouncer.py`; nothing was
 rebuilt

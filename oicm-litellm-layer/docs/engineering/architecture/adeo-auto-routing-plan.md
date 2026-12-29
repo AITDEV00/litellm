@@ -340,7 +340,7 @@ Recording must capture route-plan and policy versions, candidate sets, selected 
 - Add alerts and runbooks for Switchyard availability, judge failure rate and latency, capacity snapshot age or source degradation, observation drop rate, config drift, and routing error rate.
 - Add Switchyard objects to apply inventory, rollback, image-pin tests, and parity checks. The current single-replica `Recreate` deployment has no PDB and no ServiceMonitor; record that as an accepted v1 availability limitation rather than silently assuming HA.
 - Config generation must have a single canonical source for route plan, TOML, configmaps, hook tier map, model registration, and docs, with semantic drift tests. Package every hook module into the hook ConfigMap and test production/dev parity.
-- Do not claim Redis or gateway worker state is shared when it is not. Verify Switchyard worker count; gateway hook snapshot caches are per worker. The 12-hour worker recycle and 512 MB Redis limit constrain any future shared snapshot cache, not the v1 process-local ledger.
+- Do not claim Redis or gateway worker state is shared when it is not. Verify Switchyard worker count; gateway hook snapshot caches are per worker. The 512 MB Redis limit and worker restarts constrain any future shared snapshot cache, not the v1 process-local ledger. The 12-hour worker recycle was removed in Wave 4 (`0e1003fb36f`), and multi-worker Granian runs isolated `SO_REUSEPORT` processes since the 2026-12-29 rollout.
 
 ### 8.4 Evaluation plan
 
@@ -428,7 +428,7 @@ This is the operational inventory. It records what is serving, which code the se
 
 ### 12.1 Branch and deployment state
 
-This table is the 2026-12-23 snapshot and its dated rows are kept as read. Since then the prod overlay pins `litellm-src:jya0-v1.108.34-prod` and live prod runs that digest after the 2026-12-28 rollout; dev runs on the `jya0-v1.108.34-dev` tag and is scaled to 0 replicas. Current manifests and the live Deployment are authoritative
+This table is the 2026-12-23 snapshot and its dated rows are kept as read. Since then the prod overlay pins `litellm-src:jya0-v1.108.34-prod` and live prod runs that digest, updated by the 2026-12-29 SO_REUSEPORT rollout to 1 supervisor, 8 Granian masters, and 8 Granian worker children per pod; dev runs on the `jya0-v1.108.34-dev` tag and is scaled to 0 replicas. Current manifests and the live Deployment are authoritative
 
 | Item | State | Evidence |
 | --- | --- | --- |

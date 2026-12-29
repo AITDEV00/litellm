@@ -4,9 +4,13 @@
 > 2026-09-15 and 2026-11-26, when the gateway ran 4 Granian workers per pod in a
 > 12Gi (later 16Gi) memory limit. The `deploy/base/gateway` references and
 > 4-worker sizing analysis below describe that dated shape; current base
-> deployment is 6 replicas x 8 workers per pod with 8 CPU / 24Gi requests and
-> 16 CPU / 64Gi limits. See [deployment](../deployment.md) and
-> `deploy/README.md`.
+> deployment is 6 replicas with 1 supervisor, 8 Granian masters, and 8 Granian
+> worker children per pod with 8 CPU / 24Gi requests and 16 CPU / 64Gi limits.
+> See [deployment](../deployment.md) and `deploy/README.md`. The reaper and
+> `--granian_workers_lifetime` statements in section 7 record the 2026-11-26
+> rollout: the reaper wiring remains current, while the 12-hour recycle was
+> removed in Wave 4 (`0e1003fb36f`) and multi-worker Granian now runs isolated
+> single-worker processes since the 2026-12-29 rollout.
 >
 > **Technique**: [Logic Mapping](../../engineering/techniques/logic_mapping_technique.md) —
 > trace-through-before-you-build. Phase 1 (Trace) + Phase 2 (Test) complete;

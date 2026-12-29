@@ -1,6 +1,6 @@
 # LiteLLM Gateway: Before + After Correct Configuration
 
-> **Historical point-in-time benchmark (2026-07-07).** The configuration labelled "current" below was the deployed state on that date (2 replicas with 4 Granian workers each, dedicated Redis). It is superseded by the 2026-12-28 deployment: 6 replicas x 8 Granian workers per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, and dedicated cache/coordination Redis in prod. See [deployment](../deployment.md) and `deploy/README.md`. Measurements below are preserved as taken.
+> **Historical point-in-time benchmark (2026-07-07).** The configuration labelled "current" below was the deployed state on that date (2 replicas with 4 Granian workers each, dedicated Redis). It is superseded by the 2026-12-28 deployment: 6 replicas with 1 supervisor, 8 Granian masters, and 8 Granian worker children per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, and dedicated cache/coordination Redis in prod. See [deployment](../deployment.md) and `deploy/README.md`. Measurements below are preserved as taken.
 
 Date: 2026-07-07
 

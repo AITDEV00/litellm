@@ -157,7 +157,7 @@ after the 2026-12-29 SO_REUSEPORT rollout. The canonical rollback package
 `prod-live-20261229b` restores the prior
 `litellm-src:jya0-v1.108.34-prod@sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`
 baseline if needed.
-Dev runs the mutable `litellm-src:jya0-v1.108.34-dev` tag with 8 workers and is
+Dev runs the mutable `litellm-src:jya0-v1.108.34-dev` tag with 8 isolated Granian workers and is
 scaled to 0 replicas after the prod rollout prerequisite.
 
 Historical note (2026-11-03): both gateways then ran

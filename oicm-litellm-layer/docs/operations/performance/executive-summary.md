@@ -1,6 +1,6 @@
 # Executive Summary: LiteLLM Gateway Performance
 
-> **Historical point-in-time benchmark (2026-07-07).** The configuration described as "current" below was the deployed state when these benchmarks ran and is preserved as measured. It is superseded by the 2026-12-28 deployment: 6 replicas x 8 Granian workers per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, 8 CPU / 24Gi request and 16 CPU / 64Gi limit, and dedicated cache/coordination Redis in prod. See [deployment](../deployment.md) and `deploy/README.md`.
+> **Historical point-in-time benchmark (2026-07-07).** The configuration described as "current" below was the deployed state when these benchmarks ran and is preserved as measured. It is superseded by the 2026-12-28 deployment: 6 replicas with 1 supervisor, 8 Granian masters, and 8 Granian worker children per pod, admission 320 in-flight + 64 queued / 2.0s, `cache_streaming_responses: true` with `max_response_bytes: 65536`, cache `max_connections: 256` / coordination Redis `128`, 8 CPU / 24Gi request and 16 CPU / 64Gi limit, and dedicated cache/coordination Redis in prod. See [deployment](../deployment.md) and `deploy/README.md`.
 
 ## Overview
 

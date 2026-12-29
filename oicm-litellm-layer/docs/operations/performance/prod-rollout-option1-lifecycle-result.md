@@ -1,9 +1,14 @@
 # Option 1 production rollout: Prisma lifecycle image (2026-11-29)
 
 **Status:** rolled out to production on 2026-11-29 and healthy through two
-observation windows. The natural 12-hour worker-recycle generation is **pending**
-(it lands ~2026-11-30T05:56Z), so option 1 is deployed and verified but not yet
-recycle-proven. Option 2 (PgBouncer) has not started
+observation windows. The natural 12-hour worker-recycle generation was **pending**
+(it lands ~2026-11-30T05:56Z), so option 1 was deployed and verified but not yet
+recycle-proven. Option 2 (PgBouncer) had not started
+
+**Historical note (2026-12-29):** the recycle under study was removed in Wave 4
+(`0e1003fb36f`), so the pending recycle observation is closed and no longer
+needed. This page is a dated execution record; current deployment shape is in
+[deployment](../deployment.md) and [the SO_REUSEPORT fix record](so-reuseport-worker-isolation-and-overhead-fixes.md)
 
 Companion to `prisma-shutdown-pgbouncer-verification-rollout-plan.md`. This page
 records only the option 1 execution; the pre-change baseline numbers live in the

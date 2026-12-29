@@ -2,7 +2,8 @@
 
 > **Dated session notes (2026-08).** The branch, worker count and local bring-up
 > details below describe that session. The current base deployment runs 6
-> replicas x 8 Granian workers per pod; see [deployment](../deployment.md) and
+> replicas with 1 supervisor, 8 Granian masters, and 8 Granian worker children per
+> pod; see [deployment](../deployment.md) and
 > `deploy/README.md` for present-day configuration.
 >
 > Use this file to get back up to speed on the Model Performance feature work after a

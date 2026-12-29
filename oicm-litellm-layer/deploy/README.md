@@ -1,9 +1,12 @@
 # Deploy folder: what is here, and the state it describes
 
 State described by these manifests: the 2026-12-21 baseline (broker, sidecar,
-controller) plus the jya0-v1.108.34 gateway rolled out to prod on 2026-12-28.
-Live prod runs the pinned jya0-v1.108.34-prod digest with six ready pods, and
-dev is scaled to 0 after serving as the pre-rollout proof environment. This file records what the manifests say,
+controller) plus the jya0-v1.108.34 gateway, rolled out to prod on 2026-12-28
+and updated on 2026-12-29 with the SO_REUSEPORT worker isolation fix.
+Live prod runs the pinned jya0-v1.108.34-prod digest
+`sha256:a3debd4863925ea1a4898617ee3802c22689fd864e879212158eb04aa3cad17c` on
+six ready pods, and dev is scaled to 0 after serving as the pre-rollout proof
+environment. This file records what the manifests say,
 how they are applied, and the parts that are not obvious from reading them.
 When live and these files disagree, live wins and one of them is wrong; find out
 which before changing anything.
@@ -151,7 +154,9 @@ metrics paths stay exempt. The six-pod deployment runs `maxSurge: 0` and
 The PodDisruptionBudget uses `maxUnavailable: 1`, so a node drain evicts one pod
 at a time and keeps five healthy; there is no `--granian_workers_lifetime`
 recycle because a worker recycle bypasses `/health/drain` and can cut active
-streams. `SESSION_IDENTITY_SHADOW_TEACH=false` disables shadow teaching in both
+streams. The flag is still forwarded to each isolated Granian process if set, and
+the top-level supervisor treats any isolated Granian process exit as fatal.
+`SESSION_IDENTITY_SHADOW_TEACH=false` disables shadow teaching in both
 environments.
 
 `/health/backlog` reports counters for the single worker process that served the
@@ -195,13 +200,11 @@ limiter and gauge keys cannot be evicted there. The prod gateway config points
 `litellm-redis-coordination.redis.svc.cluster.local`, reusing the existing Redis
 password secret. The Postgres manifest requests 2 CPU / 8Gi memory and limits
 8 CPU / 16Gi with `shared_buffers 4GB`, `effective_cache_size 12GB`, and
-`max_connections 500`. That static parameter waits for the planned restart and
-backup window and is not part of the gateway overlay. Live prod still reports
-`max_connections` 200, which is insufficient for the six-pod budget and blocks
-rollout until the 500 restart window or measured preflight headroom; the legacy
-`litellm-redis-config` ConfigMap reports `maxmemory 512mb` and the rollback
-package pins those live values, so reconcile the drift before any rollout that
-expects the committed values.
+`max_connections 500`. That static parameter took effect at the 2026-12-28
+Postgres restart and live prod reports 500; only the canonical rollback package
+pins the earlier 200 value. The legacy `litellm-redis-config` ConfigMap reports
+`maxmemory 512mb` and the rollback package pins those live values, so reconcile
+the drift before any rollout that expects the committed values.
 
 Connection budget: `database_connection_pool_limit: 6` keeps each worker's
 Prisma pool to loopback PgBouncer at 6, or 48 client connections per eight-worker
@@ -214,7 +217,8 @@ reserve 50) against 497 usable under `max_connections 500`; the pre-rollout live
 | Capacity item | Value |
 |---|---|
 | Gateway replicas | 6 (base Deployment, all on adeo-gpu-03) |
-| Granian workers per replica | 8 |
+| Granian workers per replica | 8, each an isolated single-worker Granian process with its own `SO_REUSEPORT` socket |
+| Gateway process layout per replica | 1 litellm supervisor (PID 1), 8 Granian masters, 8 Granian worker children, 1 PgBouncer, metrics server, collector sidecar |
 | Gateway CPU / memory per replica | request 8 / 24Gi, limit 16 / 64Gi |
 | Admission limit | 320 in flight per worker, 64 queue, 2.0s timeout |
 | Per-replica in-flight ceiling | 2,560 |
@@ -606,7 +610,9 @@ Dev inherits the base PodDisruptionBudget's `maxUnavailable: 1`, which lets a
 single dev replica drain; prod's six replicas allow one voluntary disruption and
 keep five healthy. The base Deployment does not set
 `--granian_workers_lifetime` because Granian's recycle path bypasses
-`/health/drain`.
+`/health/drain`. With isolated workers the flag is forwarded to each
+single-worker Granian process, which would recycle its own worker internally,
+and the supervisor treats an isolated Granian process exit as fatal.
 
 The CNPG cluster manifests in `deploy/prod/litellm-postgres-cluster.yaml` and
 `deploy/dev/litellm-postgres-dev-cluster.yaml` carry two distinct parameter

@@ -86,7 +86,7 @@ Everything below is grounded in the **current** source tree and the **live**
   `proxy_server.py:18897-18899` in a fork-appended block, pinned by
   `tests/unit/proxy/test_oicm_drop_detection.py`
 
-Those gateway figures are the 2026-10-12 read and are kept as the plan's starting snapshot. Current prod runs 6 gateway replicas of 8 Granian workers, and the prod overlay pins `jya0-v1.108.34-prod`, which live prod runs after the 2026-12-28 rollout. The current deployment manifests are authoritative
+Those gateway figures are the 2026-10-12 read and are kept as the plan's starting snapshot. Current prod runs 6 gateway replicas with 1 supervisor, 8 Granian masters, and 8 Granian worker children per pod, and the prod overlay pins `jya0-v1.108.34-prod`, which live prod runs after the 2026-12-29 SO_REUSEPORT rollout. The current deployment manifests are authoritative
 
 ## The operating rule: everything lands on dev first
 

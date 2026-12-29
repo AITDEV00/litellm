@@ -22,7 +22,7 @@ The ingresses are **not** in this kustomization. `deploy/prod/litellm-ingress.ya
 ## Pod A: the gateway
 
 - File: `deploy/base/gateway/proxy/deployment.yaml`, patched by `deploy/overlays/prod/gateway/deployment.yaml`.
-- Six replicas, each running 8 Granian workers, all pinned to node `adeo-gpu-03` because of a Cilium BPF and Submariner return-path limitation documented in the manifest header. Do not add a second gateway node without addressing that.
+- Six replicas, each running 1 litellm supervisor, 8 Granian masters, and 8 isolated Granian worker children since the 2026-12-29 SO_REUSEPORT rollout, all pinned to node `adeo-gpu-03` because of a Cilium BPF and Submariner return-path limitation documented in the manifest header. Do not add a second gateway node without addressing that.
 - Listens on 4000.
 - Prod turns the feature on and wires it with five env vars added by the patch:
 

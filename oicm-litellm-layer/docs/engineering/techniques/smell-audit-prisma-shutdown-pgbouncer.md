@@ -1,6 +1,9 @@
 # Smell audit: prisma shutdown / pgbouncer db slice (2026-11-29, re-passed 2026-11-30)
 
+> **Historical audit (2026-12-29 note).** This audit reflects the 2026-11-30 tree. L2 item 2 is stale: `proxy_cli.py` now starts `start_query_engine_reaper()` on the Granian path since `2cfe99e87bf`, before the single-worker and isolated-worker branches. The worker recycle the audit references was removed in Wave 4 (`0e1003fb36f`), and multi-worker Granian runs isolated `SO_REUSEPORT` processes since the 2026-12-29 rollout. The rest of the audit is preserved as written
+
 Second pass note (2026-11-30, after the prod option 1 + option 2 rollouts, HEAD
+`44e499d9fff`): the only non-docs delta since the first pass is one prod
 `44e499d9fff`): the only non-docs delta since the first pass is one prod
 overlay env (`LITELLM_PGBOUNCER_ENABLED=true`) plus the image digest pin, so
 `litellm/` is byte-identical to the first pass and L1 findings are unchanged

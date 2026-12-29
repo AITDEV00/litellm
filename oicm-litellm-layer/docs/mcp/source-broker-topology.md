@@ -11,7 +11,7 @@ If a detail here disagrees with code or with `../mcp-source-broker/running-syste
 | Short name | Full name | Kind | Where | Port(s) it listens on |
 |---|---|---|---|---|
 | `nginx` | ingress-nginx controller | Deployment, `nginx-ingress-controller` ns | cluster edge | public 443 |
-| `gateway` | `litellm-proxy` Deployment, 6 replicas, 8 Granian workers per pod | Python (LiteLLM proxy) | `adeo-litellm` ns, node `adeo-gpu-03` | 4000 |
+| `gateway` | `litellm-proxy` Deployment, 6 replicas, 8 isolated Granian worker processes per pod (1 supervisor + 8 masters) | Python (LiteLLM proxy) | `adeo-litellm` ns, node `adeo-gpu-03` | 4000 |
 | `broker` | `litellm-mcp-broker` Pod, container `broker` | Python (FastAPI) | `adeo-litellm` ns, node `adeo-gpu-03` | 9091 |
 | `worker` | same Pod, container `source-link` | Go (`/source-link worker`) | `adeo-litellm` ns, same Pod as `broker` | 9092, 8093 |
 | `postgres` | CNPG cluster `adeo-litellm-postgres` | Database | `adeo-litellm` ns | 5432 |

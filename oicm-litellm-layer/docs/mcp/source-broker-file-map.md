@@ -10,7 +10,7 @@ Use this as the index when a later question starts from "where does X live". Gro
 | `oicm-litellm-layer/deploy/overlays/dev/kustomization.yaml` | dev assembly: shared unsuffixed, gateway suffixed `-dev`, own rustfs, own broker |
 | `oicm-litellm-layer/deploy/base/shared/kustomization.yaml` | hooks ConfigMap + redis password, deliberately unsuffixed so dev cannot diverge |
 | `oicm-litellm-layer/deploy/base/gateway/kustomization.yaml` | the per-environment gateway set |
-| `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml` | gateway Deployment, 6 replicas and 8 Granian workers per pod, node pin rationale |
+| `oicm-litellm-layer/deploy/base/gateway/proxy/deployment.yaml` | gateway Deployment, 6 replicas and 8 isolated Granian worker processes per pod (1 supervisor + 8 masters), node pin rationale |
 | `oicm-litellm-layer/deploy/base/gateway/proxy/service.yaml` | gateway Service |
 | `oicm-litellm-layer/deploy/base/gateway/config/litellm-config.yaml` | gateway config, includes the MCP SSE and catalog URL allow entries |
 | `oicm-litellm-layer/deploy/base/gateway/secrets/litellm-mcp-source-broker.yaml` | the `pepper` and `service-token` secret |

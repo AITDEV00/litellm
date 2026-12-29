@@ -3,7 +3,7 @@
 > **Status (2026-12-28).** This is a dated validation procedure from branch
 > `jya0-v1.96.2`. Its 2-pod deployment, pod names, `maxUnavailable: 0`, and
 > "both pods" instructions are historical plan-time values. The current base
-> gateway is 6 replicas x 8 Granian workers all on `adeo-gpu-03` with
+> gateway is 6 replicas with 1 supervisor, 8 Granian masters, and 8 Granian worker children per pod, all on `adeo-gpu-03` with
 > `maxSurge: 0` / `maxUnavailable: 1`; use `deploy/README.md` and
 > `docs/operations/deployment.md` for current rollout commands.
 
