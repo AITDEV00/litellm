@@ -151,13 +151,11 @@ digest>`. The bare branch tag names the local build and is never pushed, so a
 dev rebuild cannot overwrite bytes prod names. (`litellm-src-deploy-prod` does
 not re-pin; run the pin first, or use the release composite that chains them.)
 
-Current state: the prod overlay pins the prepared
+Current state: the prod overlay pins and live prod runs
 `litellm-src:jya0-v1.108.34-prod@sha256:a3debd4863925ea1a4898617ee3802c22689fd864e879212158eb04aa3cad17c`
-for the next rollout, while live prod still runs the prior
+after the 2026-12-29 SO_REUSEPORT rollout. The canonical rollback package
+`prod-live-20261229b` restores the prior
 `litellm-src:jya0-v1.108.34-prod@sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`
-image with six ready pods. The canonical rollback package
-`prod-live-20261229b` restores that live
-`sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`
 baseline if needed.
 Dev runs the mutable `litellm-src:jya0-v1.108.34-dev` tag with 8 workers and is
 scaled to 0 replicas after the prod rollout prerequisite.
