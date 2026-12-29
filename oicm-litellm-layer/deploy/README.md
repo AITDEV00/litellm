@@ -305,18 +305,18 @@ place; a digest cannot, so a prod rollout is reproducible and a dev rebuild is n
 
 | Component | Repo / tag | Digest |
 | --------- | ---------- | ------ |
-| gateway | `litellm-src:jya0-v1.108.34-prod` | `sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451` |
+| gateway | `litellm-src:jya0-v1.108.34-prod` | `sha256:a3debd4863925ea1a4898617ee3802c22689fd864e879212158eb04aa3cad17c` |
 | broker | `litellm-mcp-broker:jya0-v1.108.33-prod` | `sha256:bde15dd8b1ee74a35823277562abd4d76da898a1d205141cf38d80bd4a6c6e2f` |
 | sidecar | `mcp-source-link-worker:jya0-v1.108.33-prod` | `sha256:d74fd3a86c09aa7b5cf7c48977530d8e274be70f5c34f32e43341a75f01b4a3c` |
 | controller | `oicm-discovery-controller:0.1.0-20261221-2cfe99e` | `sha256:e21e4df97c753ec35736b4c159820230508ca07b1269cdf75174e4a803960a4c` |
 | rustfs | `rustfs/rustfs:1.0.1` | tag only (upstream image, not rebuilt locally) |
 | mc | `minio/mc` | `sha256:512a1cb685940ded1b0ff55470a226a3830e16305a3e0f1bfbb77056171601fd` |
 
-The prod overlay pins the `jya0-v1.108.34-prod` gateway digest above, and live
-prod runs that digest after the 2026-12-29 rollout. The canonical rollback
-package `prod-live-20261229` restores the prior
-`litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
-baseline if needed.
+The prod overlay pins the prepared `jya0-v1.108.34-prod` gateway digest above.
+Live prod still runs the prior `jya0-v1.108.34-prod` image at
+`sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`
+until that overlay is rolled out, and the canonical rollback package
+`prod-live-20261229b` restores that prior baseline if needed.
 
 The base gateway deployment names the mutable dev channel tag `litellm-src:jya0-v1.108.34-dev` **without** a
 digest. Do not apply the base alone: that tag is mutable and a dev rebuild
@@ -524,11 +524,11 @@ Peer authentication fails for `litellm` over the unix socket; connect over
 
 ## Rollback
 
-**Canonical: `deploy/rollback/prod-live-20261229/`**, generated from live prod
-at 2026-12-28T20:17:29Z UTC (2026-12-29 +04) by
+**Canonical: `deploy/rollback/prod-live-20261229b/`**, generated from live prod
+at 2026-12-29T05:56:52Z UTC by
 `scripts/generate_rollback_package.py` before the next prod gateway rollout. It
 pins the live jya0-v1.108.34-prod baseline at
-`sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`
+`sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`
 (gateway, controller, broker and sidecar at their exact running digests), adds
 the Redis `litellm-redis-config` ConfigMap and the sanitized CNPG `Cluster
 adeo-litellm-postgres` spec, and restores only the explicit `apply-inputs.txt`
@@ -540,7 +540,7 @@ context or failed health check:
 
 ```bash
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"
-bash deploy/rollback/prod-live-20261229/rollback.sh
+bash deploy/rollback/prod-live-20261229b/rollback.sh
 ```
 
 Stateful caveats: the release creates dedicated cache and coordination Redis
@@ -563,12 +563,15 @@ deliberate exclusions and the migration-compatibility rule.
 
 The older packages are immutable history, not current shell commands:
 
+- `deploy/rollback/prod-live-20261229/` pins the v1.108.34 baseline at
+  `sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`,
+  superseded by prod-live-20261229b.
 - `deploy/rollback/prod-live-20261228/` pins the v1.108.33 baseline, superseded
-  by prod-live-20261229.
+  by prod-live-20261229b.
 - `deploy/rollback/prod-live-20261221/` pins the v1.108.21 baseline, superseded
-  by prod-live-20261229.
+  by prod-live-20261229b.
 - `deploy/rollback/prod-live-20261201/` pins the v1.108.5 baseline, superseded
-  by prod-live-20261229.
+  by prod-live-20261229b.
 - `deploy/rollback/prod-live-20261119/rollback.sh` deletes the four broker
   objects, which is destructive against the current live broker. Do not run
   it as a rollback.

@@ -7,6 +7,15 @@ reverse chronological order (newest first).
 
 ## 2026-12-29
 
+### SO_REUSEPORT worker distribution fix, dev proof, and prod prep
+
+- Fixed Granian worker connection skew in commits `29cc8eb2fa1` and `8c709d66c42`: the gateway now starts one independent single-worker Granian process per configured worker so each owns a `SO_REUSEPORT` socket, instead of Granian multi-worker mode sharing one listening socket. The supervisor cleans up partially spawned workers and bounds shutdown with a grace period plus SIGKILL escalation.
+- Bounded large input-token offload with the shared `offload_token_count` limiter, avoided dumping the full response during spend-event compaction, and guarded the max-budget debug cache dump behind DEBUG logging.
+- Built the image from commit `8c709d66c42` and pushed the dev and prod channel tags to digest `sha256:a3debd4863925ea1a4898617ee3802c22689fd864e879212158eb04aa3cad17c`.
+- Deployed to dev with a temporary CPU-request reduction for scheduling: pod ran `sha256:a3debd4863925ea1a4898617ee3802c22689fd864e879212158eb04aa3cad17c`, `/health/liveliness`, `/health/readiness` and `/v1/models` returned 200, `make smoke-fast` with a temporary scoped key passed 35 tests, and 44 sequential fresh connections distributed 8/7/7/6/6/5/3/2 across all 8 worker PIDs. Real non-streaming and streaming chat requests returned 200, and a rollout restart completed cleanly.
+- Scaled dev back to 0 and restored its canonical 8-CPU request.
+- Pinned `deploy/overlays/prod/gateway/deployment.yaml` to the prepared digest; live prod still runs `sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451` until rollout. Generated the canonical `deploy/rollback/prod-live-20261229b/` package from that live baseline and verified checksums, shell syntax, server-side dry-run and an empty diff without mutating prod.
+
 ### Surge hardening refactor, rollback refresh, and prod rollout
 
 - Refactored the surge hot-path changes in commit `277e0cf616b` without reducing concurrency or admission: extracted the async router health-state writer into `litellm/proxy/oicm_health_state.py`, removed the dead cooldown policy helper and wrapper dataclass, reused `CooldownCache.get_cooldown_cache_key`, deduplicated the caching skip path and team single-flight loader, and kept the streaming chunk fast dump path.

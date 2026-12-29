@@ -1,0 +1,570 @@
+---
+apiVersion: v1
+data:
+  keda_metrics.py: "\"\"\"\nKEDA Metrics Callback \u2014 emits ml_model_concurrent_requests\
+    \ Prometheus gauge.\n\nThis is Component #4 of the OICM\u2192LiteLLM integration\
+    \ layer.\nIt plugs into LiteLLM via `litellm_settings.callbacks` in config.yaml.\n\
+    \nHow it works:\n1. On each incoming request (log_pre_api_call): increment gauge\n\
+    2. On each completed request (async_log_success_event): decrement gauge\n3. On\
+    \ each failed request (async_log_failure_event): decrement gauge\n4. The gauge\
+    \ is exposed on LiteLLM's /metrics endpoint alongside other Prometheus metrics\n\
+    \nKEDA integration:\n  The existing KEDA ScaledObject for 0f8674c2 (MinerU) uses:\n\
+    \    sum(ml_model_concurrent_requests{model_id=\"<uuid>\"})\n\n  This callback\
+    \ emits the exact same metric name and label, so the existing\n  KEDA ScaledObject\
+    \ continues to work without modification.\n\nModel ID resolution:\n  LiteLLM uses\
+    \ model_name (e.g., \"Qwen/Qwen3-Next-80B-A3B-Instruct\") internally,\n  but KEDA\
+    \ uses the OICM UUID (e.g., \"0f8674c2-5fb8-43c7-bf2d-a6e5db2c0ff4\").\n  We resolve\
+    \ model_name \u2192 oicm_uuid from the model_info metadata stored by\n  the discovery\
+    \ controller.\n\"\"\"\n\nimport logging\nfrom typing import Optional\n\nfrom litellm.integrations.custom_logger\
+    \ import CustomLogger\n\nlogger = logging.getLogger(\"oicm-keda\")\n\n# \u2500\
+    \u2500\u2500 Prometheus gauge \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\ntry:\n    from prometheus_client\
+    \ import Gauge\n\n    CONCURRENT_REQUESTS = Gauge(\n        \"ml_model_concurrent_requests\"\
+    ,\n        \"Number of concurrent requests currently being processed\",\n    \
+    \    [\"model_id\"],\n    )\n    PROMETHEUS_AVAILABLE = True\nexcept ImportError:\n\
+    \    logger.warning(\"prometheus_client not installed, KEDA metrics disabled\"\
+    )\n    PROMETHEUS_AVAILABLE = False\n\n\n# \u2500\u2500\u2500 Model name \u2192\
+    \ OICM UUID resolution \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\n\n# Cache: model_name \u2192 oicm_uuid\n# Populated from model_info metadata\
+    \ (set by discovery controller)\n_uuid_cache: dict = {}\n\n\ndef _resolve_uuid(model_name:\
+    \ str, kwargs: dict) -> Optional[str]:\n    \"\"\"\n    Resolve a LiteLLM model_name\
+    \ to an OICM UUID.\n\n    Strategy:\n    1. Check the kwargs metadata (litellm_params.model_info.oicm_uuid)\n\
+    \    2. Check the in-memory cache\n    3. Return None if not found (gauge won't\
+    \ be emitted)\n    \"\"\"\n    # Try from kwargs metadata. At pre-call time (log_pre_api_call)\
+    \ the\n    # routing metadata lives under litellm_params.metadata; post-call events\n\
+    \    # also surface it at the top level. Check both shapes.\n    litellm_params\
+    \ = kwargs.get(\"litellm_params\", {}) or {}\n    metadata = kwargs.get(\"metadata\"\
+    ) or litellm_params.get(\"metadata\") or {}\n    model_info = metadata.get(\"\
+    model_info\", {}) or {}\n    oicm_uuid = model_info.get(\"oicm_uuid\")\n    if\
+    \ oicm_uuid:\n        _uuid_cache[model_name] = oicm_uuid\n        return oicm_uuid\n\
+    \n    # Try cache\n    if model_name in _uuid_cache:\n        return _uuid_cache[model_name]\n\
+    \n    return None\n\n\ndef _get_model_id(kwargs: dict) -> Optional[str]:\n   \
+    \ \"\"\"Get the model identifier for KEDA labeling.\"\"\"\n    # The model field\
+    \ in kwargs could be the litellm model name or the model_name\n    model = kwargs.get(\"\
+    model\", \"\")\n\n    # Strip the \"hosted_vllm/\" prefix if present\n    if model.startswith(\"\
+    hosted_vllm/\"):\n        model = model[len(\"hosted_vllm/\"):]\n\n    # Try to\
+    \ resolve to OICM UUID\n    uuid = _resolve_uuid(model, kwargs)\n    if uuid:\n\
+    \        return uuid\n\n    # Fallback: use the model name as-is\n    return model\n\
+    \n\n# \u2500\u2500\u2500 Callback \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\
+    \u2500\u2500\u2500\n\nclass KEDAMetricsCallback(CustomLogger):\n    \"\"\"\n \
+    \   Custom callback that emits ml_model_concurrent_requests for KEDA.\n\n    Register\
+    \ in config.yaml:\n\n        litellm_settings:\n          callbacks:\n       \
+    \     - hooks.keda_metrics.KEDAMetricsCallback\n    \"\"\"\n\n    def log_pre_api_call(self,\
+    \ model, messages, kwargs):\n        \"\"\"Increment concurrent requests gauge\
+    \ before the API call.\n\n        Upstream invokes the synchronous pre-call hook,\
+    \ not the async one, so\n        this must stay sync or the gauge is never incremented\
+    \ and only ever\n        decrements.\n        \"\"\"\n        if not PROMETHEUS_AVAILABLE:\n\
+    \            return\n\n        model_id = _get_model_id(kwargs)\n        if model_id:\n\
+    \            try:\n                CONCURRENT_REQUESTS.labels(model_id=model_id).inc()\n\
+    \                logger.debug(f\"KEDA inc: model_id={model_id}\")\n          \
+    \  except Exception as e:\n                logger.error(f\"KEDA inc error for\
+    \ {model_id}: {e}\")\n\n    async def async_log_success_event(self, kwargs, response_obj,\
+    \ start_time, end_time):\n        \"\"\"Decrement concurrent requests gauge on\
+    \ success.\"\"\"\n        if not PROMETHEUS_AVAILABLE:\n            return\n\n\
+    \        model_id = _get_model_id(kwargs)\n        if model_id:\n            try:\n\
+    \                CONCURRENT_REQUESTS.labels(model_id=model_id).dec()\n       \
+    \         logger.debug(f\"KEDA dec (success): model_id={model_id}\")\n       \
+    \     except Exception as e:\n                logger.error(f\"KEDA dec error for\
+    \ {model_id}: {e}\")\n\n    async def async_log_failure_event(self, kwargs, response_obj,\
+    \ start_time, end_time):\n        \"\"\"Decrement concurrent requests gauge on\
+    \ failure.\"\"\"\n        if not PROMETHEUS_AVAILABLE:\n            return\n\n\
+    \        model_id = _get_model_id(kwargs)\n        if model_id:\n            try:\n\
+    \                CONCURRENT_REQUESTS.labels(model_id=model_id).dec()\n       \
+    \         logger.debug(f\"KEDA dec (failure): model_id={model_id}\")\n       \
+    \     except Exception as e:\n                logger.error(f\"KEDA dec error for\
+    \ {model_id}: {e}\")\n\n    async def async_log_stream_event(self, kwargs, response_obj,\
+    \ start_time, end_time):\n        \"\"\"No-op for streaming events, which are\
+    \ tracked at request level.\"\"\"\n        pass\n\n\n# The config loader resolves\
+    \ dotted callback paths to attributes, so it needs\n# a module-level instance,\
+    \ not the bare class (same convention as\n# priority_bridge).\nkeda_metrics =\
+    \ KEDAMetricsCallback()\n"
+  priority_bridge.py: "import logging\nfrom typing import Optional, Union\n\nimport\
+    \ litellm\nfrom litellm.integrations.custom_logger import CustomLogger\nfrom litellm.caching\
+    \ import DualCache\nfrom litellm.proxy._types import UserAPIKeyAuth\nfrom litellm.proxy.hooks.dynamic_rate_limiter_v3_htb\
+    \ import htb_priority\nfrom litellm.types.utils import CallTypesLiteral\n\nlogger\
+    \ = logging.getLogger(\"oicm-priority-bridge\")\n\n_CHAT_CALL_TYPES: frozenset[str]\
+    \ = frozenset({\"completion\", \"acompletion\"})\n\n\nclass PriorityBridge(CustomLogger):\n\
+    \n    async def async_pre_call_hook(\n        self,\n        user_api_key_dict:\
+    \ UserAPIKeyAuth,\n        cache: DualCache,\n        data: dict,\n        call_type:\
+    \ CallTypesLiteral,\n    ) -> Optional[Union[Exception, str, dict]]:\n       \
+    \ body_fields_map = litellm.priority_body_fields\n        if not body_fields_map:\n\
+    \            return None\n\n        if call_type not in _CHAT_CALL_TYPES:\n  \
+    \          return None\n\n        htb_prio = htb_priority.get()\n        if htb_prio\
+    \ is None:\n            return None\n\n        body_fields = body_fields_map.get(htb_prio)\n\
+    \        if not body_fields:\n            return None\n\n        extra_body =\
+    \ data.get(\"extra_body\") or {}\n        extra_body.update(body_fields)\n   \
+    \     data[\"extra_body\"] = extra_body\n\n        logger.debug(\n           \
+    \ \"Injected priority body fields for htb_priority=%s: %s\",\n            htb_prio,\n\
+    \            list(body_fields.keys()),\n        )\n\n        return data\n\n\n\
+    priority_bridge = PriorityBridge()\n"
+  switchyard_forward_auth.py: "\"\"\"Restore the caller's own gateway credential onto\
+    \ Switchyard-bound requests.\n\n`adeo/auto` is a normal LiteLLM deployment pointing\
+    \ at an in-cluster Switchyard.\nSwitchyard's routes answer by calling back into\
+    \ this same gateway for a\nconcrete child model, and its `llm_client` sets `forward_auth\
+    \ = true`, so it\nreplays whatever credential arrived on the request it was given.\
+    \ That is what\nkeeps the child call billed to the originating caller instead\
+    \ of a router\nservice identity.\n\nLiteLLM does not put the caller's raw bearer\
+    \ on the outbound request. It\nauthenticates the caller and then substitutes nothing:\
+    \ the outbound headers come\nfrom the deployment's `extra_headers`, and the deployment\
+    \ deliberately has no\n`api_key` and no static `Authorization`, so it cannot substitute\
+    \ a service key.\nThis hook is the one place that supplies the credential, and\
+    \ it copies the header\nthe caller actually sent.\n\nScope is an exact allowlist,\
+    \ not a prefix. A prefix match on `adeo/auto` would\nsilently also cover future\
+    \ groups such as `adeo/auto-expensive`, forwarding a\ncaller credential to a model\
+    \ nobody vetted for that behaviour. Literal set\nmembership means a new route\
+    \ has to be added here deliberately and reviewed.\nEvery other model group passes\
+    \ through untouched, so no other provider ever\nreceives a forwarded header it\
+    \ did not ask for.\n\nThe hook never writes a token into metadata, the request\
+    \ body, tags, cache keys,\nor model selection. It only rewrites the outbound header\
+    \ map, which LiteLLM\nalready treats as secret and redacts in logs.\n\nSession\
+    \ identity: Switchyard's stage_cascade keys tier holds and per-session\nstate\
+    \ on `x-switchyard-session-id`, so a caller that never gets one there is\nstateless\
+    \ to the router and pays a judge consult on every turn. Callers that\nsend `x-litellm-session-id`\
+    \ are mapped as before. Callers that only send a\nvendor-less `x-session-id` (opencode)\
+    \ fall back to that header; it is also\nforwarded verbatim so the child gateway\
+    \ call re-adopts the same id and the\nparent and child spend rows share one session.\
+    \ When LiteLLM resolved a\nsession id without an inbound header, the hook falls\
+    \ back to the request\nmetadata and forwards the agent lineage and turn id alongside\
+    \ it.\n\nThe hook also publishes a per-tier capacity snapshot header built from\
+    \ the\ngateway router's in-flight and cooldown state. Switchyard uses that snapshot\n\
+    to avoid optional escalation into a saturated higher tier.\n\"\"\"\n\nimport asyncio\n\
+    import hashlib\nimport hmac\nimport json\nimport math\nimport os\nimport time\n\
+    from collections.abc import Callable, Mapping\nfrom typing import Final\n\nfrom\
+    \ litellm.integrations.custom_logger import CustomLogger\n\n_ROUTE_MODEL_GROUPS:\
+    \ Final = frozenset(\n    {\n        \"adeo/auto\",\n    }\n)\n\n_AUTHORIZATION:\
+    \ Final = \"authorization\"\n_CONTENT_TYPE: Final = \"content-type\"\n_JSON_CONTENT_TYPE:\
+    \ Final = \"application/json\"\n_STREAM_SESSION: Final = \"x-litellm-session-id\"\
+    \n_CALLER_SESSION: Final = \"x-session-id\"\n_LITELLM_TRACE: Final = \"x-litellm-trace-id\"\
+    \n_SWITCHYARD_SESSION: Final = \"x-switchyard-session-id\"\n_SWITCHYARD_TURN:\
+    \ Final = \"x-switchyard-turn-id\"\n_SWITCHYARD_REQUEST: Final = \"x-switchyard-request-id\"\
+    \n_SWITCHYARD_AGENT: Final = \"x-switchyard-agent-id\"\n_LITELLM_AGENT: Final\
+    \ = \"x-litellm-agent-id\"\n_SWITCHYARD_SESSION_FINAL: Final = \"x-switchyard-session-final\"\
+    \n_SWITCHYARD_CALLER_SCOPE: Final = \"x-switchyard-caller-scope\"\n_SWITCHYARD_DECISION_ID:\
+    \ Final = \"x-switchyard-decision-id\"\n_DYNAMO_SESSION_FINAL: Final = \"x-dynamo-session-final\"\
+    \n_TIER_CAPACITY: Final = \"x-switchyard-tier-capacity\"\n_TIER_MODELS_ENV: Final\
+    \ = \"SWITCHYARD_TIER_MODELS\"\n_TIER_MODEL_DEFAULTS: Final = (\n    (\"efficient\"\
+    , \"SWITCHYARD_TIER_EFFICIENT_MODEL\", \"deepseek-ai/DeepSeek-V4.1-Flash\"),\n\
+    \    (\"capable\", \"SWITCHYARD_TIER_CAPABLE_MODEL\", \"zai-org/GLM-5.3\"),\n\
+    \    (\"reasoner\", \"SWITCHYARD_TIER_REASONER_MODEL\", \"moonshotai/Kimi-K3.1-Pro\"\
+    ),\n    (\"specialist\", \"SWITCHYARD_TIER_SPECIALIST_MODEL\", \"Qwen/Qwen4-35B-A3B\"\
+    ),\n)\n_MAX_IDENTIFIER_CHARS: Final = 256\n_MAX_HEADER_CHARS: Final = 4096\n_MAX_CAPACITY_HEADER_BYTES:\
+    \ Final = 8192\n_SNAPSHOT_SCHEMA_VERSION: Final = 1\n_SNAPSHOT_REFRESH_SECONDS:\
+    \ Final = 15.0\n_SNAPSHOT_MAX_AGE_SECONDS: Final = 60.0\n_SAFE_CORRELATION: Final\
+    \ = frozenset(\n    {\n        \"traceparent\",\n        \"tracestate\",\n   \
+    \     \"baggage\",\n        \"x-request-id\",\n        \"user-agent\",\n    }\n\
+    )\n_HOP_BY_HOP: Final = frozenset(\n    {\n        \"connection\",\n        \"\
+    keep-alive\",\n        \"proxy-authenticate\",\n        \"te\",\n        \"trailer\"\
+    ,\n        \"transfer-encoding\",\n        \"upgrade\",\n    }\n)\n\n_GATEWAY_OWNED:\
+    \ Final = frozenset(\n    {\n        \"host\",\n        \"content-length\",\n\
+    \        \"cookie\",\n        \"x-litellm-api-key\",\n        \"x-litellm-api-key-header\"\
+    ,\n        \"proxy-authorization\",\n    }\n)\n\n_BEARER_PREFIX: Final = \"bearer\
+    \ \"\n\n\ndef _default_router() -> object | None:\n    try:\n        from litellm.proxy.proxy_server\
+    \ import llm_router\n\n        return llm_router\n    except Exception:  # noqa:\
+    \ BLE001  # router state is optional; routing still works without it\n       \
+    \ return None\n\n\ndef _valid_identifier(value: object) -> str | None:\n    if\
+    \ not isinstance(value, str):\n        return None\n    text = value.strip()\n\
+    \    if not text or len(text) > _MAX_IDENTIFIER_CHARS:\n        return None\n\
+    \    if any(ord(character) < 32 or ord(character) == 127 for character in text):\n\
+    \        return None\n    return text\n\n\ndef _valid_header_value(value: object)\
+    \ -> str | None:\n    if not isinstance(value, str):\n        return None\n  \
+    \  text = value.strip()\n    if not text or len(text) > _MAX_HEADER_CHARS:\n \
+    \       return None\n    if any(ord(character) < 32 or ord(character) == 127 for\
+    \ character in text):\n        return None\n    return text\n\n\ndef _tier_models()\
+    \ -> tuple[tuple[str, str], ...]:\n    raw = os.environ.get(_TIER_MODELS_ENV)\n\
+    \    if raw:\n        try:\n            parsed = json.loads(raw)\n        except\
+    \ json.JSONDecodeError:\n            parsed = None\n        if isinstance(parsed,\
+    \ dict):\n            tiers = tuple(\n                (tier, model)\n        \
+    \        for tier, model in parsed.items()\n                if isinstance(tier,\
+    \ str)\n                and tier\n                and isinstance(model, str)\n\
+    \                and model\n                and _valid_identifier(tier) is not\
+    \ None\n                and _valid_identifier(model) is not None\n           \
+    \ )\n            if tiers:\n                return tiers\n    return tuple(\n\
+    \        (tier, os.environ.get(env_name) or default_model) for tier, env_name,\
+    \ default_model in _TIER_MODEL_DEFAULTS\n    )\n\n\ndef _deployment_id(deployment:\
+    \ object) -> str | None:\n    if not isinstance(deployment, dict):\n        return\
+    \ None\n    model_info = deployment.get(\"model_info\")\n    if isinstance(model_info,\
+    \ dict):\n        value = model_info.get(\"id\")\n        if isinstance(value,\
+    \ str) and value:\n            return value\n    litellm_params = deployment.get(\"\
+    litellm_params\")\n    if isinstance(litellm_params, dict):\n        nested =\
+    \ litellm_params.get(\"model_info\")\n        if isinstance(nested, dict):\n \
+    \           value = nested.get(\"id\")\n            if isinstance(value, str)\
+    \ and value:\n                return value\n    return None\n\n\ndef _max_parallel_requests(deployment:\
+    \ object) -> int | None:\n    if not isinstance(deployment, dict):\n        return\
+    \ None\n    for container in (deployment.get(\"litellm_params\"), deployment.get(\"\
+    model_info\")):\n        if isinstance(container, dict):\n            value =\
+    \ container.get(\"max_parallel_requests\")\n            if isinstance(value, int)\
+    \ and value > 0:\n                return value\n    return None\n\n\nasync def\
+    \ _cooldown_ids(router: object) -> frozenset[str] | None:\n    try:\n        from\
+    \ litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments\n\
+    \n        result = await async_get_cooldown_deployments(litellm_router_instance=router,\
+    \ parent_otel_span=None)\n    except Exception:  # noqa: BLE001  # missing or\
+    \ unreadable cooldown state is not fatal\n        return None\n    if not isinstance(result,\
+    \ (list, tuple, set, frozenset)):\n        return None\n    return frozenset(str(item)\
+    \ for item in result)\n\n\nasync def _cache_value(router: object, key: str) ->\
+    \ object:\n    cache = getattr(router, \"cache\", None)\n    if cache is None:\n\
+    \        return None\n    try:\n        getter = getattr(cache, \"async_get_cache\"\
+    )\n        return await getter(key=key)\n    except Exception:  # noqa: BLE001\
+    \  # capacity telemetry must never block the request\n        return None\n\n\n\
+    class SwitchyardForwardAuth(CustomLogger):\n    \"\"\"Copies the caller bearer\
+    \ onto the Switchyard route groups and nothing else.\"\"\"\n\n    def __init__(\n\
+    \        self,\n        router: Callable[[], object | None] | None = None,\n \
+    \       refresh_interval_s: float = _SNAPSHOT_REFRESH_SECONDS,\n        max_age_s:\
+    \ float = _SNAPSHOT_MAX_AGE_SECONDS,\n        refresh_timeout_s: float = 12.0,\n\
+    \    ) -> None:\n        super().__init__()\n        self._router = router or\
+    \ _default_router\n        self._refresh_interval_s = refresh_interval_s\n   \
+    \     self._max_age_s = max_age_s\n        self._refresh_timeout_s = refresh_timeout_s\n\
+    \        self._snapshot: dict[str, object] | None = None\n        self._snapshot_captured_at\
+    \ = 0.0\n        self._snapshot_task: asyncio.Task[None] | None = None\n\n   \
+    \ async def _prometheus_metrics_by_group(\n        self, model_groups: dict[str,\
+    \ str], router: object\n    ) -> dict[str, dict[str, object]]:\n        try:\n\
+    \            from litellm.integrations.prometheus_helpers.prometheus_api import\
+    \ query_prometheus_instant\n        except Exception:  # noqa: BLE001  # metric\
+    \ helper is optional\n            return {}\n        queries = {\n           \
+    \ \"latency_ms_p50\": \"histogram_quantile(0.50, sum by (le, model_group) (rate(litellm_llm_api_latency_metric_bucket[2m])))\"\
+    ,\n            \"latency_ms_p90\": \"histogram_quantile(0.90, sum by (le, model_group)\
+    \ (rate(litellm_llm_api_latency_metric_bucket[2m])))\",\n            \"latency_ms_p50_baseline\"\
+    : \"histogram_quantile(0.50, sum by (le, model_group) (rate(litellm_llm_api_latency_metric_bucket[10m])))\"\
+    ,\n            \"latency_ms_p90_baseline\": \"histogram_quantile(0.90, sum by\
+    \ (le, model_group) (rate(litellm_llm_api_latency_metric_bucket[10m])))\",\n \
+    \           \"latency_samples\": \"sum by (model_group) (increase(litellm_llm_api_latency_metric_count[2m]))\"\
+    ,\n            \"ttft_ms_p50\": \"histogram_quantile(0.50, sum by (le, model_group)\
+    \ (rate(litellm_llm_api_time_to_first_token_metric_bucket[2m])))\",\n        \
+    \    \"failure_rate\": \"sum by (model_group) (rate(litellm_deployment_failure_responses_total[2m]))\"\
+    ,\n            \"request_rate\": \"sum by (model_group) (rate(litellm_deployment_total_requests_total[2m]))\"\
+    ,\n            \"in_flight_by_model\": \"sum by (model_id) (litellm_deployment_in_progress_requests)\"\
+    ,\n        }\n        metrics: dict[str, dict[str, object]] = {}\n        for\
+    \ key, expression in queries.items():\n            try:\n                raw =\
+    \ await asyncio.wait_for(query_prometheus_instant(expression), timeout=2.0)\n\
+    \            except Exception:  # noqa: BLE001  # Prometheus is optional and best-effort\n\
+    \                continue\n            if not isinstance(raw, list):\n       \
+    \         continue\n            for entry in raw:\n                if not isinstance(entry,\
+    \ dict):\n                    continue\n                labels = entry.get(\"\
+    metric\")\n                value_pair = entry.get(\"value\")\n               \
+    \ if not isinstance(labels, dict) or not isinstance(value_pair, list) or len(value_pair)\
+    \ < 2:\n                    continue\n                try:\n                 \
+    \   value = float(value_pair[1])\n                except (TypeError, ValueError):\n\
+    \                    continue\n                if not math.isfinite(value):\n\
+    \                    continue\n                if key == \"in_flight_by_model\"\
+    :\n                    model_id = labels.get(\"model_id\")\n                 \
+    \   if not isinstance(model_id, str) or model_id not in model_groups:\n      \
+    \                  continue\n                    tier = model_groups[model_id]\n\
+    \                    metrics.setdefault(tier, {})\n                    metrics[tier][\"\
+    in_flight\"] = metrics[tier].get(\"in_flight\", 0) + value\n                 \
+    \   continue\n                group = labels.get(\"model_group\")\n          \
+    \      if not isinstance(group, str) or not group:\n                    continue\n\
+    \                tier = model_groups.get(group)\n                if tier is None:\n\
+    \                    continue\n                if key in (\n                 \
+    \   \"latency_ms_p50\",\n                    \"latency_ms_p90\",\n           \
+    \         \"latency_ms_p50_baseline\",\n                    \"latency_ms_p90_baseline\"\
+    ,\n                    \"ttft_ms_p50\",\n                ):\n                \
+    \    value *= 1000.0\n                metrics.setdefault(tier, {})[key] = value\n\
+    \        return metrics\n\n    async def _build_capacity_snapshot(self, include_prometheus:\
+    \ bool = False) -> dict[str, object] | None:\n        router = self._router()\n\
+    \        if router is None:\n            return None\n        cooldowns = await\
+    \ _cooldown_ids(router)\n        routing_strategy = getattr(router, \"routing_strategy\"\
+    , None)\n        legacy_cache_available = routing_strategy != \"usage-based-routing-v2\"\
+    \n        now_ms = int(time.time() * 1000)\n        tiers: dict[str, object] =\
+    \ {}\n        model_group_by_tier = dict(_tier_models())\n        deployment_to_tier:\
+    \ dict[str, str] = {}\n        for tier, model_group in _tier_models():\n    \
+    \        try:\n                raw_deployments = getattr(router, \"get_model_list\"\
+    )(model_name=model_group)\n            except Exception:  # noqa: BLE001  # one\
+    \ unreadable tier must not poison the snapshot\n                raw_deployments\
+    \ = None\n            deployments = raw_deployments if isinstance(raw_deployments,\
+    \ list) else []\n            ids = [deployment_id for deployment in deployments\
+    \ if (deployment_id := _deployment_id(deployment))]\n            for deployment_id\
+    \ in ids:\n                deployment_to_tier[deployment_id] = tier\n        \
+    \    if not deployments:\n                tiers[tier] = {\n                  \
+    \  \"healthy\": False,\n                    \"updated_at_ms\": now_ms,\n     \
+    \           }\n                continue\n            if cooldowns is None:\n \
+    \               healthy_deployments: list[object] = []\n                healthy:\
+    \ bool | None = None\n            else:\n                healthy_deployments =\
+    \ [\n                    deployment for deployment in deployments if _deployment_id(deployment)\
+    \ not in cooldowns\n                ]\n                healthy = bool(healthy_deployments)\
+    \ if ids else False\n            limits = [_max_parallel_requests(deployment)\
+    \ for deployment in healthy_deployments]\n            capacity: int | None = None\n\
+    \            if healthy_deployments and all(limit is not None for limit in limits):\n\
+    \                capacity = sum(limit for limit in limits if limit is not None)\n\
+    \            in_flight: int | None = 0 if healthy_deployments and legacy_cache_available\
+    \ else None\n            latency_samples: list[float] = []\n            latency_map\
+    \ = await _cache_value(router, f\"{model_group}_map\") if legacy_cache_available\
+    \ else None\n            for deployment in healthy_deployments:\n            \
+    \    deployment_id = _deployment_id(deployment)\n                if deployment_id\
+    \ is None:\n                    continue\n                if legacy_cache_available:\n\
+    \                    count = await _cache_value(router, f\"{model_group}_request_count:{deployment_id}\"\
+    )\n                    if isinstance(count, (int, float)) and math.isfinite(float(count)):\n\
+    \                        in_flight = (in_flight or 0) + max(0, int(count))\n \
+    \                   elif in_flight is not None:\n                        in_flight\
+    \ = None\n                if isinstance(latency_map, dict):\n                \
+    \    per_deployment = latency_map.get(deployment_id)\n                    if isinstance(per_deployment,\
+    \ dict):\n                        for key in (\"time_to_first_token_seconds\"\
+    , \"latency\"):\n                            values = per_deployment.get(key)\n\
+    \                            if isinstance(values, list):\n                  \
+    \              latency_samples.extend(\n                                    float(value)\n\
+    \                                    for value in values\n                   \
+    \                 if isinstance(value, (int, float)) and math.isfinite(float(value))\n\
+    \                                )\n            entry: dict[str, object] = {\n\
+    \                \"healthy\": healthy,\n                \"updated_at_ms\": now_ms,\n\
+    \            }\n            if capacity is not None and capacity > 0:\n      \
+    \          entry[\"capacity\"] = capacity\n            if in_flight is not None:\n\
+    \                entry[\"in_flight\"] = in_flight\n            if in_flight is\
+    \ not None and capacity is not None and capacity > 0:\n                rho = min(1.0,\
+    \ max(0.0, in_flight / capacity))\n                entry[\"rho\"] = rho\n    \
+    \            entry[\"headroom\"] = max(0.0, 1.0 - rho)\n            if latency_samples:\n\
+    \                entry[\"latency_ms\"] = max(latency_samples) * 1000.0\n     \
+    \       tiers[tier] = entry\n        snapshot: dict[str, object] = {\n       \
+    \     \"schema_version\": _SNAPSHOT_SCHEMA_VERSION,\n            \"source\": \"\
+    router_only\",\n            \"captured_at_ms\": now_ms,\n            \"tiers\"\
+    : tiers,\n        }\n        if cooldowns is None:\n            snapshot[\"degraded\"\
+    ] = \"cooldown_unavailable\"\n        if include_prometheus:\n            group_to_tier\
+    \ = {model_group: tier for tier, model_group in model_group_by_tier.items()}\n\
+    \            try:\n                prometheus = await self._prometheus_metrics_by_group(\n\
+    \                    {**group_to_tier, **deployment_to_tier},\n              \
+    \      router,\n                )\n            except Exception:  # noqa: BLE001\
+    \  # Prometheus degradation must not block routing\n                prometheus\
+    \ = {}\n            if prometheus:\n                snapshot[\"source\"] = \"\
+    prometheus+router\"\n                for tier, metrics in prometheus.items():\n\
+    \                    raw_entry = tiers.get(tier)\n                    entry =\
+    \ dict(raw_entry) if isinstance(raw_entry, dict) else {}\n                   \
+    \ for key in (\n                        \"latency_ms_p50\",\n                \
+    \        \"latency_ms_p90\",\n                        \"latency_ms_p50_baseline\"\
+    ,\n                        \"latency_ms_p90_baseline\",\n                    \
+    \    \"latency_samples\",\n                        \"ttft_ms_p50\",\n        \
+    \            ):\n                        if key in metrics:\n                \
+    \            entry[key] = metrics[key]\n                    if \"failure_rate\"\
+    \ in metrics:\n                        entry[\"failure_rate_per_second\"] = metrics[\"\
+    failure_rate\"]\n                    if \"request_rate\" in metrics:\n       \
+    \                 entry[\"request_rate\"] = metrics[\"request_rate\"]\n      \
+    \              if isinstance(metrics.get(\"failure_rate\"), (int, float)) and\
+    \ isinstance(\n                        metrics.get(\"request_rate\"), (int, float)\n\
+    \                    ):\n                        rate = float(metrics[\"request_rate\"\
+    ])\n                        entry[\"failure_rate\"] = (\n                    \
+    \        min(1.0, max(0.0, float(metrics[\"failure_rate\"]) / rate)) if rate >\
+    \ 0 else 0.0\n                        )\n                    if \"in_flight\"\
+    \ in metrics:\n                        entry[\"in_flight\"] = max(0, int(metrics[\"\
+    in_flight\"]))\n                        capacity = entry.get(\"capacity\")\n \
+    \                       if isinstance(capacity, int) and capacity > 0:\n     \
+    \                       rho = min(1.0, max(0.0, float(entry[\"in_flight\"]) /\
+    \ capacity))\n                            entry[\"rho\"] = rho\n             \
+    \               entry[\"headroom\"] = max(0.0, 1.0 - rho)\n                  \
+    \  samples = metrics.get(\"latency_samples\")\n                    if isinstance(samples,\
+    \ (int, float)):\n                        entry[\"latency_confidence\"] = \"high\"\
+    \ if samples >= 20 else \"medium\" if samples >= 5 else \"low\"\n            \
+    \        tiers[tier] = entry\n        return snapshot\n\n    async def _refresh_capacity_snapshot(self,\
+    \ include_prometheus: bool = True) -> dict[str, object] | None:\n        try:\n\
+    \            snapshot = await self._build_capacity_snapshot(include_prometheus=include_prometheus)\n\
+    \        except Exception:  # noqa: BLE001  # capacity telemetry must never block\
+    \ the request\n            return None\n        if snapshot is not None:\n   \
+    \         self._snapshot = snapshot\n            self._snapshot_captured_at =\
+    \ time.monotonic()\n        return snapshot\n\n    def _schedule_snapshot_refresh(self)\
+    \ -> None:\n        if self._snapshot_task is not None and not self._snapshot_task.done():\n\
+    \            return\n\n        async def refresh() -> None:\n            try:\n\
+    \                await asyncio.wait_for(self._refresh_capacity_snapshot(), timeout=self._refresh_timeout_s)\n\
+    \            except TimeoutError:\n                return\n\n        self._snapshot_task\
+    \ = asyncio.create_task(refresh())\n\n    async def _capacity_snapshot(self) ->\
+    \ dict[str, object] | None:\n        now = time.monotonic()\n        if self._snapshot\
+    \ is not None and now - self._snapshot_captured_at <= self._max_age_s:\n     \
+    \       if now - self._snapshot_captured_at >= self._refresh_interval_s:\n   \
+    \             self._schedule_snapshot_refresh()\n            return self._snapshot\n\
+    \        if self._snapshot is not None:\n            self._schedule_snapshot_refresh()\n\
+    \            return self._snapshot\n        return await self._refresh_capacity_snapshot(include_prometheus=False)\n\
+    \n    def _encode_snapshot(self, snapshot: dict[str, object]) -> str | None:\n\
+    \        encoded = json.dumps(snapshot, separators=(\",\", \":\"), allow_nan=False)\n\
+    \        if len(encoded.encode(\"utf-8\")) <= _MAX_CAPACITY_HEADER_BYTES:\n  \
+    \          return encoded\n        compact_tiers: dict[str, object] = {}\n   \
+    \     raw_tiers = snapshot.get(\"tiers\")\n        if isinstance(raw_tiers, dict):\n\
+    \            raw_items = raw_tiers.items()\n        else:\n            raw_items\
+    \ = ()\n        for tier, raw_entry in raw_items:\n            if not isinstance(raw_entry,\
+    \ dict):\n                continue\n            compact_entry = {\n          \
+    \      key: raw_entry[key]\n                for key in (\"healthy\", \"rho\",\
+    \ \"headroom\", \"updated_at_ms\", \"in_flight\", \"capacity\")\n            \
+    \    if key in raw_entry\n            }\n            compact_tiers[str(tier)]\
+    \ = compact_entry\n        compact = {\n            key: snapshot[key] for key\
+    \ in (\"schema_version\", \"source\", \"captured_at_ms\", \"degraded\") if key\
+    \ in snapshot\n        }\n        compact[\"tiers\"] = compact_tiers\n       \
+    \ compact[\"truncated\"] = True\n        encoded = json.dumps(compact, separators=(\"\
+    ,\", \":\"), allow_nan=False)\n        return encoded if len(encoded.encode(\"\
+    utf-8\")) <= _MAX_CAPACITY_HEADER_BYTES else None\n\n    async def async_post_call_response_headers_hook(\n\
+    \        self,\n        data: dict[str, object],\n        user_api_key_dict: object,\n\
+    \        response: object,\n        request_headers: dict[str, str] | None = None,\n\
+    \        litellm_call_info: dict[str, object] | None = None,\n    ) -> dict[str,\
+    \ str] | None:\n        if not _route_request(data):\n            return None\n\
+    \        decision_id = _response_header(response, _SWITCHYARD_DECISION_ID)\n \
+    \       if decision_id is None:\n            return None\n        return {_SWITCHYARD_DECISION_ID:\
+    \ decision_id}\n\n    async def async_pre_call_deployment_hook(\n        self,\
+    \ kwargs: dict[str, object], call_type: object\n    ) -> dict[str, object] | None:\n\
+    \        model_group = _model_group(kwargs)\n        if model_group not in _ROUTE_MODEL_GROUPS:\n\
+    \            return None\n\n        inbound = _inbound_headers(kwargs)\n     \
+    \   credential = _authorized_bearer(inbound, kwargs)\n        if credential is\
+    \ None:\n            raise ValueError(\n                f\"{model_group} requires\
+    \ an authenticated caller: no bearer \"\n                \"credential was available\
+    \ to forward to the router\"\n            )\n\n        # Rebuild the outbound\
+    \ header map from gateway-owned values. Caller\n        # headers are inputs to\
+    \ validation and mapping, never trusted routing\n        # headers themselves.\n\
+    \        forwarded: dict[str, str] = {}\n        for name in _SAFE_CORRELATION:\n\
+    \            value = _valid_header_value(inbound.get(name))\n            if value\
+    \ is not None:\n                forwarded[name] = value\n\n        inbound_session\
+    \ = _valid_identifier(inbound.get(_STREAM_SESSION))\n        bare_session = _valid_identifier(inbound.get(_CALLER_SESSION))\n\
+    \        session = inbound_session or bare_session or _metadata_session_id(kwargs,\
+    \ model_group)\n        if session is not None:\n            forwarded[_STREAM_SESSION]\
+    \ = session\n            forwarded[_SWITCHYARD_SESSION] = session\n        if\
+    \ bare_session is not None:\n            forwarded[_CALLER_SESSION] = bare_session\n\
+    \n        trace = _valid_header_value(inbound.get(_LITELLM_TRACE)) or _valid_header_value(inbound.get(\"\
+    x-request-id\"))\n        if trace is not None:\n            forwarded[_LITELLM_TRACE]\
+    \ = trace\n            forwarded[_SWITCHYARD_REQUEST] = trace\n        metadata_turn\
+    \ = _valid_identifier(_metadata_value(kwargs, \"turn_id\"))\n        turn = metadata_turn\
+    \ or trace\n        if turn is not None:\n            forwarded[_SWITCHYARD_TURN]\
+    \ = turn\n\n        agent = _metadata_agent_id(kwargs) or _valid_identifier(inbound.get(_LITELLM_AGENT))\n\
+    \        if agent is not None:\n            forwarded[_SWITCHYARD_AGENT] = agent\n\
+    \            forwarded[_LITELLM_AGENT] = agent\n        parent_agent = _valid_identifier(inbound.get(\"\
+    x-claude-code-parent-agent-id\"))\n        if parent_agent is not None:\n    \
+    \        forwarded[\"x-claude-code-parent-agent-id\"] = parent_agent\n\n     \
+    \   session_final = _metadata_value(kwargs, \"session_final\") is True or _session_final_hint(inbound)\n\
+    \        if session_final:\n            forwarded[_SWITCHYARD_SESSION_FINAL] =\
+    \ \"true\"\n\n        caller_scope = _caller_scope_header(kwargs)\n        if\
+    \ caller_scope is not None:\n            forwarded[_SWITCHYARD_CALLER_SCOPE] =\
+    \ caller_scope\n\n        capacity = await self._capacity_snapshot()\n       \
+    \ if capacity is not None:\n            encoded = self._encode_snapshot(capacity)\n\
+    \            if encoded is not None:\n                forwarded[_TIER_CAPACITY]\
+    \ = encoded\n\n        keep = {\n            name.lower(): value\n           \
+    \ for name, value in _outbound_extra_headers(kwargs).items()\n            if name.lower()\
+    \ in _SAFE_CORRELATION\n            and name.lower() not in _HOP_BY_HOP\n    \
+    \        and name.lower() not in _GATEWAY_OWNED\n            and _valid_header_value(value)\
+    \ is not None\n        }\n        # The outbound header map is replaced wholesale,\
+    \ so the body's content\n        # type has to be restated or the upstream rejects\
+    \ the request as not JSON.\n        outbound = {\n            _CONTENT_TYPE: _JSON_CONTENT_TYPE,\n\
+    \            **keep,\n            **forwarded,\n            _AUTHORIZATION: credential,\n\
+    \        }\n\n        return {key: value for key, value in kwargs.items() if key\
+    \ != \"secret_fields\"} | {\"extra_headers\": outbound}\n\n\ndef _header_from_mapping(headers:\
+    \ object, name: str) -> str | None:\n    if not isinstance(headers, Mapping):\n\
+    \        return None\n    names = (name, f\"llm_provider-{name}\")\n    for key,\
+    \ value in headers.items():\n        if isinstance(key, str) and key.lower() in\
+    \ names:\n            return _valid_identifier(value)\n    return None\n\n\ndef\
+    \ _response_header(response: object, name: str) -> str | None:\n    if isinstance(response,\
+    \ Mapping):\n        sources = (response.get(\"headers\"), response.get(\"_response_headers\"\
+    ), response.get(\"_hidden_params\"))\n    else:\n        sources = (\n       \
+    \     getattr(response, \"headers\", None),\n            getattr(response, \"\
+    _response_headers\", None),\n            getattr(response, \"_hidden_params\"\
+    , None),\n        )\n    for source in sources:\n        if not isinstance(source,\
+    \ Mapping):\n            continue\n        found = _header_from_mapping(source,\
+    \ name)\n        if found is not None:\n            return found\n        found\
+    \ = _header_from_mapping(source.get(\"additional_headers\"), name)\n        if\
+    \ found is not None:\n            return found\n    return None\n\n\ndef _route_request(kwargs:\
+    \ dict[str, object]) -> bool:\n    if _model_group(kwargs) in _ROUTE_MODEL_GROUPS:\n\
+    \        return True\n    model = kwargs.get(\"model\")\n    return isinstance(model,\
+    \ str) and model in _ROUTE_MODEL_GROUPS\n\n\ndef _model_group(kwargs: dict[str,\
+    \ object]) -> str | None:\n    for metadata_key in (\"metadata\", \"litellm_metadata\"\
+    ):\n        metadata = kwargs.get(metadata_key)\n        if not isinstance(metadata,\
+    \ dict):\n            continue\n        model_group = metadata.get(\"model_group\"\
+    )\n        if isinstance(model_group, str) and model_group:\n            return\
+    \ model_group\n    return None\n\n\ndef _metadata_value(kwargs: dict[str, object],\
+    \ key: str) -> object | None:\n    for metadata_key in (\"metadata\", \"litellm_metadata\"\
+    ):\n        metadata = kwargs.get(metadata_key)\n        if isinstance(metadata,\
+    \ dict) and metadata.get(key) is not None:\n            return metadata.get(key)\n\
+    \    return None\n\n\ndef _caller_scope(kwargs: dict[str, object]) -> str:\n \
+    \   auth = _metadata_value(kwargs, \"user_api_key_auth\")\n    for obj in (auth,):\n\
+    \        if obj is None:\n            continue\n        if isinstance(obj, dict):\n\
+    \            api_key = obj.get(\"api_key\")\n            user_id = obj.get(\"\
+    user_id\")\n        else:\n            api_key = getattr(obj, \"api_key\", None)\n\
+    \            user_id = getattr(obj, \"user_id\", None)\n        if isinstance(api_key,\
+    \ str) and api_key:\n            return f\"key:{api_key}\"\n        if isinstance(user_id,\
+    \ str) and user_id:\n            return f\"user:{user_id}\"\n    api_key_hash\
+    \ = _metadata_value(kwargs, \"user_api_key_hash\") or _metadata_value(kwargs,\
+    \ \"user_api_key\")\n    if isinstance(api_key_hash, str) and api_key_hash:\n\
+    \        return f\"key:{api_key_hash}\"\n    user_id = _metadata_value(kwargs,\
+    \ \"user_api_key_user_id\")\n    if isinstance(user_id, str) and user_id:\n  \
+    \      return f\"user:{user_id}\"\n    return \"anonymous\"\n\n\ndef _metadata_session_id(kwargs:\
+    \ dict[str, object], model_group: str) -> str | None:\n    for metadata_key in\
+    \ (\"metadata\", \"litellm_metadata\"):\n        metadata = kwargs.get(metadata_key)\n\
+    \        if not isinstance(metadata, dict):\n            continue\n        session_id\
+    \ = _valid_identifier(metadata.get(\"session_id\"))\n        if session_id is\
+    \ None:\n            continue\n        if metadata.get(\"litellm_session_id_generated\"\
+    ) is True:\n            continue\n        if metadata.get(\"litellm_session_id_inferred\"\
+    ) is True:\n            if metadata.get(\"_session_identity_model_group\") !=\
+    \ model_group:\n                continue\n            expected_scope = metadata.get(\"\
+    _session_identity_scope\")\n            if isinstance(expected_scope, str) and\
+    \ expected_scope != _caller_scope(kwargs):\n                continue\n       \
+    \ return session_id\n    return None\n\n\ndef _metadata_agent_id(kwargs: dict[str,\
+    \ object]) -> str | None:\n    for metadata_key in (\"metadata\", \"litellm_metadata\"\
+    ):\n        metadata = kwargs.get(metadata_key)\n        if not isinstance(metadata,\
+    \ dict):\n            continue\n        agent_id = _valid_identifier(metadata.get(\"\
+    agent_id\"))\n        if agent_id is not None:\n            return agent_id\n\
+    \    return None\n\n\ndef _inbound_headers(kwargs: dict[str, object]) -> dict[str,\
+    \ str]:\n    \"\"\"Lower-cased caller headers, so lookups and comparisons are\
+    \ case-insensitive.\"\"\"\n    secret_fields = kwargs.get(\"secret_fields\")\n\
+    \    if not isinstance(secret_fields, dict):\n        return {}\n    raw = secret_fields.get(\"\
+    raw_headers\")\n    if not isinstance(raw, dict):\n        return {}\n    return\
+    \ {str(name).lower(): value for name, value in raw.items() if isinstance(value,\
+    \ str) and value}\n\n\ndef _outbound_extra_headers(kwargs: dict[str, object])\
+    \ -> dict[str, str]:\n    extra_headers = kwargs.get(\"extra_headers\")\n    if\
+    \ not isinstance(extra_headers, dict):\n        return {}\n    return {str(name):\
+    \ str(value) for name, value in extra_headers.items() if isinstance(value, str)}\n\
+    \n\ndef _bearer_token(credential: str) -> str:\n    return credential.removeprefix(\"\
+    Bearer \")\n\n\ndef _authenticated_api_key(kwargs: dict[str, object]) -> str |\
+    \ None:\n    auth = _metadata_value(kwargs, \"user_api_key_auth\")\n    if auth\
+    \ is None:\n        return None\n    api_key = auth.get(\"api_key\") if isinstance(auth,\
+    \ dict) else getattr(auth, \"api_key\", None)\n    if isinstance(api_key, str)\
+    \ and api_key:\n        return api_key\n    return None\n\n\ndef _authorized_bearer(inbound:\
+    \ dict[str, str], kwargs: dict[str, object]) -> str | None:\n    credential =\
+    \ _bearer(inbound)\n    if credential is None:\n        return None\n    authenticated\
+    \ = _authenticated_api_key(kwargs)\n    if authenticated is not None:\n      \
+    \  token = _bearer_token(credential)\n        expected = authenticated.removeprefix(\"\
+    Bearer \")\n        matches_raw = hmac.compare_digest(token, expected)\n     \
+    \   matches_hashed = hmac.compare_digest(\n            hashlib.sha256(token.encode(\"\
+    utf-8\")).hexdigest(), expected\n        )\n        if not (matches_raw or matches_hashed):\n\
+    \            raise ValueError(\"adeo/auto caller credential does not match the\
+    \ authenticated identity\")\n    return credential\n\n\ndef _caller_scope_header(kwargs:\
+    \ dict[str, object]) -> str | None:\n    scope = _caller_scope(kwargs)\n    if\
+    \ scope == \"anonymous\":\n        return \"anonymous\"\n    return hashlib.sha256(scope.encode(\"\
+    utf-8\")).hexdigest()[:32]\n\n\ndef _session_final_hint(inbound: dict[str, str])\
+    \ -> bool:\n    value = _valid_header_value(inbound.get(_DYNAMO_SESSION_FINAL))\n\
+    \    return value is not None and value.lower() in {\"true\", \"1\"}\n\n\ndef\
+    \ _bearer(inbound: dict[str, str]) -> str | None:\n    \"\"\"Extract the token\
+    \ from a well-formed `Bearer <token>` header.\n\n    Only `Bearer` followed by\
+    \ a single non-whitespace token is accepted. Every\n    other shape is malformed\
+    \ rather than authenticated, so it returns None and\n    the caller fails closed\
+    \ with no service-key fallback:\n\n    - no header, or an empty/whitespace-only\
+    \ one\n    - a bare token with no scheme (`sk-abc`), whose scheme we would be\
+    \ guessing\n    - `Bearer` with nothing after it, or with only whitespace\n  \
+    \  - any other scheme (`Basic ...`, `Token ...`)\n    - a token that itself contains\
+    \ whitespace, which no bearer token may\n    \"\"\"\n    credential = inbound.get(_AUTHORIZATION,\
+    \ \"\").strip()\n    if not credential:\n        return None\n    scheme, separator,\
+    \ token = credential.partition(\" \")\n    if not separator or scheme.lower()\
+    \ != _BEARER_PREFIX.strip():\n        return None\n    token = token.strip()\n\
+    \    if not token or any(character.isspace() for character in token):\n      \
+    \  return None\n    return f\"Bearer {token}\"\n\n\nswitchyard_forward_auth =\
+    \ SwitchyardForwardAuth()\n"
+  vllm_param_injector.py: "import os\nfrom typing import Any, Dict, Optional\nfrom\
+    \ litellm.integrations.custom_logger import CustomLogger\nfrom litellm.utils import\
+    \ get_secret\n\n\nclass VllmParamInjector(CustomLogger):\n    \"\"\"Pre-call hook\
+    \ that injects vLLM-specific parameters from the\n    upstream model deployment's\
+    \ ConfigMap into the request.\"\"\"\n\n    @staticmethod\n    def _target_matches(model_info:\
+    \ dict, target_model: str) -> bool:\n        litellm_params = model_info.get(\"\
+    litellm_params\", {})\n        return litellm_params.get(\"model\", \"\") == target_model\n\
+    \n    async def async_pre_call_hook(\n        self,\n        user_api_key_dict:\
+    \ Dict,\n        cache: Any,\n        data: Dict,\n        call_type: str,\n \
+    \   ) -> Optional[Dict]:\n        from litellm.proxy.proxy_server import llm_router\n\
+    \n        if llm_router is None or not hasattr(llm_router, \"get_model_list\"\
+    ):\n            return data\n\n        target_model = data.get(\"model\")\n  \
+    \      if not target_model:\n            return data\n\n        for model_info\
+    \ in llm_router.get_model_list():\n            if self._target_matches(model_info,\
+    \ target_model):\n                model_info_extra = model_info.get(\"model_info\"\
+    , {})\n                extra_body = {}\n                for key, value in model_info_extra.items():\n\
+    \                    if key.startswith(\"vllm_\") and value is not None:\n   \
+    \                     param_name = key[len(\"vllm_\"):]\n                    \
+    \    extra_body[param_name] = value\n                if extra_body:\n        \
+    \            existing = data.get(\"extra_body\") or {}\n                    existing.update(extra_body)\n\
+    \                    data[\"extra_body\"] = existing\n                break\n\n\
+    \        return data\n\n\nvllm_param_injector = VllmParamInjector()\n"
+kind: ConfigMap
+metadata:
+  name: litellm-hooks
+  namespace: adeo-litellm

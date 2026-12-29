@@ -1,0 +1,59 @@
+---
+apiVersion: v1
+data:
+  redis.conf: 'port 6379
+
+    bind 0.0.0.0
+
+    protected-mode no
+
+
+    dir /data
+
+
+    maxmemory 512mb
+
+    maxmemory-policy volatile-lru
+
+
+    timeout 60
+
+    tcp-keepalive 60
+
+    tcp-backlog 511
+
+
+    io-threads 4
+
+    io-threads-do-reads yes
+
+
+    appendonly yes
+
+    appendfsync everysec
+
+    no-appendfsync-on-rewrite no
+
+    auto-aof-rewrite-percentage 100
+
+    auto-aof-rewrite-min-size 64mb
+
+    save ""
+
+
+    lazyfree-lazy-eviction yes
+
+    lazyfree-lazy-expire yes
+
+    lazyfree-lazy-server-del yes
+
+
+    hz 10
+
+    dynamic-hz yes
+
+    '
+kind: ConfigMap
+metadata:
+  name: litellm-redis-config
+  namespace: redis

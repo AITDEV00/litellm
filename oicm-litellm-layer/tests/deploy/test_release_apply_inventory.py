@@ -280,7 +280,7 @@ class TestForbiddenRules:
             assert "kubectl apply -k" not in obj.apply_cmd
 
     def test_canonical_rollback_is_restore_only_and_preserve_only(self, objects: tuple) -> None:
-        canonical = next(o for o in objects if o.name.rstrip("/").endswith("prod-live-20261221"))
+        canonical = next(o for o in objects if o.name.rstrip("/").endswith("prod-live-20261229b"))
         assert canonical.lifecycle == inv.HISTORICAL
         assert "apply-inputs.txt" in canonical.apply_cmd
         assert "preserve-only" in canonical.rule

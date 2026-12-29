@@ -59,19 +59,19 @@ they diverge in any way those patches do not declare.
 | `deploy/dev/litellm-postgres-dev-cluster.yaml` | Dev Postgres cluster | `adeo-litellm` |
 | `deploy/dev/litellm-servicemonitor-dev.yaml` | Dev ServiceMonitor | `adeo-litellm` |
 | `deploy/dev/spend-logs-janitor/` | Dev janitor (adds README) | `adeo-litellm` |
-| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261229/` (live jya0-v1.108.34-prod baseline plus sanitized CNPG `Cluster` and Redis ConfigMap); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
+| `deploy/rollback/` | Dated production rollback packages. Canonical is `prod-live-20261229b/` (live jya0-v1.108.34-prod baseline plus sanitized CNPG `Cluster` and Redis ConfigMap); older snapshots are immutable history | `adeo-litellm`, `adeo`, `redis` |
 
 ## Configuration rollback
 
-**Canonical: `deploy/rollback/prod-live-20261229/`**, captured read-only from
-live production at 2026-12-28T20:17:29Z UTC (2026-12-29 +04) by
+**Canonical: `deploy/rollback/prod-live-20261229b/`**, captured read-only from
+live production at 2026-12-29T05:56:52Z UTC by
 `scripts/generate_rollback_package.py`. It pins the live jya0-v1.108.34-prod
 baseline gateway, controller, broker and sidecar at their exact running digests,
 plus every supporting object a gateway release can change, including the Redis
 `litellm-redis-config` ConfigMap and the sanitized CNPG
 `Cluster adeo-litellm-postgres` spec. This is a configuration restore, not a data
 or fresh-cluster restoration. It restores the live baseline that ran before the
-next gateway rollout: `litellm-src:jya0-v1.108.34-prod@sha256:9bc49a13c1071e51647ab9e5dc096975204d6d1e1d5ff2964ba39beafb9ef341`.
+next gateway rollout: `litellm-src:jya0-v1.108.34-prod@sha256:d2fd30c3187539a9c0ea805e06fd582bbb8e2c5c2304923a7aa88d4a1d818451`.
 
 The apply set is `apply-inputs.txt`: 30 non-Secret objects. `manifest.json`,
 `README.md`, `SHA256SUMS`, `rollback.sh`, `release-created.txt` and the other
@@ -84,7 +84,7 @@ fabricating one.
 ```bash
 export KUBECONFIG="$HOME/.kube/oicm-alain.conf"
 export ROLLBACK_API_KEY="<authorized key for /v1/models>"
-bash deploy/rollback/prod-live-20261229/rollback.sh
+bash deploy/rollback/prod-live-20261229b/rollback.sh
 ```
 
 The restore script requires the captured production context, checks every
@@ -108,13 +108,12 @@ Stateful rollback caveats:
   deleted or pruned automatically.
 - The CNPG `Cluster` capture restores config/spec only, never data. Applying it
   makes CNPG reconcile the cluster, and a postmaster-context or static parameter
-  change such as `max_connections` can restart the Postgres primary. The package
-  captures the pre-rollout `max_connections: "200"` baseline; the 2026-12-28
-  rollout applied the committed `"500"` value and the live cluster now reports
-  `max_connections=500`. Rollback restores the captured 200 baseline (which is
-  insufficient for the six-pod connection budget) and restarts the primary, so
-  schedule rollback accordingly. PVC expansion cannot
-  be shrunk by a later apply; use the Postgres recovery runbook for data rebuilds.
+  change such as `max_connections` can restart the Postgres primary. The
+  canonical package captures the live `max_connections: "500"` and `600Gi`
+  baseline, so restoring it does not change those static parameters. The
+  superseded `prod-live-20261229` package captured `max_connections: "200"` and
+  would restore that value and restart the primary. PVC expansion cannot be
+  shrunk by a later apply; use the Postgres recovery runbook for data rebuilds.
 - Restoring configuration does not undo Prisma migrations. Compare the newest
   `_prisma_migrations` row with the package capture timestamp and verify the
   restored gateway starts cleanly on the migrated schema before restoring.
@@ -128,8 +127,10 @@ deliberate exclusions and the migration-compatibility rule. No prod rollout
 happens without explicit user approval.
 
 The older flat 2026-11-12 snapshot (v1.106.6), the 2026-11-19 dated package
-(whose script deletes the broker), the 2026-12-01 v1.108.5 package and the
-2026-12-21 v1.108.21 package are immutable history, never the rollback.
+(whose script deletes the broker), the 2026-12-01 v1.108.5 package, the
+2026-12-21 v1.108.21 package, the 2026-12-28 v1.108.33 package and the
+2026-12-29 `prod-live-20261229` package are immutable history, never the current
+rollback.
 
 ## Apply
 
