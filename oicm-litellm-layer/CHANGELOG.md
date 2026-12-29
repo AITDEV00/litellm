@@ -7,6 +7,12 @@ reverse chronological order (newest first).
 
 ## 2026-12-29
 
+### Coordination Redis maxmemory increase (applied 2026-12-29)
+
+- Live `litellm-redis-coordination-0` reached its 8gb `maxmemory` at 15:09 UTC with 23,002,435 keys, mostly `session_identity:v1` entries at a 24-hour TTL, and began rejecting writes with `OutOfMemoryError`. Gateway logs showed failed session-identity lineage teaching, request-error buffer pushes, rate-limiter TTL preservation, and budget and cache increments.
+- Raised `deploy/prod/litellm-redis-coordination.yaml` `maxmemory` from `8gb` to `16gb` and the container memory limit from `16Gi` to `24Gi` so the Redis process keeps headroom for AOF and client overhead above `maxmemory`. Updated `tests/deploy/test_prod_redis_manifests.py` and `deploy/README.md` to match.
+- Applied the coordination Redis manifest to production after a server-side dry-run. The pod reloaded its AOF in 133 seconds (17,954,391 keys from the base file and the rest from the incremental file) and reported `maxmemory_human:16.00G`, `used_memory_human:8.12G`, policy `noeviction`. Gateway probes stayed 200 through the restart with zero 500 responses, and `OutOfMemoryError` lines were absent from all six gateway pods after the reload.
+
 ### SO_REUSEPORT worker distribution fix, dev proof, and prod rollout
 
 - Fixed Granian worker connection skew in commits `29cc8eb2fa1` and `8c709d66c42`: the gateway now starts one independent single-worker Granian process per configured worker so each owns a `SO_REUSEPORT` socket, instead of Granian multi-worker mode sharing one listening socket. The supervisor cleans up partially spawned workers and bounds shutdown with a grace period plus SIGKILL escalation.

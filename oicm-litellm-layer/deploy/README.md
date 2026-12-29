@@ -192,8 +192,8 @@ The release adds dedicated cache and coordination Redis StatefulSets/Services in
 namespace `redis` and leaves the existing `litellm-redis` StatefulSet untouched as
 the rollback target. The cache instance uses 32gb maxmemory, `volatile-lru`, a
 128Gi PVC, requests 2 CPU / 8Gi and limits 8 CPU / 48Gi, `maxclients 65536`, and
-`tcp-backlog 4096`. The coordination instance uses 8gb maxmemory, `noeviction`, a
-32Gi PVC, requests 2 CPU / 4Gi and limits 4 CPU / 16Gi, and `maxclients 32768`;
+`tcp-backlog 4096`. The coordination instance uses 16gb maxmemory, `noeviction`, a
+32Gi PVC, requests 2 CPU / 4Gi and limits 4 CPU / 24Gi, and `maxclients 32768`;
 limiter and gauge keys cannot be evicted there. The prod gateway config points
 `cache_params` at
 `litellm-redis-cache.redis.svc.cluster.local` and `coordination_redis` at

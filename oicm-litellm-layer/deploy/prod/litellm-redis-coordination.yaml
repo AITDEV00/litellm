@@ -19,7 +19,7 @@ data:
 
     dir /data
 
-    maxmemory 8gb
+    maxmemory 16gb
     maxmemory-policy noeviction
     maxclients 32768
 
@@ -140,7 +140,7 @@ spec:
               memory: 4Gi
             limits:
               cpu: "4"
-              memory: 16Gi
+              memory: 24Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

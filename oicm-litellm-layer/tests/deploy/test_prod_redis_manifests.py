@@ -174,7 +174,7 @@ def test_cache_redis_config_is_sized_for_response_cache() -> None:
 def test_coordination_redis_config_is_noeviction_and_sized() -> None:
     docs = _documents(_COORDINATION_REDIS)
     config = _conf_values(docs["ConfigMap/litellm-redis-coordination-config"])
-    assert config["maxmemory"] == "8gb"
+    assert config["maxmemory"] == "16gb"
     assert config["maxmemory-policy"] == "noeviction"
     assert config["maxclients"] == "32768"
     assert config["tcp-backlog"] == "4096"
@@ -184,7 +184,7 @@ def test_coordination_redis_config_is_noeviction_and_sized() -> None:
     ]
     assert resources == {
         "requests": {"cpu": "2", "memory": "4Gi"},
-        "limits": {"cpu": "4", "memory": "16Gi"},
+        "limits": {"cpu": "4", "memory": "24Gi"},
     }
 
 
