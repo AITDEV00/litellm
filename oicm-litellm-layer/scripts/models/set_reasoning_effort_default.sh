@@ -26,10 +26,13 @@
 #   1  model_name or model_info.id of the deployment
 #   2  reasoning effort tier to store (none|minimal|low|medium|high|xhigh|max)
 #
+# Optional: LITELLM_SETTLE_SECONDS (default 1) sets the read settle interval.
+#
 # Requires: curl, jq (>=1.6)
 
 set -euo pipefail
 
+LITELLM_SETTLE_SECONDS="${LITELLM_SETTLE_SECONDS:-1}"
 APPLY=0
 EFFORT_TIERS="none minimal low medium high xhigh max"
 
@@ -91,7 +94,8 @@ MATCH=$(jq -c --arg t "$TARGET" '
     | { id: .model_info.id,
         name: .model_name,
         current: (.litellm_params.reasoning_effort // null),
-        levels: (.model_info.reasoning_effort_levels // []) } ]' <<<"$MODELS")
+        levels: (.model_info.reasoning_effort_levels // []) } ]
+  | unique_by(.id)' <<<"$MODELS")
 
 MATCH_COUNT=$(jq 'length' <<<"$MATCH")
 if [[ "$MATCH_COUNT" == 0 ]]; then
@@ -124,14 +128,15 @@ echo
 # agreement as the signal.
 read_effort() {
   http GET /model/info \
-    | jq -r --arg id "$MODEL_ID" '.data[] | select(.model_info.id == $id) | (.litellm_params.reasoning_effort // "<unset>")'
+    | jq -r --arg id "$MODEL_ID" '.data[] | select(.model_info.id == $id) | (.litellm_params.reasoning_effort // "<unset>")' \
+    | sort -u
 }
 
 sample_effort() {
   local n="${1:-3}" i
   for (( i = 0; i < n; i++ )); do
     read_effort
-    sleep 1
+    sleep "$LITELLM_SETTLE_SECONDS"
   done
 }
 
@@ -171,7 +176,7 @@ while (( attempt <= 15 )); do
     exit 0
   fi
   prev="$observed"
-  sleep 1
+  sleep "$LITELLM_SETTLE_SECONDS"
   attempt=$(( attempt + 1 ))
 done
 

@@ -55,6 +55,12 @@ token spend rather than a hard cap: on a multi-step word problem, `max` and
 request matched `max` rather than `xhigh`, which is what the stored default
 buys.
 
+The DS41H frontend that serves it validates all seven tiers but collapses them
+to four budgets: `minimal` -> `low` (50), `medium` and `xhigh` -> `high` (75),
+`max` -> 100, `none` turns thinking off. An unset request uses the frontend
+default `high` (75), so the gateway-level `max` default is what raises it to
+100.
+
 Kimi K3 always thinks. `low`, `high`, and `max` are honored and default to
 `max`. Other tiers are accepted without error but are not honored, so they
 fall back to the template default.
@@ -115,21 +121,23 @@ Its only consumer is the OpenAI GPT-5 sampling-param guard, and it cannot hold
 
 Run this from `oicm-litellm-layer/`. The deployment **id** is required, not the
 model name: several deployments share the name `deepseek-ai/DeepSeek-V4.1-Flash`
-(a live one per serving host, plus Stopped leftovers), and the script refuses an
-ambiguous match rather than guessing.
+(two local Al Ain deployments and the Submariner-imported Abu Dhabi one), and
+the script refuses an ambiguous match rather than guessing.
 
 ```bash
 export PROXY_BASE_URL="https://litellm.ecouncil.ae"
 export LITELLM_API_KEY="$(python3 scripts/get_master_key.py | tr -d '\n\r')"
 
-# 1. Find the id of the deployment that is actually serving.
+# 1. Find every serving deployment's id.
 curl -sk "$PROXY_BASE_URL/model/info" -H "Authorization: Bearer $LITELLM_API_KEY" \
   | jq -r '.data[]
       | select(.model_name == "deepseek-ai/DeepSeek-V4.1-Flash")
-      | "\(.model_info.id)  status=\(.model_info.oicm.status // "n/a")  effort=\(.litellm_params.reasoning_effort // "<unset>")"'
+      | "\(.model_info.id)  status=\(.model_info.oicm.status // "n/a")  cluster=\(.model_info.oicm_cluster // "?")  effort=\(.litellm_params.reasoning_effort // "<unset>")"'
 ```
 
-Pick the row whose `status` is `Ready`. Then dry-run, then apply:
+Every `Ready` deployment in the group needs the setting: the router
+load-balances across all of them, so a default on only one leaves the others at
+the frontend default `high`. For each id, dry-run, then apply:
 
 ```bash
 ./scripts/models/set_reasoning_effort_default.sh <model-id> max          # dry run
@@ -140,6 +148,32 @@ The script prints the current value, the tiers the deployment advertises, then
 verifies with repeated reads requiring two consecutive agreements, because
 `/model/info` is served from a per-replica cache that lags writes by a few
 seconds. A single read is not evidence either way.
+
+### Advertise the accepted tiers
+
+`/model_group/info` derives `supported_reasoning_efforts` by intersecting what
+each deployment in the group declares, so every deployment needs the metadata.
+Without it the group reports `supports_reasoning: false` and
+`supported_reasoning_efforts: null`. For each deployment id:
+
+```bash
+ID=<model-id>
+jq -n --arg id "$ID" '{model_info: {
+  id: $id,
+  supports_reasoning: true,
+  reasoning_effort_levels: ["none","minimal","low","medium","high","xhigh","max"]
+}}' | curl -sk -X PATCH "$PROXY_BASE_URL/model/$ID/update" \
+  -H "Authorization: Bearer $LITELLM_API_KEY" -H "Content-Type: application/json" -d @-
+
+curl -sk "$PROXY_BASE_URL/model_group/info?model_group=deepseek-ai/DeepSeek-V4.1-Flash" \
+  -H "Authorization: Bearer $LITELLM_API_KEY" \
+  | jq '.data[] | {supports_reasoning, supported_reasoning_efforts}'
+```
+
+Keep `id` in the `model_info` patch: the endpoint parses a partial `ModelInfo`,
+which mints a fresh id into the stored blob when `id` is omitted. Both keys
+survive the controller's shallow model_info merges, but a delete and re-register
+rebuilds the row without them, so re-check after any re-registration.
 
 ### Prove it took effect
 
